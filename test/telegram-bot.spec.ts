@@ -91,6 +91,9 @@ function setup() {
       recoveryReason: null as string | null,
     }),
     interrupt: jest.fn(),
+    steer: jest.fn().mockResolvedValue({ accepted: true }),
+    live: jest.fn(),
+    answer: jest.fn().mockResolvedValue({ sent: true }),
   };
   const telegram = {
     widgetsEnabled: false,
@@ -195,6 +198,49 @@ describe("Telegram bot task workflow", () => {
       42n,
       expect.stringContaining("still running"),
       expect.anything(),
+    );
+  });
+
+  it("steers the selected active turn and routes answers through the backend with the chat binding", async () => {
+    const h = setup();
+    h.state.sessionId = "session";
+    const saved = await h.sessions.get();
+    h.sessions.get.mockResolvedValue({ ...saved, status: "RUNNING" });
+    await h.bot.handle(h.message("Please also explain the result"));
+    expect(h.sessions.steer).toHaveBeenCalledWith(
+      "user",
+      "session",
+      "latest-turn",
+      "Please also explain the result",
+      telegramTurnRequestId("user", 42n, 1),
+      42n,
+    );
+    expect(h.sessions.acceptTelegramTurn).not.toHaveBeenCalled();
+    const id = "b3c37d02-fdfd-46b0-9524-16cf31242031";
+    h.sessions.live.mockResolvedValue([
+      { id, questions: [{ id: "preference" }] },
+    ]);
+    await h.bot.handle(h.callback("answer:" + id + ":2"));
+    expect(h.sessions.answer).toHaveBeenCalledWith(
+      "user",
+      "session",
+      "latest-turn",
+      id,
+      {
+        answers: { preference: "#2" },
+      },
+      42n,
+    );
+    await h.bot.handle(h.callback("deny:" + id, 3));
+    expect(h.sessions.answer).toHaveBeenLastCalledWith(
+      "user",
+      "session",
+      "latest-turn",
+      id,
+      {
+        decision: "decline",
+      },
+      42n,
     );
   });
 

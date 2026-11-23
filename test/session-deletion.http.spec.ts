@@ -63,7 +63,7 @@ async function until(fn: () => Promise<boolean>) {
       string,
       { resolve: (code: number) => void; event: (event: any) => Promise<void> }
     >;
-    const runner = { start: jest.fn(), interrupt: jest.fn() };
+    const runner = { start: jest.fn(), interrupt: jest.fn(), abort: jest.fn() };
     const telegram = { sendText: jest.fn().mockResolvedValue(undefined) };
     const permissions = [
       "sessions.create",
@@ -136,6 +136,7 @@ async function until(fn: () => Promise<boolean>) {
     beforeEach(async () => {
       runner.start.mockReset();
       runner.interrupt.mockReset();
+      runner.abort.mockReset();
       telegram.sendText.mockClear();
       pending = new Map();
       runner.start.mockImplementation(
@@ -2509,13 +2510,13 @@ async function until(fn: () => Promise<boolean>) {
       await finish();
       pending.delete(sessionId);
       const current = await startControlled();
-      runner.interrupt.mockClear();
-      runner.interrupt.mockImplementation(
+      runner.abort.mockClear();
+      runner.abort.mockImplementation(
         (_id, target) => target === current.turnId,
       );
       await (sessions as any).renewLease(sessionId, old.turnId);
-      expect(runner.interrupt).toHaveBeenCalledWith(sessionId, old.turnId);
-      expect(runner.interrupt.mock.results[0]!.value).toBe(false);
+      expect(runner.abort).toHaveBeenCalledWith(sessionId, old.turnId);
+      expect(runner.abort.mock.results[0]!.value).toBe(false);
       const state = await prisma.proboxAiSession.findUniqueOrThrow({
         where: { id: sessionId },
       });

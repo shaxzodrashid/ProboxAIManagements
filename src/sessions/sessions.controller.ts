@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Header,
   Headers,
@@ -45,6 +46,8 @@ import {
   SessionHistoryQueryDto,
   SessionHistoryResponseDto,
 } from "./dto";
+import type { Interaction } from "./app-server-session";
+import { LiveGoalDto, LiveReplyDto, SteerTurnDto } from "./live-session.dto";
 import { SessionsService } from "./sessions.service";
 import {
   PutPersonalModelPreferencesDto,
@@ -353,6 +356,153 @@ export class SessionsController {
   ) {
     return this.sessions.repairModel(user.id, id, dto);
   }
+  @Put(":id/next-turn-model")
+  @Header("Cache-Control", "no-store")
+  @RequirePermissions(Permissions.SESSIONS_MANAGE)
+  @ApiOperation({
+    summary: "Select the model and effort for future turns of an idle session",
+  })
+  @ApiOkResponse({ type: EffectivePersonalModelDto })
+  nextTurnModel(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param("id", ParseUUIDPipe) id: string,
+    @Body() dto: PutPersonalModelPreferencesDto,
+  ) {
+    return this.sessions.repairModel(user.id, id, dto, true);
+  }
+
+  @Post(":id/turns/:turnId/steer")
+  @HttpCode(200)
+  @RequirePermissions(Permissions.SESSIONS_MANAGE)
+  @ApiOperation({
+    summary: "Send additional instructions to the specified active turn",
+  })
+  steer(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param("id", ParseUUIDPipe) id: string,
+    @Param("turnId", ParseUUIDPipe) turnId: string,
+    @Body() dto: SteerTurnDto,
+  ) {
+    return this.sessions.steer(user.id, id, turnId, dto.prompt, dto.requestId);
+  }
+
+  @Get(":id/turns/:turnId/interactions")
+  @Header("Cache-Control", "no-store")
+  @RequirePermissions(Permissions.SESSIONS_READ)
+  @ApiOperation({
+    summary:
+      "List unanswered Codex questions and approvals on the active connection",
+  })
+  interactions(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param("id", ParseUUIDPipe) id: string,
+    @Param("turnId", ParseUUIDPipe) turnId: string,
+  ): Promise<Interaction[]> {
+    return this.sessions.live(
+      user.id,
+      id,
+      turnId,
+      (connection) => connection.getInteractions(),
+      undefined,
+      true,
+    );
+  }
+
+  @Post(":id/turns/:turnId/interactions/:interactionId")
+  @HttpCode(200)
+  @RequirePermissions(Permissions.SESSIONS_MANAGE)
+  @ApiOperation({
+    summary: "Answer a Codex question or decide a native Codex approval",
+  })
+  respond(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param("id", ParseUUIDPipe) id: string,
+    @Param("turnId", ParseUUIDPipe) turnId: string,
+    @Param("interactionId", ParseUUIDPipe) interactionId: string,
+    @Body() dto: LiveReplyDto,
+  ) {
+    return this.sessions.answer(user.id, id, turnId, interactionId, dto);
+  }
+
+  @Get(":id/turns/:turnId/agents")
+  @Header("Cache-Control", "no-store")
+  @RequirePermissions(Permissions.SESSIONS_READ)
+  @ApiOperation({
+    summary:
+      "Read agent relationships, execution state and observed token usage",
+  })
+  agents(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param("id", ParseUUIDPipe) id: string,
+    @Param("turnId", ParseUUIDPipe) turnId: string,
+  ) {
+    return this.sessions.agentActivity(user.id, id, turnId);
+  }
+
+  @Get(":id/goal")
+  @Header("Cache-Control", "no-store")
+  @RequirePermissions(Permissions.SESSIONS_READ)
+  @ApiOperation({
+    summary: "Read the most recent persisted root goal snapshot",
+  })
+  goalSnapshot(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param("id", ParseUUIDPipe) id: string,
+  ) {
+    return this.sessions.goalSnapshot(user.id, id);
+  }
+
+  @Get(":id/turns/:turnId/goal")
+  @Header("Cache-Control", "no-store")
+  @RequirePermissions(Permissions.SESSIONS_READ)
+  getGoal(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param("id", ParseUUIDPipe) id: string,
+    @Param("turnId", ParseUUIDPipe) turnId: string,
+  ) {
+    return this.sessions.live(
+      user.id,
+      id,
+      turnId,
+      (connection) => connection.goal(),
+      undefined,
+      true,
+    );
+  }
+
+  @Put(":id/turns/:turnId/goal")
+  @RequirePermissions(Permissions.SESSIONS_MANAGE)
+  setGoal(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param("id", ParseUUIDPipe) id: string,
+    @Param("turnId", ParseUUIDPipe) turnId: string,
+    @Body() dto: LiveGoalDto,
+  ) {
+    if (
+      !dto.objective?.trim() &&
+      dto.status === undefined &&
+      dto.tokenBudget === undefined
+    )
+      throw new BadRequestException(
+        "Specify an objective, status or advisory token budget",
+      );
+    return this.sessions.live(user.id, id, turnId, (connection) =>
+      connection.goal(dto),
+    );
+  }
+
+  @Delete(":id/turns/:turnId/goal")
+  @RequirePermissions(Permissions.SESSIONS_MANAGE)
+  clearGoal(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param("id", ParseUUIDPipe) id: string,
+    @Param("turnId", ParseUUIDPipe) turnId: string,
+  ) {
+    return this.sessions.live(user.id, id, turnId, (connection) =>
+      connection.goal(null),
+    );
+  }
+
   @Post(":id/turns")
   @HttpCode(202)
   @Header("Cache-Control", "no-store")
@@ -385,7 +535,13 @@ export class SessionsController {
     @Param("id") id: string,
     @Body() dto: RequestFollowUpDto,
   ) {
-    return this.sessions.acceptFollowUp(user.id, id, dto.prompt, dto.requestId);
+    return this.sessions.acceptFollowUp(
+      user.id,
+      id,
+      dto.prompt,
+      dto.requestId,
+      ...(dto.mode ? ([dto.mode] as const) : []),
+    );
   }
   @Get(":id/turns/by-request/:requestId")
   @Header("Cache-Control", "no-store")

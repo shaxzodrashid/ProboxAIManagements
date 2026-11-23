@@ -1,4 +1,5 @@
 import {
+  ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -223,6 +224,15 @@ export class TelegramSessionRelay implements OnModuleInit, OnModuleDestroy {
         },
       });
     for (const event of events) {
+      if (await this.deliverLiveEvent(binding, actor, event)) {
+        sequence = event.sequence;
+        if (toolsChanged) {
+          await presenter.flushTools(false);
+          toolsChanged = false;
+        }
+        await save();
+        continue;
+      }
       if (trackTool(presenter.tools, event.type, event.rawPayload))
         toolsChanged = true;
       else {
@@ -287,6 +297,124 @@ export class TelegramSessionRelay implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private async deliverLiveEvent(
+    binding: RelayBinding,
+    actor: AuthenticatedUser,
+    event: SessionEvent,
+  ) {
+    const data = record(event.rawPayload);
+    const label = `Session #${binding.sessionId.slice(0, 8)}`;
+    if (event.type === "interaction.requested" && event.turnId) {
+      const pending = await this.sessions
+        .live(
+          actor.id,
+          binding.sessionId,
+          event.turnId,
+          (connection) => connection.getInteractions(),
+          binding.chatId,
+          true,
+        )
+        .catch((error: unknown) => {
+          if (error instanceof ConflictException) return [];
+          throw error;
+        });
+      const request = pending.find((entry) => entry.id === data.id);
+      if (!request) return true;
+      const keyboard = new InlineKeyboard();
+      if (request.kind === "question") {
+        const questions = request.questions ?? [];
+        if (questions.length === 1)
+          questions[0]!.options.forEach((option, index) => {
+            if (index) keyboard.row();
+            keyboard.text(
+              option.label.slice(0, 55) || `Option ${index + 1}`,
+              `answer:${request.id}:${index + 1}`,
+            );
+          });
+        const lines = questions.map((q) =>
+          [
+            `${q.id}: ${q.question}`,
+            ...q.options.map(
+              (option, index) =>
+                `${index + 1}. ${option.label} ${option.description}`,
+            ),
+          ].join("\n"),
+        );
+        const answer =
+          questions.length === 1
+            ? `/answer ${request.id} YOUR ANSWER`
+            : `/answer ${request.id} followed by QUESTION_ID=ANSWER for each question, one per line.`;
+        await this.telegram.sendMessage(
+          binding.chatId,
+          `${label} · Codex question\n${lines.join("\n\n").slice(0, 3100)}\n\n${answer}`,
+          keyboard.inline_keyboard[0]?.length ? keyboard : undefined,
+        );
+      } else {
+        if (request.canApprove)
+          keyboard.text("Approve once", `approve:${request.id}`);
+        keyboard.text("Decline", `deny:${request.id}`);
+        await this.telegram.sendMessage(
+          binding.chatId,
+          `${label} · Codex ${request.kind} approval\n${request.summary || "Codex requested approval."}`,
+          keyboard,
+        );
+      }
+      return true;
+    }
+    let content = "";
+    if (event.type === "question.async" && Array.isArray(data.questions))
+      content =
+        "Codex asked a question. Send your answer in this session.\n" +
+        data.questions
+          .map((value) => {
+            const q = record(value);
+            return [
+              q.question,
+              ...(Array.isArray(q.options) ? q.options : []),
+            ].join("\n");
+          })
+          .join("\n\n");
+    if (event.type === "plan.updated" && Array.isArray(data.plan))
+      content =
+        "Plan progress\n" +
+        data.plan
+          .map((value) => {
+            const step = record(value);
+            const mark =
+              step.status === "completed"
+                ? "✓"
+                : step.status === "inProgress"
+                  ? "→"
+                  : "·";
+            return `${mark} ${String(step.step ?? "")}`;
+          })
+          .join("\n");
+    if (event.type === "plan.proposed")
+      content = `Proposed plan\n${String(data.text ?? "")}`;
+    if (event.type === "goal.updated") {
+      const goal = record(data.goal);
+      content = data.goal
+        ? `Goal · ${goal.status}\n${goal.objective}\nReported tokens: ${goal.tokensUsed ?? "unknown"}`
+        : "Goal cleared.";
+    }
+    if (event.type === "agent.started")
+      content = `Sub-agent started · ${data.path || data.nickname || data.agentId}`;
+    if (event.type === "agent.turn.completed")
+      content = `Sub-agent ${String(data.agentId ?? "").slice(0, 8)} · ${data.status}`;
+    if (
+      typeof data.agentId === "string" &&
+      event.type === "agent.message.completed"
+    ) {
+      const item = record(data.item);
+      if (item.type === "agent_message" && typeof item.text === "string")
+        content = `Sub-agent ${data.agentId.slice(0, 8)}\n${item.text}`;
+    }
+    if (!content) return false;
+    for (const part of content.match(/[\s\S]{1,3200}/gu) ?? [])
+      await this.telegram.sendMessage(binding.chatId, `${label}\n${part}`);
+    return true;
+  }
+
   private async deliverTracked(
     binding: RelayBinding,
     actor: AuthenticatedUser,
@@ -300,6 +428,11 @@ export class TelegramSessionRelay implements OnModuleInit, OnModuleDestroy {
         data: { lastSequence: sequence },
       });
     for (const event of events) {
+      if (await this.deliverLiveEvent(binding, actor, event)) {
+        sequence = event.sequence;
+        await save();
+        continue;
+      }
       const state = record(event.rawPayload);
       if (
         event.type !== "session.state" ||

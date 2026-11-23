@@ -1,5 +1,19 @@
 # Backend changelog
 
+## 0.4.0 — bidirectional Codex App Server sessions
+
+- Run managed sessions over private stdio JSON-RPC. Resume existing Codex
+  threads and preserve session history and turn receipts.
+- Add live steering, interruption, questions, native approval decisions,
+  Plan Mode, goal controls, and between-turn model and effort selection.
+- Show live progress and sub-agent activity in backend history and Telegram.
+  Record token usage by agent and aggregate the observed contributions.
+- Allow native escalation only in an independently isolated runner. Codex
+  native approvals use a separate path from ProboxAI AI approvals.
+
+No new database migration or dependency is required relative to 0.3.9.
+See the [app2 rollout commands](Docs/release-0.4.0-rollout.md).
+
 ## 0.3.9 — browser model catalog management
 
 - Expose Model Catalog through the browser gateway for operators with

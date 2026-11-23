@@ -1,0 +1,443 @@
+import { randomUUID } from "node:crypto";
+import { mkdtemp, mkdir, writeFile, rm, realpath } from "node:fs/promises";
+import { createServer, ServerResponse } from "node:http";
+import { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  ProboxAiRunner,
+  RunnerEvent,
+} from "../src/sessions/proboxai-runner.service";
+import { WorkspacePathPolicy } from "../src/storage/workspace-path-policy.service";
+
+const binary = process.env.PROBOXAI_APP_SERVER_TEST_BIN;
+const integration = binary ? it : it.skip;
+
+function response(
+  stream: ServerResponse,
+  id: string,
+  output: Record<string, unknown>,
+  inputTokens: number,
+) {
+  const events = [
+    { type: "response.created", response: { id } },
+    { type: "response.output_item.done", item: output },
+    {
+      type: "response.completed",
+      response: {
+        id,
+        usage: {
+          input_tokens: inputTokens,
+          output_tokens: 3,
+          total_tokens: inputTokens + 3,
+          input_tokens_details: { cached_tokens: 2 },
+          output_tokens_details: { reasoning_tokens: 1 },
+        },
+      },
+    },
+  ];
+  stream.writeHead(200, { "Content-Type": "text/event-stream" });
+  stream.end(
+    events
+      .map(
+        (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+      )
+      .join(""),
+  );
+}
+
+integration(
+  "starts, steers and resumes a real App Server through the backend runner",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "proboxai-real-app-server-"));
+    const home = join(root, "codex");
+    const cwd = join(root, "workspace");
+    await mkdir(home);
+    await mkdir(cwd);
+    const bodies: string[] = [];
+    const paths: string[] = [];
+    let held: ServerResponse | undefined;
+    let interruptRequest: (() => void) | undefined;
+    let prompted = false;
+    let spawned = false;
+    let parentPlanned = false;
+    let arrive!: () => void;
+    const upstreamRequest = new Promise<void>((resolve) => {
+      arrive = resolve;
+    });
+    const server = createServer(async (request, res) => {
+      paths.push(request.url ?? "");
+      if (!request.url?.split("?")[0]?.endsWith("/responses")) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk as Buffer);
+      bodies.push(Buffer.concat(chunks).toString("utf8"));
+      if (bodies.length === 1) {
+        held = res;
+        arrive();
+        return;
+      }
+      const body = bodies.at(-1)!;
+      if (body.includes("Check interruption")) {
+        interruptRequest?.();
+        return;
+      }
+      if (body.includes("Check sub-agent plan") && !spawned) {
+        spawned = true;
+        response(
+          res,
+          "parent-spawn",
+          {
+            type: "function_call",
+            call_id: "spawn-child-check",
+            name: "spawn_agent",
+            namespace: "collaboration",
+            arguments: JSON.stringify({
+              message: "Child-only verification",
+              task_name: "verification",
+            }),
+          },
+          10,
+        );
+        return;
+      }
+      if (body.includes("spawn-child-check") && !parentPlanned) {
+        parentPlanned = true;
+        response(
+          res,
+          "parent-planning",
+          {
+            type: "function_call",
+            call_id: "parent-update",
+            name: "update_plan",
+            arguments: JSON.stringify({
+              plan: [{ step: "Check child result", status: "completed" }],
+            }),
+          },
+          8,
+        );
+        return;
+      }
+      if (body.includes("Check Plan Mode") && !prompted) {
+        prompted = true;
+        response(
+          res,
+          "plan-question",
+          {
+            type: "function_call",
+            call_id: "ask-plan",
+            name: "request_user_input",
+            arguments: JSON.stringify({
+              questions: [
+                {
+                  id: "choice",
+                  header: "Proceed",
+                  question: "How should I proceed?",
+                  options: [
+                    { label: "Quick", description: "Use the short route." },
+                    { label: "Thorough", description: "Use the full route." },
+                  ],
+                },
+              ],
+            }),
+          },
+          12,
+        );
+        return;
+      }
+      response(
+        res,
+        `response-${bodies.length}`,
+        {
+          type: "message",
+          role: "assistant",
+          phase: "final_answer",
+          id: `msg-${bodies.length}`,
+          content: [{ type: "output_text", text: "Controlled answer" }],
+        },
+        19,
+      );
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const port = (server.address() as AddressInfo).port;
+    const config = [
+      'model = "gpt-5.4"',
+      `openai_base_url = "http://127.0.0.1:${port}/v1"`,
+      'cli_auth_credentials_store = "file"',
+      "[features]",
+      "enable_request_compression = false",
+      "[model_providers.fixture]",
+      'name = "Local integration fixture"',
+      'wire_api = "responses"',
+      "supports_websockets = false",
+      "request_max_retries = 0",
+      "stream_max_retries = 0",
+      'base_url = "http://127.0.0.1:' + port + '/v1"',
+    ].join("\n");
+    await writeFile(join(home, "config.toml"), config);
+    const prior = process.env;
+    const runner = new ProboxAiRunner(new WorkspacePathPolicy());
+    process.env = {
+      ...prior,
+      CODEX_HOME: home,
+      OPENAI_API_KEY: "fixture-runner-key",
+      PROBOXAI_BIN: binary,
+      PROBOXAI_ALLOWED_WORKSPACE_ROOTS: root,
+      PROBOXAI_ISOLATED_RUNNER: "false",
+      CODEX_PROVIDER_CATALOG: join(root, "unused-catalog.json"),
+    };
+    const options = {
+      sessionId: randomUUID(),
+      turnId: randomUUID(),
+      cwd: await realpath(cwd),
+      archiveToDatabase: true,
+      sandbox: "read-only" as const,
+      providerId: "fixture",
+      model: "gpt-5.4",
+      reasoningEffort: "low",
+      prompt: "Controlled initial request",
+    };
+    const events: RunnerEvent[] = [];
+    const collect = async (event: RunnerEvent) => {
+      events.push(event);
+    };
+    let phase = "initial provider request";
+    let watchdog: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_resolve, reject) => {
+      watchdog = setTimeout(
+        () =>
+          reject(
+            new Error(
+              "Timed out waiting for " +
+                phase +
+                ": " +
+                JSON.stringify(paths) +
+                " " +
+                JSON.stringify(events.map((event) => event.type)) +
+                " " +
+                JSON.stringify(
+                  events
+                    .filter((event) => event.type === "runner.stderr")
+                    .map((event) => event.payload.text),
+                ),
+            ),
+          ),
+        18000,
+      );
+    });
+    try {
+      const first = runner.start(options, collect);
+      await Promise.race([
+        timeout,
+        upstreamRequest,
+        first.then(() => {
+          throw new Error(
+            JSON.stringify(
+              events.map(({ type, payload }) => ({ type, payload })),
+            ),
+          );
+        }),
+      ]);
+      phase = "steer";
+      const connection = runner.connection(options.sessionId, options.turnId)!;
+      await expect(
+        Promise.race([
+          timeout,
+          connection.steer("Add the verification detail", randomUUID()),
+        ]),
+      ).resolves.toBeDefined();
+      phase = "goal";
+      await expect(
+        Promise.race([
+          timeout,
+          connection.goal({
+            objective: "Local test goal",
+            status: "paused",
+            tokenBudget: 500,
+          }),
+        ]),
+      ).resolves.toMatchObject({ status: "paused", tokenBudget: 500 });
+      response(
+        held!,
+        "response-1",
+        {
+          type: "message",
+          role: "assistant",
+          phase: "final_answer",
+          id: "msg-1",
+          content: [{ type: "output_text", text: "First response" }],
+        },
+        11,
+      );
+      phase = "initial turn completion";
+      await expect(Promise.race([timeout, first])).resolves.toBe(0);
+      const threadId = String(
+        events.find((event) => event.type === "thread.started")?.payload
+          .thread_id,
+      );
+      const firstUsage = events.findLast(
+        (event) => event.type === "turn.completed",
+      )?.payload.usage;
+      expect(
+        bodies.some((body) => body.includes("Add the verification detail")),
+      ).toBe(true);
+      // Newer builds cancel the in-flight response on steering. Older builds
+      // can account for that response before sending the steered follow-up.
+      const firstInput = (firstUsage as { input_tokens: number }).input_tokens;
+      expect([19, 30]).toContain(firstInput);
+      expect(firstUsage).toMatchObject({
+        output_tokens: firstInput === 19 ? 3 : 6,
+      });
+      await expect(
+        runner.start(
+          {
+            ...options,
+            turnId: randomUUID(),
+            threadId,
+            prompt: "Controlled follow-up",
+            reasoningEffort: "medium",
+          },
+          collect,
+        ),
+      ).resolves.toBe(0);
+      expect(
+        events.findLast((event) => event.type === "thread.started")?.payload
+          .thread_id,
+      ).toBe(threadId);
+      expect(
+        events.findLast((event) => event.type === "turn.completed")?.payload
+          .usage,
+      ).toMatchObject({ input_tokens: 19 });
+      expect(bodies.at(-1)).toContain("Controlled follow-up");
+      expect(bodies.at(-1)).toContain('"effort":"medium"');
+      phase = "Plan Mode question";
+      const planTurnId = randomUUID();
+      let requestArrival!: (event: RunnerEvent) => void;
+      const question = new Promise<RunnerEvent>((resolve) => {
+        requestArrival = resolve;
+      });
+      const plan = runner.start(
+        {
+          ...options,
+          turnId: planTurnId,
+          threadId,
+          mode: "plan",
+          prompt: "Check Plan Mode",
+        },
+        async (event) => {
+          await collect(event);
+          if (event.type === "interaction.requested") requestArrival(event);
+        },
+      );
+      const request = await Promise.race([
+        timeout,
+        question,
+        plan.then(() => {
+          throw new Error("Plan turn completed without asking its question");
+        }),
+      ]);
+      expect(
+        runner
+          .connection(options.sessionId, planTurnId)
+          ?.reply(String(request.payload.id), {
+            answers: { choice: "#2" },
+          }),
+      ).toBe(true);
+      await expect(plan).resolves.toBe(0);
+      expect(bodies.at(-1)).toContain("Thorough");
+      expect(
+        events.some((event) => event.type === "interaction.resolved"),
+      ).toBe(true);
+
+      phase = "sub-agent activity";
+      events.length = 0;
+      await expect(
+        Promise.race([
+          timeout,
+          runner.start(
+            {
+              ...options,
+              sessionId: randomUUID(),
+              turnId: randomUUID(),
+              prompt: "Check sub-agent plan",
+            },
+            collect,
+          ),
+        ]),
+      ).resolves.toBe(0);
+      const child = events.find((event) => event.type === "agent.started");
+      expect(child?.payload).toMatchObject({
+        agentId: expect.any(String),
+        parentAgentId: expect.any(String),
+      });
+      expect(
+        events.find((event) => event.type === "agent.message.completed")
+          ?.payload.agentId,
+      ).toBe(child?.payload.agentId);
+      expect(
+        events.find((event) => event.type === "plan.updated")?.payload.plan,
+      ).toEqual([{ step: "Check child result", status: "completed" }]);
+      expect(
+        events.findLast((event) => event.type === "turn.completed")?.payload,
+      ).toMatchObject({
+        usage: { input_tokens: 56 },
+        byAgent: expect.arrayContaining([
+          expect.objectContaining({
+            threadId: child?.payload.agentId,
+            usage: expect.objectContaining({ input_tokens: 19 }),
+          }),
+        ]),
+        incomplete: false,
+      });
+
+      phase = "native interrupt";
+      const interruptTurnId = randomUUID();
+      const nextRequest = new Promise<void>((resolve) => {
+        interruptRequest = resolve;
+      });
+      const interrupted = runner.start(
+        {
+          ...options,
+          turnId: interruptTurnId,
+          threadId,
+          prompt: "Check interruption",
+        },
+        collect,
+      );
+      await Promise.race([
+        timeout,
+        nextRequest,
+        interrupted.then(() => {
+          throw new Error("Turn ended before interrupt was sent");
+        }),
+      ]);
+      expect(runner.interrupt(options.sessionId, interruptTurnId)).toBe(true);
+      await expect(interrupted).resolves.toBe(1);
+      expect(events.some((event) => event.type === "turn.interrupted")).toBe(
+        true,
+      );
+      expect(runner.stopObservation(options.sessionId, interruptTurnId)).toBe(
+        "LOCAL_EXIT_OBSERVED",
+      );
+    } finally {
+      clearTimeout(watchdog);
+      runner.onModuleDestroy();
+      process.env = prior;
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(root, {
+        recursive: true,
+        force: true,
+        maxRetries: 10,
+        retryDelay: 100,
+      });
+    }
+  },
+  65000,
+);

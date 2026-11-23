@@ -54,7 +54,7 @@ function setup(selectedProjectId?: string) {
     },
     proboxAiTurn: {
       findUnique: jest.fn(async ({ where }) =>
-        where.id ? turn : created ? turn : null,
+        where.id ? (where.id === turn.id ? turn : null) : created ? turn : null,
       ),
       findFirst: jest.fn(async () => turn),
       create: jest.fn(async ({ data }) => {
@@ -112,7 +112,10 @@ function setup(selectedProjectId?: string) {
       }
     }),
   };
-  const runner = { start: jest.fn().mockResolvedValue(0) };
+  const runner = {
+    start: jest.fn().mockResolvedValue(0),
+    connection: jest.fn(),
+  };
   const service = new SessionsService(
     prisma as never,
     runner as never,
@@ -126,10 +129,53 @@ function setup(selectedProjectId?: string) {
       })),
     } as never,
   );
-  return { service, runner, prisma, session };
+  return { service, runner, prisma, session, turn };
 }
 
 describe("Session continuity and terminal state", () => {
+  it("checks the manager, Telegram binding, active turn and lease before dispatching live input", async () => {
+    const { service, runner, prisma, session, turn } = setup();
+    Object.assign(session, {
+      status: "RUNNING",
+      runOwner: (service as any).owner,
+      runLeaseExpiresAt: new Date(Date.now() + 60000),
+    });
+    turn.status = "RUNNING";
+    prisma.telegramSession = {
+      findFirst: jest.fn().mockResolvedValue({ sessionId: session.id }),
+    };
+    const steer = jest.fn().mockResolvedValue({ turnId: "native-turn" });
+    runner.connection.mockReturnValue({ steer });
+    const requestId = randomUUID();
+    const send = (actor: string, turnId: string) =>
+      service.steer(
+        actor,
+        "session",
+        turnId,
+        "Check the result",
+        requestId,
+        420n,
+      );
+    await expect(send("another-manager", "turn")).rejects.toMatchObject({
+      status: 403,
+    });
+    await expect(send("actor", "stale-turn")).rejects.toMatchObject({
+      status: 409,
+    });
+    prisma.telegramSession.findFirst.mockResolvedValueOnce(null);
+    await expect(send("actor", "turn")).rejects.toMatchObject({ status: 404 });
+    expect(steer).not.toHaveBeenCalled();
+    await expect(send("actor", "turn")).resolves.toEqual({
+      accepted: true,
+      turnId: "turn",
+    });
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(steer).toHaveBeenCalledWith("Check the result", requestId);
+    Object.assign(session, { runLeaseExpiresAt: new Date(0) });
+    await expect(send("actor", "turn")).rejects.toMatchObject({ status: 409 });
+    expect(steer).toHaveBeenCalledTimes(1);
+  });
+
   it("repairs an idle retired selection once, preserving the thread and recording its old values", async () => {
     const { session, service, prisma } = setup();
     session.model = "retired-test-model";

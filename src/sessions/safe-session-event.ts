@@ -1,6 +1,6 @@
 import { Prisma, SessionEvent } from "@prisma/client";
 import { toolDisclosure } from "./tool-disclosure";
-import { archiveHash } from "./session-history";
+import { archiveHash, historyJson } from "./session-history";
 export const publicSessionEventSelect = {
   projectionVersion: true,
   id: true,
@@ -121,10 +121,50 @@ export function metadataRunnerEvent(event: RunnerEvent) {
     },
   };
 }
+export const appServerEventTypes = new Set([
+  "input.steered",
+  "interaction.requested",
+  "interaction.resolved",
+  "question.async",
+  "plan.updated",
+  "plan.proposed",
+  "goal.updated",
+  "agent.goal.updated",
+  "usage.updated",
+  "agent.started",
+  "agent.activity",
+  "agent.turn.started",
+  "agent.turn.completed",
+  "agent.message.started",
+  "agent.message.updated",
+  "agent.message.completed",
+  "turn.interrupted",
+]);
+
 /** Current user-authorized disclosure. Legacy metadata is still read under its original schema. */
 export function safeRunnerEvent(event: RunnerEvent) {
   const item = record(event.payload.item);
+  if (
+    appServerEventTypes.has(event.type) ||
+    (event.type === "turn.started" &&
+      typeof event.payload.codexTurnId === "string") ||
+    (["turn.completed", "turn.failed"].includes(event.type) &&
+      Array.isArray(event.payload.byAgent))
+  )
+    return {
+      type: event.type,
+      payload: historyJson({ ...event.payload, projectionVersion: 1 }),
+    };
   const base = metadataRunnerEvent(event);
+  const agent =
+    typeof item.agentId === "string"
+      ? {
+          agentId: item.agentId,
+          parentAgentId:
+            typeof item.parentAgentId === "string" ? item.parentAgentId : null,
+        }
+      : {};
+
   if (
     ["item.started", "item.updated", "item.completed"].includes(event.type) &&
     (toolTypes.has(String(item.type)) || item.type === "image_view")
@@ -148,6 +188,7 @@ export function safeRunnerEvent(event: RunnerEvent) {
               : "in_progress",
         },
         toolDetails: toolDisclosure(item),
+        ...agent,
       },
     };
   }
@@ -314,6 +355,9 @@ export function eventResponse(
       (e.projectionVersion === 2 && e.type === "item.completed") || streaming;
     data = {
       ...record(safe),
+      ...(typeof data.agentId === "string"
+        ? { agentId: data.agentId, parentAgentId: data.parentAgentId }
+        : {}),
       truncated,
       projectionVersion: verified ? 2 : 1,
       textUpdate: {

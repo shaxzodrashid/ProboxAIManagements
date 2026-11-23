@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.3.9**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.4.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -56,6 +56,7 @@ Available since refers to the first tracked Git release containing this bounded 
 | Self-scoped identity and independent names                                            | 0.2.0-dev.1     | supported  | [Contract](../Docs/self-profile-contract.md)                   |
 | Stored self Telegram link readback                                                    | 0.2.0-dev.1     | supported  | [Contract](../Docs/self-telegram-link-contracts.md)            |
 | Canonical assistant text reconstruction                                               | 0.2.0-dev.1     | supported  | [Contract](../Docs/session-assistant-text-contracts.md)        |
+| Bidirectional Codex sessions and live Telegram controls                               | 0.4.0           | supported  | [Contract](../Docs/session-app-server.md)                      |
 | Authorized saved project/directory execution context                                  | 0.2.0-dev.1     | supported  | [Contract](../Docs/session-directory-context-contracts.md)     |
 | Durable turn acceptance, replay and terminal state                                    | 0.2.0-dev.1     | foundation | [Contract](../Docs/session-durability-contracts.md)            |
 | Newest-first persisted session history with fixed-boundary older pages                | 0.3.6           | supported  | [Contract](../Docs/session-assistant-text-contracts.md)        |
@@ -76,6 +77,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.4.0**: `refs/tags/v0.4.0`, production, not-deployed.
 - **0.3.9**: `refs/tags/v0.3.9`, production, not-deployed.
 - **0.3.8**: `refs/tags/v0.3.8`, production, not-deployed.
 - **0.3.7**: `refs/tags/v0.3.7`, production, not-deployed.

@@ -17,9 +17,11 @@ import {
   safeRunnerEvent,
   eventResponse,
   publicSessionEventSelect,
+  record,
 } from "./safe-session-event";
 import { appendSessionEvent } from "./durable-session-events";
 import { Prisma, SessionStatus, TaskStatus, TurnStatus } from "@prisma/client";
+import type { AppServerSession } from "./app-server-session";
 import { ProboxAiRunner, RunnerEvent } from "./proboxai-runner.service";
 import { PrismaService } from "../prisma/prisma.service";
 import { SessionEventsService } from "./session-events.service";
@@ -294,6 +296,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         dto.providerId,
         dto.model,
         dto.reasoningEffort,
+        dto.mode,
       ].some((value) => value === null)
     )
       throw new BadRequestException(
@@ -314,6 +317,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         ? {}
         : { projectId: dto.projectId.toLowerCase() }),
       ...(dto.cwd === undefined ? {} : { cwd: dto.cwd }),
+      ...(dto.mode === "plan" ? { mode: dto.mode } : {}),
       ...(dto.providerId === undefined ? {} : { providerId: dto.providerId }),
       ...(dto.model === undefined ? {} : { model: dto.model }),
       ...(dto.reasoningEffort === undefined
@@ -529,6 +533,10 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         where: { id: task.id },
         data: { status: TaskStatus.RUNNING },
       });
+      if (turn && dto.mode === "plan")
+        await appendSessionEvent(tx, session.id, turn.id, "session.turn-mode", {
+          mode: "plan",
+        });
       await this.stateEvent(tx, session.id, turn?.id ?? null);
       return {
         session: await tx.proboxAiSession.findUniqueOrThrow({
@@ -647,6 +655,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     actorId: string,
     sessionId: string,
     dto: PutPersonalModelPreferencesDto,
+    changeEligible = false,
   ) {
     return this.transaction(async (tx) => {
       await this.lockRun(tx, sessionId);
@@ -705,7 +714,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         if (!(error instanceof BadRequestException)) throw error;
         eligible = false;
       }
-      if (eligible)
+      if (eligible && !changeEligible)
         throw new ConflictException(
           "The current session selection is eligible",
         );
@@ -735,12 +744,15 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     sessionId: string,
     prompt: string,
     requestId: string,
+    mode?: "plan" | "default",
   ) {
     const accepted = await this.acceptTurn(
       sessionId,
       prompt,
       actorId,
       requestId,
+      undefined,
+      mode,
     );
     if (accepted.created) this.launchAccepted(sessionId, accepted.turn.id);
     return acceptanceResponse(accepted.turn);
@@ -753,6 +765,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     prompt: string,
     requestId: string,
     initial = false,
+    mode?: "plan" | "default",
   ) {
     const accepted = await this.acceptTurn(
       sessionId,
@@ -760,6 +773,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       actorId,
       requestId,
       { chatId, initial },
+      mode,
     );
     if (accepted.created) this.launchAccepted(sessionId, accepted.turn.id);
     return acceptanceResponse(accepted.turn);
@@ -788,6 +802,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     actorId: string,
     requestId: string,
     telegram?: { chatId: bigint; initial: boolean },
+    mode?: "plan" | "default",
   ) {
     if (
       !actorId ||
@@ -799,6 +814,9 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         "A current actor and UUIDv4 request ID are required",
       );
     requestId = requestId.toLowerCase();
+    const inputHash = createHash("sha256")
+      .update(mode === "plan" ? JSON.stringify({ mode, prompt }) : prompt)
+      .digest("hex");
     return this.transaction(async (tx) => {
       await this.lockRun(tx, sessionId);
       const now = await this.databaseNow(tx);
@@ -859,9 +877,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         if (prior) {
           if (
             (prior.inputHash
-              ? prior.inputHash !==
-                createHash("sha256").update(prompt).digest("hex")
-              : prior.prompt !== prompt) ||
+              ? prior.inputHash !== inputHash
+              : prior.prompt !== prompt || mode === "plan") ||
             prior.requestedById !== actorId
           )
             throw new ConflictException(
@@ -919,6 +936,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           id: turnId,
           sessionId,
           ...protectSessionPrompt(prompt, sessionId, turnId),
+          inputHash,
           requestId,
           requestedById: actorId,
           executionPermission: telegram?.initial
@@ -936,6 +954,10 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         await tx.telegramSession.update({
           where: { sessionId },
           data: { finished: false },
+        });
+      if (mode === "plan")
+        await appendSessionEvent(tx, sessionId, turn.id, "session.turn-mode", {
+          mode,
         });
       await this.stateEvent(tx, sessionId, turn.id);
       return { turn, created: true };
@@ -1049,15 +1071,25 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         data: { stopConfirmation: "STOP_UNCONFIRMED" },
       });
       await this.stateEvent(tx, sessionId, turnId);
-      return { session, turn, executionPrompt };
+      const plan = await tx.sessionEvent.findFirst({
+        where: { sessionId, turnId, type: "session.turn-mode" },
+        select: { type: true },
+      });
+      return {
+        session,
+        turn,
+        executionPrompt,
+        mode:
+          plan?.type === "session.turn-mode" ? ("plan" as const) : undefined,
+      };
     });
     if (!claimed) return;
-    const { session, turn, executionPrompt } = claimed;
+    const { session, turn, executionPrompt, mode } = claimed;
     let failed = false;
     let code = -1;
     const heartbeat = setInterval(() => {
       void this.renewLease(sessionId, turnId).catch(() => {
-        this.runner.interrupt(sessionId, turnId);
+        this.runner.abort?.(sessionId, turnId);
       });
     }, 10000);
     heartbeat.unref();
@@ -1072,7 +1104,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             "read-only" | "workspace-write" | "danger-full-access",
           prompt: executionPrompt,
           archiveToDatabase: !!session.creationRequestId,
-          model: session.model ?? undefined,
+          model: session.effectiveModel ?? session.model ?? undefined,
+          ...(mode ? { mode } : {}),
           providerId: session.providerId,
           reasoningEffort: session.effectiveReasoningEffort ?? undefined,
           threadId: session.codexThreadId ?? undefined,
@@ -1170,6 +1203,189 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     });
     await this.aggregateTask(tx, session.taskId);
     await this.stateEvent(tx, session.id, turnId);
+  }
+
+  async goalSnapshot(actorId: string, sessionId: string) {
+    return readDependency("readSessionGoal", async () => {
+      await this.assertManager(actorId, sessionId);
+      const snapshot = await this.prisma.sessionEvent.findFirst({
+        where: { sessionId, type: "goal.updated" },
+        orderBy: { sequence: "desc" },
+        select: { rawPayload: true, sequence: true, createdAt: true },
+      });
+      const data = snapshot?.rawPayload as
+        { goal?: Prisma.JsonValue } | undefined;
+      return {
+        goal: data?.goal ?? null,
+        observedAt: snapshot?.createdAt ?? null,
+        sequence: snapshot?.sequence ?? null,
+      };
+    });
+  }
+
+  async agentActivity(actorId: string, sessionId: string, turnId: string) {
+    return readDependency("readSessionAgents", async () => {
+      await this.assertManager(actorId, sessionId);
+      const turn = await this.prisma.proboxAiTurn.findUnique({
+        where: { id: turnId },
+      });
+      if (!turn || turn.sessionId !== sessionId)
+        throw new NotFoundException("Turn not found");
+      const events = await this.prisma.sessionEvent.findMany({
+        where: {
+          sessionId,
+          turnId,
+          type: {
+            in: [
+              "agent.started",
+              "agent.activity",
+              "agent.turn.started",
+              "agent.turn.completed",
+              "usage.updated",
+              "turn.completed",
+              "turn.failed",
+              "turn.interrupted",
+            ],
+          },
+        },
+        orderBy: { sequence: "desc" },
+        take: 2001,
+        select: { type: true, rawPayload: true, sequence: true },
+      });
+      const agents = new Map<string, Record<string, unknown>>();
+      let usage: Record<string, unknown> = {};
+      let incomplete: boolean | null = null;
+      for (const event of events.slice(0, 2000).reverse()) {
+        const payload = record(event.rawPayload);
+        if (Array.isArray(payload.byAgent)) {
+          usage = record(payload.usage);
+          incomplete = payload.incomplete === true;
+        }
+        if (typeof payload.agentId !== "string") {
+          if (event.type === "usage.updated" && incomplete === null)
+            usage = record(payload.usage);
+          continue;
+        }
+        const id = payload.agentId;
+        const agent = agents.get(id) ?? {
+          agentId: id,
+          parentAgentId: payload.parentAgentId,
+        };
+        Object.assign(agent, payload);
+        if (event.type === "agent.turn.started") agent.status = "running";
+        if (event.type === "agent.activity" && payload.kind === "completed")
+          agent.status = "completed";
+        agents.set(id, agent);
+      }
+      return {
+        agents: [...agents.values()],
+        usage,
+        usageScope: incomplete === null ? "root" : "root-and-subagents",
+        incomplete,
+        truncated: events.length > 2000,
+      };
+    });
+  }
+
+  async live<T>(
+    actorId: string,
+    sessionId: string,
+    turnId: string,
+    action: (connection: AppServerSession) => T,
+    chatId?: bigint,
+    readOnly = false,
+  ): Promise<Awaited<T>> {
+    // Dispatch under the same lease and authority fence as interruption. Await
+    // replies outside it: the event preceding a reply may need this row lock.
+    const dispatched = await this.transaction(async (tx) => {
+      await this.lockRun(tx, sessionId);
+      const session = await this.assertManager(
+        actorId,
+        sessionId,
+        readOnly ? "sessions.read" : "sessions.manage",
+        tx,
+      );
+      if (
+        chatId !== undefined &&
+        !(await tx.telegramSession.findFirst({
+          where: { sessionId, userId: actorId, chatId },
+          select: { sessionId: true },
+        }))
+      )
+        throw new NotFoundException("Telegram session not found");
+      const turn = await tx.proboxAiTurn.findUnique({ where: { id: turnId } });
+      const now = await this.databaseNow(tx);
+      if (
+        !turn ||
+        turn.sessionId !== sessionId ||
+        turn.status !== "RUNNING" ||
+        session.runOwner !== this.owner ||
+        !session.runLeaseExpiresAt ||
+        session.runLeaseExpiresAt <= now ||
+        session.interruptRequestedAt
+      )
+        throw new ConflictException("The requested live turn is unavailable");
+      const connection = this.runner.connection?.(sessionId, turnId);
+      if (!connection)
+        throw new ConflictException("The requested live turn is unavailable");
+      const result = Promise.resolve(action(connection)).then(
+        (value) => ({ ok: true as const, value }),
+        () => ({ ok: false as const }),
+      );
+      return { result };
+    });
+    const result = await dispatched.result;
+    if (!result.ok)
+      throw new ConflictException(
+        "Codex did not confirm the live operation. Check session status before retrying.",
+      );
+    return result.value;
+  }
+
+  steer(
+    actorId: string,
+    sessionId: string,
+    turnId: string,
+    text: string,
+    requestId: string,
+    chatId?: bigint,
+  ) {
+    return this.live(
+      actorId,
+      sessionId,
+      turnId,
+      async (connection) => {
+        const reply = connection.steer(text, requestId);
+        if (!reply)
+          throw new ConflictException("The turn is not ready for steering");
+        await reply;
+        return { accepted: true, turnId };
+      },
+      chatId,
+    );
+  }
+
+  answer(
+    actorId: string,
+    sessionId: string,
+    turnId: string,
+    interactionId: string,
+    reply: Parameters<AppServerSession["reply"]>[1],
+    chatId?: bigint,
+  ) {
+    return this.live(
+      actorId,
+      sessionId,
+      turnId,
+      (connection) => {
+        if (!connection.reply(interactionId, reply))
+          throw new ConflictException(
+            "The request expired or the answer is invalid",
+          );
+        return { sent: true };
+      },
+      chatId,
+    );
   }
 
   async interrupt(actorId: string, sessionId: string, turnId: string) {
@@ -1449,7 +1665,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         s.runLeaseExpiresAt <= now ||
         t?.status !== "RUNNING"
       ) {
-        this.runner.interrupt(sessionId, turnId);
+        this.runner.abort?.(sessionId, turnId);
         return;
       }
       if (
@@ -1641,7 +1857,23 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           where: { id: sessionId },
           data: { codexThreadId: event.payload.thread_id },
         });
-      if (turnId && event.type === "turn.completed") {
+      if (
+        turnId &&
+        event.type === "turn.started" &&
+        !t.codexTurnId &&
+        typeof event.payload.codexTurnId === "string"
+      )
+        await tx.proboxAiTurn.update({
+          where: { id: turnId },
+          data: { codexTurnId: event.payload.codexTurnId },
+        });
+      if (
+        turnId &&
+        ["turn.completed", "turn.failed", "turn.interrupted"].includes(
+          event.type,
+        ) &&
+        event.payload.usage
+      ) {
         const usage =
           event.payload.usage && typeof event.payload.usage === "object"
             ? (event.payload.usage as Record<string, unknown>)
@@ -1654,12 +1886,21 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             outputTokens: numberOrNull(usage.output_tokens),
             reasoningTokens: numberOrNull(usage.reasoning_output_tokens),
             usageProvenance: {
-              source: "RUNNER_TURN_COMPLETED",
+              source:
+                event.type === "turn.completed"
+                  ? "RUNNER_TURN_COMPLETED"
+                  : "RUNNER_TURN_TERMINAL",
               eventSequence: recorded.sequence,
               providerId: s.providerId,
               model: s.effectiveModel ?? s.model,
               observedAt: now.toISOString(),
               reportedUsage: historyJson(usage),
+              ...(event.payload.byAgent
+                ? { byAgent: historyJson(event.payload.byAgent) }
+                : {}),
+              ...(event.payload.incomplete === true
+                ? { incomplete: true }
+                : {}),
               normalizedCost: null,
               costNormalization: "NOT_AVAILABLE_NO_PRICING_ASSUMPTION",
             },

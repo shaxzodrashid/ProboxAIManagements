@@ -1,12 +1,20 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { isAbsolute } from "node:path";
+import { isWithin } from "../storage/workspace-path-policy.service";
 import { StringDecoder } from "node:string_decoder";
 import { backendReleaseVersion } from "../release-version";
 import type { RunnerEvent, RunnerOptions } from "./proboxai-runner.service";
+import { historyText } from "./session-history";
 
-const record = (v: unknown): Record<string, unknown> =>
-  v && typeof v === "object" && !Array.isArray(v)
-    ? (v as Record<string, unknown>)
+type Json = Record<string, unknown>;
+const record = (value: unknown): Json =>
+  value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Json)
     : {};
+const textInput = (text: string) => [{ type: "text", text, text_elements: [] }];
+const safeText = (value: unknown, limit = 2000) =>
+  typeof value === "string" ? historyText(value.slice(0, limit)) : "";
 const types: Record<string, string> = {
   agentMessage: "agent_message",
   commandExecution: "command_execution",
@@ -17,136 +25,821 @@ const types: Record<string, string> = {
   webSearch: "web_search",
 };
 
-/** One app-server process per managed turn. Durable callbacks apply backpressure.
- * The wire protocol uses snapshots at the public boundary, never appendable deltas.
+export interface LiveQuestion {
+  id: string;
+  question: string;
+  options: { label: string; description: string }[];
+}
+
+export interface Interaction {
+  id: string;
+  kind: "question" | "command" | "file";
+  threadId: string;
+  turnId: string;
+  expiresAt: string;
+  questions?: LiveQuestion[];
+  summary?: string;
+  canApprove?: boolean;
+  itemId?: string;
+}
+
+type Reply = {
+  decision?: "accept" | "decline";
+  answers?: Record<string, string>;
+};
+type GoalUpdate = {
+  objective?: string;
+  tokenBudget?: number | null;
+  status?: "active" | "paused";
+};
+const usageFields = {
+  total_tokens: "totalTokens",
+  cache_write_input_tokens: "cacheWriteInputTokens",
+  input_tokens: "inputTokens",
+  cached_input_tokens: "cachedInputTokens",
+  output_tokens: "outputTokens",
+  reasoning_output_tokens: "reasoningOutputTokens",
+} as const;
+
+function tokenDelta(total: Json, baseline: Json) {
+  return Object.fromEntries(
+    Object.entries(usageFields).flatMap(([key, field]) => {
+      const value = total[field];
+      const previous = baseline[field];
+      if (
+        typeof value !== "number" ||
+        !Number.isSafeInteger(value) ||
+        value < 0
+      )
+        return [];
+      return [
+        [
+          key,
+          typeof previous === "number" && previous <= value
+            ? value - previous
+            : value,
+        ],
+      ];
+    }),
+  );
+}
+
+/** One private stdio connection for the lifetime of the leased run, including
+ * automatic goal continuations. The persisted Codex thread survives process exit.
  */
-export async function runAppServerSession(
-  child: ChildProcessWithoutNullStreams,
-  options: RunnerOptions,
-  onEvent: (event: RunnerEvent) => Promise<void>,
-  prepareItem: (
-    item: Record<string, unknown>,
-  ) => Promise<Record<string, unknown>>,
-): Promise<number> {
-  let requestId = 0,
-    threadId = "",
-    turnId = "",
-    exitCode: number | null = null;
-  let usage: Record<string, unknown> = {};
-  const pending = new Map<
+export class AppServerSession {
+  private nextId = 0;
+  private readonly pending = new Map<
     number,
     {
-      resolve(v: Record<string, unknown>): void;
-      reject(e: Error): void;
+      resolve(value: Json): void;
+      reject(error: Error): void;
       timer: NodeJS.Timeout;
     }
   >();
-  const items = new Map<string, Record<string, unknown>>();
-  const failPending = (error: Error) => {
-    for (const waiter of pending.values()) {
+  private readonly interactions = new Map<
+    string,
+    {
+      public: Interaction;
+      wireId: string | number;
+      choices?: Map<string, string[]>;
+      timer: NodeJS.Timeout;
+    }
+  >();
+  private readonly items = new Map<string, Json>();
+  private readonly dirty = new Set<string>();
+  private readonly agents = new Map<string, string>();
+  private readonly usage = new Map<string, Json>();
+  private readonly baseline = new Map<string, Json>();
+  private estimatedRootBaseline = false;
+  private readonly active = new Map<string, string>();
+  private lastFlush = 0;
+  private root = "";
+  private closing = false;
+  private requestedStop = false;
+  private interruptingTurn?: string;
+  private code?: number;
+  private goalState: string | undefined;
+  private settle?: NodeJS.Timeout;
+  private deadline?: NodeJS.Timeout;
+  private stopDeadline?: NodeJS.Timeout;
+  private startedTurn = false;
+  private readonly steering = new Map<
+    string,
+    { text: string; receipt: Promise<Json> }
+  >();
+  private readonly finishedTurns = new Map<string, string>();
+  private readonly answered = new Map<
+    string | number,
+    { id: string; decision?: Reply["decision"] }
+  >();
+  private readonly pump: Promise<void>;
+
+  constructor(
+    private readonly child: ChildProcessWithoutNullStreams,
+    private readonly options: RunnerOptions,
+    private readonly onEvent: (event: RunnerEvent) => Promise<void>,
+    private readonly prepareItem: (item: Json) => Promise<Json>,
+    private readonly nativeApprovals = false,
+    private readonly terminate = () => child.kill(),
+  ) {
+    child.stdin.on("error", (error) => this.abort(error));
+    child.on("error", (error) => this.abort(error));
+    this.pump = this.consume().catch((error: Error) => {
+      this.abort(error);
+      throw error;
+    });
+    void this.pump.catch(() => undefined);
+    // A token budget is advisory. Bound unattended work independently.
+    this.deadline = setTimeout(() => this.interrupt(), 2 * 60 * 60 * 1000);
+    this.deadline.unref();
+  }
+
+  async run() {
+    const { threadId, model, providerId, cwd, sandbox, reasoningEffort, mode } =
+      this.options;
+    const approvalPolicy = this.nativeApprovals ? "on-request" : "never";
+    try {
+      await this.request("initialize", {
+        clientInfo: { name: "proboxai", version: backendReleaseVersion },
+        capabilities: { experimentalApi: true },
+      });
+      this.write({ method: "initialized" });
+      const response = await this.request(
+        threadId ? "thread/resume" : "thread/start",
+        {
+          ...(threadId
+            ? {
+                threadId,
+                excludeTurns: true,
+                // The resume page asks Codex to replay its cumulative usage
+                // baseline without returning the prior turn contents.
+                initialTurnsPage: { limit: 1, itemsView: "notLoaded" },
+              }
+            : {}),
+          model,
+          modelProvider: providerId,
+          cwd,
+          sandbox,
+          approvalPolicy,
+          runtimeWorkspaceRoots: [cwd],
+          approvalsReviewer: "user",
+          ...(reasoningEffort
+            ? { config: { model_reasoning_effort: reasoningEffort } }
+            : {}),
+        },
+        (result) => {
+          const id = record(result.thread).id;
+          if (
+            typeof id !== "string" ||
+            !/^[a-zA-Z0-9_-]{1,128}$/.test(id) ||
+            (threadId && id !== threadId)
+          )
+            throw new Error("Runner returned an unexpected thread identity");
+          this.root = id;
+        },
+      );
+      await this.emit("thread.started", { thread_id: this.root });
+      if (!this.requestedStop) {
+        const selectedModel = model ?? response.model;
+        await this.request(
+          "turn/start",
+          {
+            threadId: this.root,
+            input: textInput(this.options.prompt),
+            ...(this.options.turnId
+              ? { clientUserMessageId: this.options.turnId }
+              : {}),
+            cwd,
+            model,
+            effort: reasoningEffort,
+            approvalPolicy,
+            ...(typeof selectedModel === "string"
+              ? {
+                  collaborationMode: {
+                    mode: mode ?? "default",
+                    settings: {
+                      model: selectedModel,
+                      reasoning_effort: reasoningEffort,
+                      developer_instructions: null,
+                    },
+                  },
+                }
+              : {}),
+          },
+          (result) => {
+            const id = record(result.turn).id;
+            if (typeof id === "string" && this.code === undefined)
+              this.active.set(this.root, id);
+            if (this.requestedStop && id) this.sendInterrupt();
+          },
+        );
+      }
+      await this.pump;
+      if (this.code === undefined)
+        throw new Error("Runner closed without a terminal turn event");
+      return this.code;
+    } catch (error) {
+      this.abort(error as Error);
+      throw error;
+    } finally {
+      clearTimeout(this.deadline);
+      clearTimeout(this.stopDeadline);
+      clearTimeout(this.settle);
+      this.clearInteractions();
+    }
+  }
+
+  steer(text: string, requestId: string) {
+    const saved = this.steering.get(requestId);
+    if (saved) {
+      if (text !== saved.text)
+        throw new Error("Steering request ID was reused");
+      return saved.receipt;
+    }
+    const turn = this.active.get(this.root);
+    if (
+      !turn ||
+      this.requestedStop ||
+      this.closing ||
+      this.steering.size >= 256
+    )
+      return null;
+    const receipt = this.request("turn/steer", {
+      threadId: this.root,
+      expectedTurnId: turn,
+      input: textInput(text),
+      clientUserMessageId: requestId,
+    }).then(async (result) => {
+      await this.emit("input.steered", {
+        requestId,
+        codexTurnId: turn,
+        text: safeText(text, 8000),
+      });
+      return result;
+    });
+    this.steering.set(requestId, { text, receipt });
+    return receipt;
+  }
+
+  interrupt() {
+    if (this.closing) return false;
+    if (this.requestedStop) return true;
+    this.requestedStop = true;
+    this.clearInteractions();
+    this.stopDeadline = setTimeout(
+      () => this.abort(new Error("Runner interruption timed out")),
+      10000,
+    );
+    this.stopDeadline.unref();
+    if (!this.sendInterrupt() && this.code !== undefined) {
+      this.code = 1;
+      this.finish();
+    } else if (!this.startedTurn && !this.active.has(this.root)) {
+      // The response to a turn/start already in flight will send the interrupt.
+      if (!this.root) this.shutdown();
+    }
+    return true;
+  }
+
+  private sendInterrupt() {
+    const turnId = this.active.get(this.root);
+    if (!turnId || this.closing) return false;
+    if (turnId === this.interruptingTurn) return true;
+    this.interruptingTurn = turnId;
+    void this.request("turn/interrupt", { threadId: this.root, turnId }).catch(
+      () => this.abort(new Error("Runner interruption was unconfirmed")),
+    );
+    return true;
+  }
+
+  getInteractions() {
+    return [...this.interactions.values()].map((entry) => entry.public);
+  }
+
+  reply(id: string, reply: Reply) {
+    const entry = this.interactions.get(id);
+    if (!entry || this.closing || this.requestedStop) return false;
+    let result: Json;
+    if (entry.public.kind === "question") {
+      const answers = reply.answers;
+      if (
+        !answers ||
+        reply.decision ||
+        Object.keys(answers).length !== entry.choices?.size
+      )
+        return false;
+      const mapped: [string, { answers: string[] }][] = [];
+      for (const [key, choices] of entry.choices) {
+        const answer = Object.hasOwn(answers, key) ? answers[key] : undefined;
+        if (
+          typeof answer !== "string" ||
+          !answer.trim() ||
+          answer.length > 4000
+        )
+          return false;
+        const index = /^#[1-9]\d*$/.test(answer)
+          ? Number(answer.slice(1)) - 1
+          : -1;
+        if (index >= choices.length) return false;
+        mapped.push([key, { answers: [index < 0 ? answer : choices[index]!] }]);
+      }
+      result = { answers: Object.fromEntries(mapped) };
+    } else {
+      if (
+        reply.answers ||
+        !reply.decision ||
+        (reply.decision === "accept" && !entry.public.canApprove)
+      )
+        return false;
+      result = { decision: reply.decision };
+    }
+    this.write({ id: entry.wireId, result });
+    if (this.answered.size < 256)
+      this.answered.set(entry.wireId, { id, decision: reply.decision });
+    this.removeInteraction(id);
+    return true;
+  }
+
+  async goal(update?: GoalUpdate | null) {
+    if (!this.root || !this.startedTurn || this.closing || this.requestedStop)
+      throw new Error("Active Codex turn unavailable");
+    if (update === null) {
+      await this.request("thread/goal/clear", {
+        threadId: this.root,
+        origin: "user",
+      });
+      return null;
+    }
+    const response = await this.request(
+      update ? "thread/goal/set" : "thread/goal/get",
+      {
+        threadId: this.root,
+        ...(update ? { ...update, origin: "user" } : {}),
+      },
+    );
+    return response.goal ? this.projectGoal(response.goal) : null;
+  }
+
+  close() {
+    this.abort(new Error("Runner is shutting down"));
+  }
+
+  private write(message: Json) {
+    if (this.child.stdin.destroyed || this.child.stdin.writableEnded)
+      throw new Error("Runner input is closed");
+    this.child.stdin.write(JSON.stringify(message) + "\n");
+  }
+
+  private request(
+    method: string,
+    params: Json,
+    beforeResolve?: (result: Json) => void,
+  ) {
+    return new Promise<Json>((resolve, reject) => {
+      const id = ++this.nextId;
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        const error = new Error(`Runner ${method} timed out`);
+        reject(error);
+        this.abort(error);
+      }, 30000);
+      timer.unref();
+      this.pending.set(id, {
+        resolve: (value) => {
+          beforeResolve?.(value);
+          resolve(value);
+        },
+        reject,
+        timer,
+      });
+      try {
+        this.write({ id, method, params });
+      } catch (error) {
+        this.abort(error as Error);
+      }
+    });
+  }
+
+  private rejectPending(error: Error) {
+    for (const waiter of this.pending.values()) {
       clearTimeout(waiter.timer);
       waiter.reject(error);
     }
-    pending.clear();
-  };
-  const inputError = (error: Error) => {
-    failPending(error);
-    child.kill();
-  };
-  child.stdin.on("error", inputError);
-  child.on("error", inputError);
-  const dirty = new Set<string>();
-  let lastFlush = 0;
-  const write = (value: unknown) =>
-    child.stdin.write(JSON.stringify(value) + "\n");
-  const request = (
-    method: string,
-    params: unknown,
-  ): Promise<Record<string, unknown>> =>
-    new Promise((resolve, reject) => {
-      const id = ++requestId;
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        reject(new Error(`Runner ${method} timed out`));
-        child.kill();
-      }, 60000);
-      pending.set(id, { resolve, reject, timer });
-      write({ id, method, params });
-    });
-  const emit = async (type: string, payload: Record<string, unknown>) =>
-    onEvent({ type, payload, rawLine: "" });
-  const flush = async () => {
-    for (const id of dirty) {
-      const item = items.get(id);
-      if (item) await emit("item.updated", { item, snapshot: true });
-    }
-    dirty.clear();
-    lastFlush = Date.now();
-  };
-  const normalize = (raw: Record<string, unknown>) => ({
-    ...raw,
-    type: types[String(raw.type)],
-    aggregated_output: raw.aggregatedOutput,
-    exit_code: raw.exitCode,
-    status: raw.status === "inProgress" ? "in_progress" : raw.status,
-  });
-  const handle = async (message: Record<string, unknown>) => {
-    if (typeof message.id === "number" && !message.method) {
-      const waiter = pending.get(message.id);
-      if (waiter) {
-        pending.delete(message.id);
-        clearTimeout(waiter.timer);
-        if (message.error)
-          waiter.reject(
-            new Error(
-              String(record(message.error).message ?? "Runner request failed"),
-            ),
-          );
-        else waiter.resolve(record(message.result));
-      }
-      return;
-    }
-    const method = String(message.method),
-      p = record(message.params);
-    // Noninteractive managed runs never grant new approvals or answer elicitation.
-    if (message.id !== undefined) {
-      write({
-        id: message.id,
-        error: {
-          code: -32601,
-          message: "Interactive requests are unavailable in managed sessions",
+    this.pending.clear();
+  }
+
+  private abort(error: Error) {
+    this.closing = true;
+    this.rejectPending(error);
+    this.clearInteractions();
+    this.child.stdin.destroy();
+    this.terminate();
+  }
+
+  private shutdown() {
+    this.closing = true;
+    this.child.stdin.end();
+    const fallback = setTimeout(() => this.terminate(), 5000);
+    fallback.unref();
+    this.child.once("close", () => clearTimeout(fallback));
+  }
+
+  private emit(type: string, payload: Json) {
+    return this.onEvent({ type, payload, rawLine: "" });
+  }
+
+  private emitItem(phase: "started" | "updated" | "completed", item: Json) {
+    if (item.type === "agent_message" && typeof item.agentId === "string")
+      return this.emit("agent.message." + phase, {
+        agentId: item.agentId,
+        parentAgentId: item.parentAgentId,
+        item: {
+          id: item.id,
+          type: item.type,
+          text: safeText(item.text, 16384),
         },
       });
-      await emit("runner.error", {
-        message: "Runner requested unsupported interactive input",
-        method,
+    return this.emit("item." + phase, { item, snapshot: true });
+  }
+
+  private async flush() {
+    for (const key of this.dirty) {
+      const item = this.items.get(key);
+      if (item) await this.emitItem("updated", item);
+    }
+    this.dirty.clear();
+    this.lastFlush = Date.now();
+  }
+
+  private removeInteraction(id: string) {
+    clearTimeout(this.interactions.get(id)?.timer);
+    this.interactions.delete(id);
+  }
+
+  private clearInteractions(threadId?: string, turnId?: string) {
+    for (const [id, entry] of this.interactions)
+      if (
+        !threadId ||
+        (entry.public.threadId === threadId && entry.public.turnId === turnId)
+      )
+        this.removeInteraction(id);
+  }
+
+  private rejectRequest(id: string | number, method: string) {
+    const result =
+      method === "item/tool/requestUserInput"
+        ? { answers: {} }
+        : method === "mcpServer/elicitation/request"
+          ? { action: "decline" }
+          : method === "item/permissions/requestApproval"
+            ? { permissions: {}, scope: "turn" }
+            : method.endsWith("/requestApproval")
+              ? { decision: "decline" }
+              : null;
+    this.write(
+      result
+        ? { id, result }
+        : { id, error: { code: -32601, message: "Unsupported request" } },
+    );
+  }
+
+  private async interactiveRequest(
+    wireId: string | number,
+    method: string,
+    params: Json,
+  ) {
+    const threadId = params.threadId;
+    const turnId = params.turnId;
+    const kind =
+      method === "item/tool/requestUserInput"
+        ? "question"
+        : method === "item/commandExecution/requestApproval"
+          ? "command"
+          : method === "item/fileChange/requestApproval"
+            ? "file"
+            : null;
+    if (
+      !kind ||
+      typeof threadId !== "string" ||
+      !this.owns(threadId) ||
+      typeof turnId !== "string" ||
+      this.active.get(threadId) !== turnId ||
+      this.requestedStop ||
+      this.interactions.size >= 32
+    ) {
+      this.rejectRequest(wireId, method);
+      return;
+    }
+    const id = randomUUID();
+    const timeout = 10 * 60 * 1000;
+    const view: Interaction = {
+      id,
+      kind,
+      threadId,
+      turnId,
+      expiresAt: new Date(Date.now() + timeout).toISOString(),
+    };
+    const choices = new Map<string, string[]>();
+    if (kind === "question") {
+      const questions = Array.isArray(params.questions)
+        ? params.questions.map(record)
+        : [];
+      if (
+        !questions.length ||
+        questions.length > 8 ||
+        questions.some(
+          (q) =>
+            q.isSecret ||
+            typeof q.id !== "string" ||
+            !/^[a-zA-Z0-9_-]{1,128}$/.test(q.id),
+        )
+      ) {
+        this.rejectRequest(wireId, method);
+        return;
+      }
+      view.questions = questions.map((question) => {
+        const key = String(question.id);
+        const options = Array.isArray(question.options)
+          ? question.options.slice(0, 8).map(record)
+          : [];
+        choices.set(
+          key,
+          options.map((option) => String(option.label ?? "")),
+        );
+        return {
+          id: key,
+          question: safeText(question.question),
+          options: options.map((option) => ({
+            label: safeText(option.label, 100),
+            description: safeText(option.description, 300),
+          })),
+        };
+      });
+      if (choices.size !== questions.length) {
+        this.rejectRequest(wireId, method);
+        return;
+      }
+    } else {
+      const detail = kind === "command" ? params.command : params.reason;
+      if (typeof params.itemId === "string")
+        view.itemId = safeText(params.itemId, 128);
+      const approvalCwd = params.cwd;
+      const directoryAllowed =
+        approvalCwd == null ||
+        (typeof approvalCwd === "string" &&
+          isAbsolute(approvalCwd) &&
+          isWithin(this.options.cwd, approvalCwd));
+      view.summary = safeText(detail);
+      if (kind === "file" && !view.summary)
+        view.summary = "Apply the pending Codex patch.";
+
+      // These approvals can escape Codex's own sandbox. Only a deployment with
+      // an independent runtime boundary may enable affirmative decisions.
+      view.canApprove =
+        this.nativeApprovals &&
+        directoryAllowed &&
+        (params.kind === undefined ||
+          params.kind === "command" ||
+          params.kind === "humanCommand") &&
+        !params.additionalPermissions &&
+        !params.networkApprovalContext &&
+        !params.grantRoot &&
+        (!Array.isArray(params.availableDecisions) ||
+          params.availableDecisions.includes("accept")) &&
+        (kind === "file" ||
+          (typeof detail === "string" &&
+            detail.length <= 2000 &&
+            view.summary === detail));
+    }
+    const timer = setTimeout(() => {
+      this.removeInteraction(id);
+      try {
+        this.rejectRequest(wireId, method);
+      } catch {
+        this.abort(new Error("Runner interaction expired after disconnect"));
+      }
+    }, timeout);
+    timer.unref();
+    this.interactions.set(id, { public: view, wireId, choices, timer });
+    // Durable event triggers delivery. The live list is authoritative for whether
+    // a reply can still be sent after reconnects, timeouts or interruption.
+    await this.emit("interaction.requested", { ...view });
+  }
+
+  private owns(id: string) {
+    return id === this.root || this.agents.has(id);
+  }
+
+  private async registerAgent(id: unknown, parent: string, details: Json) {
+    if (
+      typeof id !== "string" ||
+      !/^[a-zA-Z0-9_-]{1,128}$/.test(id) ||
+      id === this.root ||
+      this.agents.has(id) ||
+      this.agents.size >= 100
+    )
+      return;
+    this.agents.set(id, parent);
+    await this.emit("agent.started", {
+      agentId: id,
+      parentAgentId: parent,
+      ...details,
+    });
+  }
+
+  private projectGoal(value: unknown) {
+    const goal = record(value);
+    return {
+      objective: safeText(goal.objective, 4000),
+      status: safeText(goal.status, 32),
+      tokenBudget:
+        typeof goal.tokenBudget === "number" ? goal.tokenBudget : null,
+      tokensUsed: typeof goal.tokensUsed === "number" ? goal.tokensUsed : null,
+      timeUsedSeconds:
+        typeof goal.timeUsedSeconds === "number" ? goal.timeUsedSeconds : null,
+    };
+  }
+
+  private finish() {
+    clearTimeout(this.settle);
+    if (!this.closing) this.shutdown();
+  }
+
+  private async handle(message: Json) {
+    if (typeof message.id === "number" && !message.method) {
+      const waiter = this.pending.get(message.id);
+      if (!waiter) return;
+      this.pending.delete(message.id);
+      clearTimeout(waiter.timer);
+      if (message.error)
+        waiter.reject(new Error("Codex rejected the requested operation"));
+      else {
+        try {
+          waiter.resolve(record(message.result));
+        } catch (error) {
+          waiter.reject(error as Error);
+        }
+      }
+      return;
+    }
+    if (this.closing) return;
+    const method = String(message.method);
+    const params = record(message.params);
+    if (typeof message.id === "number" || typeof message.id === "string") {
+      await this.interactiveRequest(message.id, method, params);
+      return;
+    }
+    if (method === "thread/started") {
+      const thread = record(params.thread);
+      if (
+        typeof thread.parentThreadId === "string" &&
+        this.owns(thread.parentThreadId)
+      )
+        await this.registerAgent(thread.id, thread.parentThreadId, {
+          nickname: safeText(thread.agentNickname, 100),
+        });
+      return;
+    }
+    const threadId = params.threadId;
+    if (typeof threadId !== "string" || !this.root || !this.owns(threadId))
+      return;
+    const root = threadId === this.root;
+    const scope = root
+      ? {}
+      : { agentId: threadId, parentAgentId: this.agents.get(threadId) };
+    if (method === "serverRequest/resolved") {
+      if (
+        typeof params.requestId === "string" ||
+        typeof params.requestId === "number"
+      ) {
+        const answered = this.answered.get(params.requestId);
+        if (answered) {
+          this.answered.delete(params.requestId);
+          await this.emit("interaction.resolved", answered);
+          return;
+        }
+      }
+      for (const [id, entry] of this.interactions) {
+        if (
+          entry.public.threadId === threadId &&
+          entry.wireId === params.requestId
+        ) {
+          this.removeInteraction(id);
+          await this.emit("interaction.resolved", { id });
+        }
+      }
+      return;
+    }
+    if (method === "thread/goal/updated" || method === "thread/goal/cleared") {
+      const goal =
+        method === "thread/goal/cleared" ? null : this.projectGoal(params.goal);
+      if (root) this.goalState = goal?.status;
+      await this.emit(root ? "goal.updated" : "agent.goal.updated", {
+        ...scope,
+        goal,
+      });
+      if (root && this.code !== undefined) this.maybeFinish();
+      return;
+    }
+    if (method === "turn/started") {
+      const id = record(params.turn).id;
+      if (typeof id !== "string") return;
+      if (root) {
+        clearTimeout(this.settle);
+        this.code = undefined;
+        this.startedTurn = true;
+      }
+      clearTimeout(this.settle);
+      this.active.set(threadId, id);
+      if (root && this.requestedStop) this.sendInterrupt();
+      await this.emit(root ? "turn.started" : "agent.turn.started", {
+        ...scope,
+        codexTurnId: id,
+        ...(root
+          ? {
+              mode: this.options.mode ?? "default",
+              providerId: this.options.providerId,
+              model: this.options.model ?? null,
+              effort: this.options.reasoningEffort ?? null,
+            }
+          : {}),
       });
       return;
     }
-    if (p.threadId && p.threadId !== threadId) return;
-    if (p.turnId && turnId && p.turnId !== turnId) return;
-    if (method === "turn/started") {
-      turnId = String(record(p.turn).id ?? "");
-      await emit("turn.started", {});
-    } else if (method === "item/started" || method === "item/completed") {
-      const raw = record(p.item);
-      if (!types[String(raw.type)] || typeof raw.id !== "string") return;
-      const item = await prepareItem(normalize(raw));
-      if (method === "item/completed") {
-        // Some providers omit final aggregate text; retain the streamed snapshot.
-        const old = items.get(raw.id);
-        if (item.aggregated_output == null && old?.aggregated_output != null)
-          item.aggregated_output = old.aggregated_output;
-        if (item.type === "agent_message" && !item.text && old?.text)
-          item.text = old.text;
+    const activeTurn = this.active.get(threadId);
+    if (method === "thread/tokenUsage/updated") {
+      const counters = record(params.tokenUsage);
+      const total = record(counters.total);
+      if (!Object.keys(total).length) return;
+      if (
+        !params.turnId ||
+        (params.turnId !== activeTurn &&
+          params.turnId !== this.finishedTurns.get(threadId))
+      ) {
+        if (!this.usage.has(threadId)) this.baseline.set(threadId, total);
+        return;
       }
-      items.set(raw.id, item);
-      dirty.delete(raw.id);
-      await emit(
-        method === "item/started" ? "item.started" : "item.completed",
-        { item, snapshot: true },
-      );
-      if (method === "item/completed") items.delete(raw.id);
+      if (root && this.options.threadId && !this.baseline.has(threadId)) {
+        const last = record(counters.last);
+        // Older binaries can omit replay. Use the first reported response
+        // count as a lower bound instead of charging the thread's history.
+        // If the response count is unavailable, start counting after this
+        // observation and report the aggregate as incomplete.
+        const estimated = Object.fromEntries(
+          Object.values(usageFields).flatMap((field) => {
+            const seen = total[field];
+            const latest = last[field];
+            return typeof seen === "number"
+              ? [
+                  [
+                    field,
+                    typeof latest === "number" &&
+                    Number.isSafeInteger(latest) &&
+                    latest >= 0 &&
+                    latest <= seen
+                      ? seen - latest
+                      : seen,
+                  ],
+                ]
+              : [];
+          }),
+        );
+        this.estimatedRootBaseline = true;
+        this.baseline.set(threadId, estimated);
+      }
+      this.usage.set(threadId, total);
+      await this.emit("usage.updated", {
+        ...scope,
+        usage: tokenDelta(total, this.baseline.get(threadId) ?? {}),
+      });
+      return;
+    }
+    if (params.turnId && params.turnId !== activeTurn) return;
+    if (!activeTurn) return;
+    if (method === "turn/plan/updated") {
+      const plan = Array.isArray(params.plan)
+        ? params.plan
+            .slice(0, 50)
+            .map(record)
+            .map((step) => ({
+              step: safeText(step.step, 500),
+              status: safeText(step.status, 32),
+            }))
+        : [];
+      await this.emit("plan.updated", {
+        ...scope,
+        explanation: safeText(params.explanation),
+        plan,
+      });
+    } else if (method === "item/started" || method === "item/completed") {
+      await this.handleItem(method, record(params.item), threadId, scope);
+    } else if (method === "item/mcpToolCall/progress") {
+      const item = this.items.get(`${threadId}:${String(params.itemId)}`);
+      if (item && typeof params.message === "string") {
+        item.progress = params.message.slice(0, 65536);
+        await this.emitItem("updated", item);
+      }
     } else if (
       [
         "item/agentMessage/delta",
@@ -154,112 +847,188 @@ export async function runAppServerSession(
         "item/fileChange/outputDelta",
       ].includes(method)
     ) {
-      if (typeof p.itemId !== "string" || typeof p.delta !== "string") return;
-      let item = items.get(p.itemId);
+      if (typeof params.itemId !== "string" || typeof params.delta !== "string")
+        return;
+      const key = `${threadId}:${params.itemId}`;
+      let item = this.items.get(key);
       if (!item && method === "item/agentMessage/delta") {
-        item = { id: p.itemId, type: "agent_message", text: "" };
-        items.set(p.itemId, item);
+        item = {
+          id: root ? params.itemId : `${threadId}_${params.itemId}`,
+          type: "agent_message",
+          ...scope,
+          text: "",
+        };
+        this.items.set(key, item);
       }
       if (!item) return;
       const field =
         method === "item/agentMessage/delta" ? "text" : "aggregated_output";
-      item[field] = (String(item[field] ?? "") + p.delta).slice(0, 1024 * 1024);
-      dirty.add(p.itemId);
-      // Coalesce only replaceable display snapshots; lifecycle events stay ordered.
-      if (Date.now() - lastFlush >= 50) await flush();
-    } else if (method === "thread/tokenUsage/updated") {
-      usage = record(record(p.tokenUsage).total);
-    } else if (method === "item/mcpToolCall/progress") {
-      const item =
-        typeof p.itemId === "string" ? items.get(p.itemId) : undefined;
-      if (item && typeof p.message === "string") {
-        item.progress = p.message.slice(0, 65536);
-        await emit("item.updated", { item, snapshot: true });
-      }
-    } else if (method === "error") {
-      await emit("runner.error", { message: record(p.error).message });
+      item[field] = (String(item[field] ?? "") + params.delta).slice(
+        0,
+        1024 * 1024,
+      );
+      this.dirty.add(key);
+      if (Date.now() - this.lastFlush >= 100) await this.flush();
+    } else if (method === "error" && params.willRetry !== true) {
+      if (root) await this.emit("runner.error", {});
     } else if (method === "turn/completed") {
-      await flush();
-      const turn = record(p.turn);
-      exitCode = turn.status === "completed" ? 0 : 1;
-      await emit(exitCode === 0 ? "turn.completed" : "turn.failed", {
-        error: turn.error,
-        usage: {
-          input_tokens: usage.inputTokens,
-          cached_input_tokens: usage.cachedInputTokens,
-          output_tokens: usage.outputTokens,
-          reasoning_output_tokens: usage.reasoningOutputTokens,
-        },
-      });
-      child.stdin.end();
+      const turn = record(params.turn);
+      if (turn.id !== activeTurn) return;
+      this.active.delete(threadId);
+      this.finishedTurns.set(threadId, activeTurn);
+      this.clearInteractions(threadId, activeTurn);
+      await this.flush();
+      if (!root) {
+        await this.emit("agent.turn.completed", {
+          ...scope,
+          status: safeText(turn.status, 32),
+          codexTurnId: activeTurn,
+        });
+      } else {
+        this.code = turn.status === "completed" ? 0 : 1;
+      }
+      this.maybeFinish();
     }
-  };
-  const consume = (async () => {
+  }
+
+  private async handleItem(
+    method: string,
+    raw: Json,
+    threadId: string,
+    scope: Json,
+  ) {
+    if (typeof raw.id !== "string") return;
+    const completed = method === "item/completed";
+    if (raw.type === "subAgentActivity") {
+      if (!completed) return;
+      await this.registerAgent(raw.agentThreadId, threadId, {
+        path: safeText(raw.agentPath, 100),
+        model: safeText(raw.model, 100),
+        effort: safeText(raw.reasoningEffort, 32),
+      });
+      if (
+        typeof raw.agentThreadId === "string" &&
+        this.agents.get(raw.agentThreadId) === threadId
+      )
+        await this.emit("agent.activity", {
+          agentId: raw.agentThreadId,
+          parentAgentId: threadId,
+          kind: safeText(raw.kind, 32),
+        });
+      return;
+    }
+    if (
+      raw.type === "collabAgentToolCall" &&
+      Array.isArray(raw.receiverThreadIds)
+    )
+      for (const id of raw.receiverThreadIds)
+        await this.registerAgent(id, threadId, {});
+    if (
+      raw.type === "agentMessage" &&
+      raw.delivery === "async" &&
+      Array.isArray(raw.questions)
+    ) {
+      if (completed)
+        await this.emit("question.async", {
+          ...scope,
+          id: raw.id,
+          questions: raw.questions
+            .slice(0, 8)
+            .map(record)
+            .map((q) => ({
+              question: safeText(q.title),
+              options: Array.isArray(q.options)
+                ? q.options.slice(0, 8).map((s) => safeText(s, 300))
+                : [],
+            })),
+        });
+      return;
+    }
+    if (raw.type === "plan") {
+      if (completed)
+        await this.emit("plan.proposed", {
+          ...scope,
+          text: safeText(raw.text, 16000),
+        });
+      return;
+    }
+    const type = types[String(raw.type)];
+    if (!type) return;
+    const key = `${threadId}:${raw.id}`;
+    const old = this.items.get(key);
+    const item = await this.prepareItem({
+      ...raw,
+      ...scope,
+      type,
+      id: threadId === this.root ? raw.id : `${threadId}_${raw.id}`,
+      aggregated_output: raw.aggregatedOutput ?? old?.aggregated_output,
+      exit_code: raw.exitCode,
+      text: raw.text || old?.text,
+      status: raw.status === "inProgress" ? "in_progress" : raw.status,
+    });
+    this.dirty.delete(key);
+    if (completed) this.items.delete(key);
+    else this.items.set(key, item);
+    await this.emitItem(completed ? "completed" : "started", item);
+  }
+
+  private maybeFinish() {
+    if (this.code === undefined || (this.active.size && !this.requestedStop))
+      return;
+    const delay =
+      this.goalState === "active" && this.code === 0 && !this.requestedStop
+        ? 15000
+        : 250;
+
+    clearTimeout(this.settle);
+    this.settle = setTimeout(() => this.finish(), delay);
+    this.settle.unref();
+  }
+
+  private async consume() {
     const decoder = new StringDecoder("utf8");
     let remainder = "";
-    for await (const chunk of child.stdout) {
+    for await (const chunk of this.child.stdout) {
       remainder += decoder.write(chunk);
+      const lines = remainder.split("\n");
+      remainder = lines.pop() ?? "";
       if (remainder.length > 16 * 1024 * 1024)
-        throw new Error("Runner frame exceeds delivery limit");
-      let newline: number;
-      while ((newline = remainder.indexOf("\n")) >= 0) {
-        const line = remainder.slice(0, newline).trim();
-        remainder = remainder.slice(newline + 1);
-        if (line) await handle(record(JSON.parse(line)));
+        throw new Error("Runner frame exceeds limit");
+      for (const line of lines) {
+        if (line.length > 16 * 1024 * 1024)
+          throw new Error("Runner frame exceeds limit");
+        if (line.trim()) await this.handle(record(JSON.parse(line)));
       }
     }
     remainder += decoder.end();
-    if (remainder.trim()) await handle(record(JSON.parse(remainder)));
-    if (exitCode === null)
+    if (remainder.trim()) await this.handle(record(JSON.parse(remainder)));
+    this.rejectPending(
+      new Error("Runner closed without a terminal turn event"),
+    );
+    if (this.code === undefined)
       throw new Error("Runner closed without a terminal turn event");
-    return exitCode;
-  })();
-  // Attach failure handling before waiting for handshake replies.
-  void consume.catch((error) => {
-    for (const waiter of pending.values()) {
-      clearTimeout(waiter.timer);
-      waiter.reject(error as Error);
-    }
-    pending.clear();
-    child.kill();
-  });
-  try {
-    await request("initialize", {
-      clientInfo: { name: "proboxai", version: backendReleaseVersion },
-      capabilities: { experimentalApi: false },
-    });
-    write({ method: "initialized", params: {} });
-    const started = await request(
-      options.threadId ? "thread/resume" : "thread/start",
+    const byAgent = [...this.usage].map(([threadId, total]) => ({
+      threadId,
+      parentThreadId: this.agents.get(threadId) ?? null,
+      usage: tokenDelta(total, this.baseline.get(threadId) ?? {}),
+    }));
+    const usage: Record<string, number> = {};
+    for (const agent of byAgent)
+      for (const [key, count] of Object.entries(agent.usage))
+        usage[key] = (usage[key] ?? 0) + count;
+    await this.emit(
+      this.code === 0
+        ? "turn.completed"
+        : this.requestedStop
+          ? "turn.interrupted"
+          : "turn.failed",
       {
-        ...(options.threadId ? { threadId: options.threadId } : {}),
-        model: options.model,
-        modelProvider: options.providerId,
-        cwd: options.cwd,
-        sandbox: options.sandbox,
-        approvalPolicy: "never",
+        usage,
+        byAgent,
+        incomplete:
+          this.estimatedRootBaseline ||
+          [this.root, ...this.agents.keys()].some((id) => !this.usage.has(id)),
       },
     );
-    threadId = String(record(started.thread).id ?? "");
-    if (!threadId) throw new Error("Runner did not return a thread identity");
-    await emit("thread.started", { thread_id: threadId });
-    await request("turn/start", {
-      threadId,
-      input: [{ type: "text", text: options.prompt, text_elements: [] }],
-      cwd: options.cwd,
-      model: options.model,
-      effort: options.reasoningEffort,
-      approvalPolicy: "never",
-    });
-    return await consume;
-  } finally {
-    child.stdin.off("error", inputError);
-    child.off("error", inputError);
-    for (const waiter of pending.values()) {
-      clearTimeout(waiter.timer);
-      waiter.reject(new Error("Runner session closed"));
-    }
-    pending.clear();
-    if (exitCode === null) child.kill();
   }
 }

@@ -90,7 +90,7 @@ function setup() {
   };
   const identities = { actor: jest.fn(async () => actor) };
   const projects = { get: jest.fn(), downloadFile: jest.fn() };
-  const sessions = { get: jest.fn() };
+  const sessions = { get: jest.fn(), live: jest.fn() };
   const createRelay = () =>
     new TelegramSessionRelay(
       prisma as never,
@@ -114,6 +114,55 @@ function setup() {
 }
 
 describe("Telegram persisted session relay", () => {
+  it("relays a current question with a selectable answer and skips a stale historical request", async () => {
+    const h = setup();
+    h.final.status = "RUNNING";
+    const id = "b3c37d02-fdfd-46b0-9524-16cf31242031";
+    h.rows.splice(
+      0,
+      h.rows.length,
+      {
+        id: "stale",
+        sequence: 1,
+        turnId: "turn-1",
+        type: "interaction.requested",
+        rawPayload: { item: undefined, id: "stale" } as { item: unknown },
+      },
+      {
+        id: "current",
+        sequence: 2,
+        turnId: "turn-1",
+        type: "interaction.requested",
+        rawPayload: { item: undefined, id } as { item: unknown },
+      },
+    );
+    h.sessions.live.mockResolvedValue([
+      {
+        id,
+        kind: "question",
+        questions: [
+          {
+            id: "approach",
+            question: "Which approach?",
+            options: [{ label: "Quick", description: "Short" }],
+          },
+        ],
+      },
+    ]);
+    await h.createRelay().tick();
+    expect(h.telegram.sendMessage).toHaveBeenCalledTimes(1);
+    expect(h.telegram.sendMessage).toHaveBeenCalledWith(
+      42n,
+      expect.stringContaining("Which approach?"),
+      expect.objectContaining({
+        inline_keyboard: [
+          [{ text: "Quick", callback_data: "answer:" + id + ":1" }],
+        ],
+      }),
+    );
+    expect(h.binding.lastSequence).toBe(2);
+  });
+
   it("tracks the accepted turn inline and sends only its separate final answer", async () => {
     const h = setup();
     h.telegram.widgetsEnabled = true;

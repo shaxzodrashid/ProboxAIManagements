@@ -1,4 +1,4 @@
-import { Injectable, Logger } from "@nestjs/common";
+import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import {
   ChildProcessWithoutNullStreams,
   execFile,
@@ -9,9 +9,12 @@ import { mkdir, appendFile, realpath, open } from "node:fs/promises";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
-import { WorkspacePathPolicy } from "../storage/workspace-path-policy.service";
+import {
+  isWithin,
+  WorkspacePathPolicy,
+} from "../storage/workspace-path-policy.service";
 import { archiveRunnerEvent, historyText } from "./session-history";
-import { runAppServerSession } from "./app-server-session";
+import { AppServerSession } from "./app-server-session";
 import { catalogFilePath } from "./model-catalog.service";
 import {
   imageEditorPilotOverride,
@@ -32,6 +35,7 @@ export interface RunnerOptions {
   model?: string;
   providerId: string;
   reasoningEffort?: string;
+  mode?: "plan" | "default";
   threadId?: string;
   imageEditorActor?: ImageEditorPilotActor;
 }
@@ -42,8 +46,8 @@ export interface RunnerEvent {
 }
 
 @Injectable()
-export class ProboxAiRunner {
-  private readonly logger = new Logger(ProboxAiRunner.name);
+export class ProboxAiRunner implements OnModuleDestroy {
+  private readonly connections = new Map<string, AppServerSession>();
   private readonly processes = new Map<
     string,
     ChildProcessWithoutNullStreams
@@ -76,61 +80,69 @@ export class ProboxAiRunner {
     );
     this.assertSafeCwd(options.cwd);
     const bin = process.env.PROBOXAI_BIN ?? "proboxai";
+    const sandbox = options.mode === "plan" ? "read-only" : options.sandbox;
+    const isolated = process.env.PROBOXAI_ISOLATED_RUNNER === "true";
+    if (sandbox === "danger-full-access" && !isolated)
+      throw new Error("Full access requires an independently isolated runner");
     const args = [
-      "exec",
-      "--json",
-      "--skip-git-repo-check",
-      "--sandbox",
-      options.sandbox,
-      "-C",
-      options.cwd,
+      "app-server",
+      "--listen",
+      "stdio://",
+      "-c",
+      "model_provider=" + JSON.stringify(options.providerId),
+      "-c",
+      "tools.update_plan.enabled=true",
+      "-c",
+      "features.goals=true",
+      "-c",
+      "features.multi_agent_v2=true",
+      "-c",
+      "tools.experimental_request_user_input.enabled=true",
+      "-c",
+      'shell_environment_policy.exclude=["*TOKEN*","*SECRET*","*PASSWORD*","*API_KEY*","*ACCESS_KEY*","AWS_*"]',
+      "-c",
+      "sandbox_workspace_write.writable_roots=[]",
+      "-c",
+      "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+      "-c",
+      "sandbox_workspace_write.exclude_slash_tmp=true",
     ];
-    args.push("-c", `model_provider=${JSON.stringify(options.providerId)}`);
-    if (options.model) args.push("--model", options.model);
-    if (options.reasoningEffort)
-      args.push(
-        "-c",
-        `model_reasoning_effort=${JSON.stringify(options.reasoningEffort)}`,
-      );
-    const live = process.env.PROBOXAI_RUNNER_TRANSPORT === "app-server";
     const archivePath = options.archiveToDatabase
       ? undefined
       : await this.archivePath(options.sessionId);
-    const imageEditor = live
-      ? undefined
-      : await imageEditorPilotOverride(options);
+    const imageEditor = await imageEditorPilotOverride({ ...options, sandbox });
     if (options.beforeSpawn && !(await options.beforeSpawn())) return -1;
     const directory = await this.paths.executionDirectory(
       options.cwd,
-      options.sandbox !== "read-only",
+      sandbox !== "read-only",
     );
     if (!directory.valid || directory.normalizedPath !== options.cwd)
       throw new Error("Runner working directory is unavailable");
     if (this.processes.has(options.sessionId))
       throw new Error("Session runner is already tracked");
     if (imageEditor) args.push("-c", imageEditor);
-    if (options.threadId) args.push("resume", options.threadId);
     const prompt = imageEditor
       ? "ProboxAI Image Editor is available through MCP. Register /workspace with " +
         "workspace_register and use project-relative paths for inputs and exports.\n\n" +
         options.prompt
       : options.prompt;
-    args.push("--", prompt);
-    const runnerArgs = live
-      ? [
-          "app-server",
-          "-c",
-          `model_provider=${JSON.stringify(options.providerId)}`,
-        ]
-      : args;
-    const child = spawn(bin, runnerArgs, {
+    const processGroup = process.platform !== "win32";
+    const child = spawn(bin, args, {
       stdio: "pipe",
       shell: false,
+      detached: processGroup,
       env: this.safeEnvironment(),
       windowsHide: true,
       cwd: options.cwd,
     });
-    if (!live) child.stdin.end();
+    const terminate = () => {
+      if (!processGroup || !child.pid) return child.kill();
+      try {
+        return process.kill(-child.pid, "SIGKILL");
+      } catch {
+        return child.kill();
+      }
+    };
     this.processes.set(options.sessionId, child);
     this.generations.set(options.sessionId, options.turnId);
     if (child.pid)
@@ -143,25 +155,30 @@ export class ProboxAiRunner {
         `${options.sessionId}:${options.turnId ?? ""}`,
         "LOCAL_EXIT_OBSERVED",
       );
-      if (this.processes.get(options.sessionId) === child)
+      if (this.processes.get(options.sessionId) === child) {
         this.processes.delete(options.sessionId);
+        this.connections.delete(options.sessionId);
+        this.generations.delete(options.sessionId);
+      }
     });
-    const consume = live
-      ? runAppServerSession(
-          child,
-          options,
-          async (event) => {
-            if (archivePath)
-              await appendFile(
-                archivePath,
-                JSON.stringify(archiveRunnerEvent(event)) + "\n",
-                "utf8",
-              );
-            await onEvent(event);
-          },
-          (item) => this.prepareItem(item, options.cwd),
-        )
-      : this.consumeJsonLines(child, archivePath, onEvent);
+    const connection = new AppServerSession(
+      child,
+      { ...options, prompt, sandbox },
+      async (event) => {
+        if (archivePath)
+          await appendFile(
+            archivePath,
+            JSON.stringify(archiveRunnerEvent(event)) + "\n",
+            "utf8",
+          );
+        await onEvent(event);
+      },
+      (item) => this.prepareItem(item, options.cwd),
+      isolated && sandbox === "workspace-write",
+      terminate,
+    );
+    this.connections.set(options.sessionId, connection);
+    const consume = connection.run();
     const stderr = this.consumeStderr(child, archivePath, onEvent);
     const exit = new Promise<number>((resolveExit, reject) => {
       child.once("error", reject);
@@ -174,9 +191,9 @@ export class ProboxAiRunner {
         stderr,
       ]);
       await this.captureFinalDiff(options, archivePath, onEvent);
-      return live && typeof turnCode === "number" ? turnCode : processCode;
+      return processCode === 0 ? turnCode : 1;
     } catch (error) {
-      child.kill();
+      if (this.processes.get(options.sessionId) === child) connection.close();
       throw error;
     } finally {
       // A rejection or kill request is not proof of close. Keep an unclosed child tracked.
@@ -187,6 +204,8 @@ export class ProboxAiRunner {
         ) !== "LOCAL_EXIT_OBSERVED"
       ) {
         this.processes.delete(options.sessionId);
+        this.connections.delete(options.sessionId);
+        this.generations.delete(options.sessionId);
         this.observations.set(
           `${options.sessionId}:${options.turnId ?? ""}`,
           "NOT_STARTED",
@@ -200,7 +219,8 @@ export class ProboxAiRunner {
       return item;
     try {
       const path = await realpath(resolve(cwd, item.path));
-      this.paths.assertAllowedPath(path);
+      if (!isWithin(cwd, path))
+        throw new Error("Image is outside the session directory");
       const file = await open(path, "r");
       let bytes: Buffer;
       try {
@@ -241,60 +261,27 @@ export class ProboxAiRunner {
     }
   }
 
+  connection(sessionId: string, turnId: string) {
+    return this.generations.get(sessionId) === turnId
+      ? this.connections.get(sessionId)
+      : undefined;
+  }
+
   interrupt(sessionId: string, turnId?: string): boolean {
     if (turnId !== undefined && this.generations.get(sessionId) !== turnId)
       return false;
-    const process = this.processes.get(sessionId);
-    if (!process) return false;
-    return process.kill("SIGINT");
+    return this.connections.get(sessionId)?.interrupt() ?? false;
   }
 
-  private async consumeJsonLines(
-    child: ChildProcessWithoutNullStreams,
-    archivePath: string | undefined,
-    onEvent: (event: RunnerEvent) => Promise<void>,
-  ) {
-    let remainder = "";
-    const decoder = new StringDecoder("utf8");
-    for await (const chunk of child.stdout) {
-      remainder += decoder.write(chunk);
-      const lines = remainder.split(/\r?\n/);
-      remainder = lines.pop() ?? "";
-      for (const line of lines)
-        await this.consumeLine(line, archivePath, onEvent);
-    }
-    remainder += decoder.end();
-    if (remainder) await this.consumeLine(remainder, archivePath, onEvent);
+  abort(sessionId: string, turnId: string) {
+    const connection = this.connection(sessionId, turnId);
+    if (!connection) return false;
+    connection.close();
+    return true;
   }
 
-  private async consumeLine(
-    line: string,
-    archivePath: string | undefined,
-    onEvent: (event: RunnerEvent) => Promise<void>,
-  ) {
-    if (!line.trim()) return;
-    let payload: Record<string, unknown>;
-    try {
-      payload = JSON.parse(line) as Record<string, unknown>;
-      if (!payload || typeof payload !== "object" || Array.isArray(payload))
-        throw new Error("Expected an event object");
-    } catch {
-      await onEvent({
-        type: "runner.invalid_json",
-        payload: { line },
-        rawLine: line,
-      });
-      return;
-    }
-    const type = typeof payload.type === "string" ? payload.type : "unknown";
-    if (archivePath)
-      await appendFile(
-        archivePath,
-        JSON.stringify(archiveRunnerEvent({ type, payload, rawLine: "" })) +
-          "\n",
-        "utf8",
-      );
-    await onEvent({ type, payload, rawLine: line });
+  onModuleDestroy() {
+    for (const connection of this.connections.values()) connection.close();
   }
 
   private async consumeStderr(
@@ -403,8 +390,10 @@ export class ProboxAiRunner {
       PATH,
       HOME,
       USERPROFILE,
+      CODEX_HOME,
       PROBOXAI_RUNNER_TOKEN,
       PROBOXAI_CODEX_BIN,
+      OPENAI_API_KEY,
       ANTHROPIC_API_KEY,
       GEMINI_API_KEY,
       AWS_ACCESS_KEY_ID,
@@ -420,8 +409,10 @@ export class ProboxAiRunner {
       PATH,
       HOME,
       USERPROFILE,
+      ...(CODEX_HOME ? { CODEX_HOME } : {}),
       PROBOXAI_RUNNER_TOKEN,
       PROBOXAI_CODEX_BIN,
+      ...(OPENAI_API_KEY ? { OPENAI_API_KEY } : {}),
       ANTHROPIC_API_KEY,
       GEMINI_API_KEY,
       AWS_ACCESS_KEY_ID,

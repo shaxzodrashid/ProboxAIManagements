@@ -39,22 +39,11 @@ No database schema migration or archive backfill is required.
 The separate `/sessions/:id/archive` export keeps its strict metadata policy
 for tool archives.
 
-Set `PROBOXAI_RUNNER_TRANSPORT=app-server` to use `proboxai app-server` over
-stdio JSON-RPC.
-It initializes, starts/resumes the configured thread with its saved provider,
-model, cwd and sandbox, then starts one turn with its saved reasoning effort.
-Command and assistant deltas become ordered replacement snapshots; lifecycle,
-MCP progress/results, file changes including diffs, and image-view events are
-normalized at the runner boundary. Hidden reasoning and other threads are
-excluded. Managed runs do not grant interactive approval/elicitation requests.
-Unexpected EOF or startup errors are failures, not completion. There is no
-automatic fallback that could accidentally execute a turn twice.
-
-`PROBOXAI_RUNNER_TRANSPORT=exec` is the default JSONL transport for
-compatibility; it cannot supply events the provider's exec adapter omits. The
-app-server protocol was checked against the local Codex source and transcript
-tests; compatibility with the actual deployed binary and a live provider turn
-still require deployment acceptance.
+Managed sessions use the [App Server contract](session-app-server.md).
+Command and assistant deltas become ordered replacement snapshots. The
+runner also normalizes tool lifecycle, MCP progress, file changes, and image
+views. The session service retains structured agent, plan, goal, interaction
+and usage events through the existing session history and SSE endpoints.
 
 Committed runner events wake local SSE readers immediately, with the existing
 authorized history replay and cross-worker 500 ms polling fallback. The browser

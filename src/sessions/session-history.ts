@@ -7,7 +7,11 @@ import {
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Prisma, SessionEvent } from "@prisma/client";
-import { eventResponse, record } from "./safe-session-event";
+import {
+  appServerEventTypes,
+  eventResponse,
+  record,
+} from "./safe-session-event";
 import { operationError } from "../openapi/operation-errors";
 import type { RunnerEvent } from "./proboxai-runner.service";
 export const SESSION_ARCHIVE_POLICY_VERSION = 1;
@@ -230,7 +234,8 @@ export function archiveRunnerEvent(event: RunnerEvent) {
       "runner.stderr",
       "workspace.diff",
       "workspace.diff_failed",
-    ].includes(event.type)
+    ].includes(event.type) &&
+    !appServerEventTypes.has(event.type)
   )
     return {
       type: event.type,

@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.4.0",
+      "gitRef": "refs/tags/v0.4.0",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.3.9",
       "gitRef": "refs/tags/v0.3.9",
       "channel": "production",
@@ -603,6 +609,13 @@
       "since": "0.3.4",
       "state": "foundation",
       "contract": "Docs/rolling-authentication-contracts.md"
+    },
+    {
+      "id": "session-bidirectional-app-server",
+      "title": "Bidirectional Codex sessions and live Telegram controls",
+      "since": "0.4.0",
+      "state": "supported",
+      "contract": "Docs/session-app-server.md"
     }
   ]
 }

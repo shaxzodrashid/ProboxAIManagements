@@ -16,12 +16,14 @@ NestJS control plane for authenticated, programmatic ProboxAI coding sessions.
 
 ## Programmatic runner contract
 
-The server launches the configured `PROBOXAI_BIN` without a shell. Its command
-shape is intentionally identical to the operator-facing contract:
+The backend launches the configured runner without a shell and speaks Codex App
+Server JSON-RPC over private stdio. A connection stays live for the leased run,
+including automatic goal continuations. Follow-up turns resume the same Codex
+thread from its persisted history. Telegram uses the same authorized session
+service as the REST API.
 
-```bash
-proboxai exec --json --sandbox read-only -C /opt/apps/Test 'Reply with exactly: PROBOXAI_PROGRAMMATIC_CONTROL_OK'
-```
+See the [App Server contract](Docs/session-app-server.md) for live controls,
+deployment settings and the real-CLI integration test.
 
 Runner events persist bounded public projections and separately sanitized retained
 detail with integrity metadata. Keyed initial runs use database archives; legacy
@@ -347,10 +349,14 @@ After linking Telegram and completing account registration, open the bot in a
 private chat and use `/projects` to select an existing ready project. Use
 `/model` to choose the provider, model and reasoning effort, then send a task.
 The bot creates a task assigned to your account and runs it in that project's
-directory with `workspace-write` sandboxing. Subsequent messages resume the
-same Codex thread. `/new` starts a fresh session with the next message;
-`/sessions`, `/status` and `/stop` select recent sessions, report status and
-interrupt work. Model changes apply to new sessions.
+directory with `workspace-write` sandboxing. Send a message during a run to
+steer the current turn. Send a message after the turn ends to resume the same
+Codex thread. Use `/plan TASK` for a read-only planning turn, `/pending` for
+questions and approvals, `/goal` for the goal, and `/agents` for sub-agent
+progress and usage. Use `/usemodel MODEL EFFORT` to change the selected session
+between turns or `/model` to set defaults for new sessions. `/new` prepares a
+fresh session. `/sessions`, `/status` and `/stop` select recent sessions, report
+status and request interruption.
 
 Assistant commentary and final replies stay in the chat. Consecutive tool
 events are combined into a temporary progress message: each refresh deletes
@@ -410,7 +416,7 @@ administrator-only automation facility. Structured commands also use
 run with a sanitized environment that excludes database, JWT, Telegram, and
 MinIO secrets. Managed coding sessions receive only their runtime variables,
 the optional runner token, the configured custom Codex binary path, and the
-allowlisted Anthropic, Gemini and AWS credentials when configured so the
+allowlisted OpenAI, Anthropic, Gemini and AWS credentials when configured so the
 selected provider can authenticate. Do not add other provider
 or plugin credentials to this allowlist without a demonstrated managed-session
 requirement and a separate review.

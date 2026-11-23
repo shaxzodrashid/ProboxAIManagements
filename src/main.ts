@@ -8,6 +8,7 @@ import { backendReleaseVersion } from "./release-version";
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
+  app.enableShutdownHooks(["SIGINT", "SIGTERM"]);
   app.setGlobalPrefix("api/v1");
   app.use(helmet());
   app.use(cookieParser());

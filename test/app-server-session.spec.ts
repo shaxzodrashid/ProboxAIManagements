@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { runAppServerSession } from "../src/sessions/app-server-session";
+import { AppServerSession } from "../src/sessions/app-server-session";
 import type { RunnerEvent } from "../src/sessions/proboxai-runner.service";
 
 function fixture() {
@@ -16,7 +16,7 @@ function fixture() {
   child.stdin.on("data", (chunk: Buffer) => {
     const message = JSON.parse(chunk.toString()) as Record<string, any>;
     requests.push(message);
-    if (!message.id) return;
+    if (!message.id || !message.method) return;
     queueMicrotask(() =>
       send({
         id: message.id,
@@ -47,14 +47,14 @@ describe("managed app-server streaming", () => {
   it("delivers output before command completion, then replays complete file/MCP/image events", async () => {
     const f = fixture(),
       events: RunnerEvent[] = [];
-    const running = runAppServerSession(
+    const running = new AppServerSession(
       f.child as never,
       options,
       async (e) => {
         events.push(structuredClone(e));
       },
       async (item) => item,
-    );
+    ).run();
     while (!f.requests.some((r) => r.method === "turn/start")) await tick();
     f.notify("turn/started", { threadId: "thread", turn: { id: "turn" } });
     f.notify("item/started", {
@@ -158,26 +158,194 @@ describe("managed app-server streaming", () => {
   });
   it("does not turn unexpected EOF into successful completion", async () => {
     const f = fixture();
-    const running = runAppServerSession(
+    const running = new AppServerSession(
       f.child as never,
       options,
       async () => {},
       async (item) => item,
-    );
+    ).run();
     f.child.stdout.end();
     await expect(running).rejects.toThrow("terminal turn event");
     expect(f.child.kill).toHaveBeenCalled();
   });
   it("rejects a broken startup pipe without leaving an unhandled stream error", async () => {
     const f = fixture();
-    const running = runAppServerSession(
+    const running = new AppServerSession(
       f.child as never,
       options,
       async () => {},
       async (item) => item,
-    );
+    ).run();
     f.child.stdin.emit("error", new Error("fixture broken pipe"));
     f.child.stdout.end();
     await expect(running).rejects.toThrow("fixture broken pipe");
   });
+});
+
+it("routes scoped interactive input and totals cumulative usage across nested agents once", async () => {
+  const f = fixture();
+  const events: RunnerEvent[] = [];
+  const connection = new AppServerSession(
+    f.child as never,
+    { ...options, threadId: "thread", mode: "plan" },
+    async (event) => {
+      events.push(structuredClone(event));
+    },
+    async (item) => item,
+    true,
+  );
+  const run = connection.run();
+  while (!f.requests.some((request) => request.method === "turn/start"))
+    await tick();
+  const usage = (threadId: string, turnId: string, inputTokens: number) =>
+    f.notify("thread/tokenUsage/updated", {
+      threadId,
+      turnId,
+      tokenUsage: { total: { inputTokens, outputTokens: 0 } },
+    });
+  usage("thread", "before-resume", 100);
+  f.notify("turn/started", { threadId: "thread", turn: { id: "main" } });
+  f.notify("thread/started", {
+    thread: { id: "child", parentThreadId: "thread" },
+  });
+  f.notify("thread/started", {
+    thread: { id: "grandchild", parentThreadId: "child" },
+  });
+  f.notify("thread/started", {
+    thread: { id: "external", parentThreadId: "outside" },
+  });
+  for (const id of ["child", "grandchild", "external"])
+    f.notify("turn/started", { threadId: id, turn: { id: "turn-" + id } });
+  usage("thread", "main", 110);
+  usage("thread", "main", 120);
+  usage("child", "turn-child", 5);
+  usage("grandchild", "turn-grandchild", 3);
+  usage("external", "turn-external", 1000);
+  f.notify("turn/plan/updated", {
+    threadId: "thread",
+    turnId: "main",
+    plan: [{ step: "Verify", status: "inProgress" }],
+  });
+  f.send({
+    id: "question",
+    method: "item/tool/requestUserInput",
+    params: {
+      threadId: "thread",
+      turnId: "main",
+      questions: [
+        {
+          id: "one",
+          question: "Which?",
+          options: [{ label: "A", description: "Option A" }],
+        },
+        { id: "two", question: "Why?" },
+      ],
+    },
+  });
+  f.send({
+    id: "wrong-turn",
+    method: "item/commandExecution/requestApproval",
+    params: {
+      threadId: "thread",
+      turnId: "stale",
+      command: "echo stale",
+    },
+  });
+  f.send({
+    id: "approval",
+    method: "item/commandExecution/requestApproval",
+    params: {
+      threadId: "thread",
+      turnId: "main",
+      command: "echo ok",
+    },
+  });
+  while (connection.getInteractions().length < 2) await tick();
+  const [question, approval] = connection.getInteractions();
+  expect(question?.kind).toBe("question");
+  expect(connection.reply(question!.id, { answers: { one: "#1" } })).toBe(
+    false,
+  );
+  expect(
+    connection.reply(question!.id, {
+      answers: { one: "#1", two: "For testing" },
+    }),
+  ).toBe(true);
+  expect(
+    connection.reply(question!.id, {
+      answers: { one: "#1", two: "Duplicate" },
+    }),
+  ).toBe(false);
+  expect(connection.reply(approval!.id, { decision: "accept" })).toBe(true);
+  await connection.steer("Keep testing", "steer-1");
+  await connection.steer("Keep testing", "steer-1");
+  expect(f.requests.filter((frame) => frame.method === "turn/steer")).toEqual([
+    expect.objectContaining({
+      params: expect.objectContaining({
+        threadId: "thread",
+        expectedTurnId: "main",
+      }),
+    }),
+  ]);
+  expect(f.requests).toEqual(
+    expect.arrayContaining([
+      {
+        id: "question",
+        result: {
+          answers: {
+            one: { answers: ["A"] },
+            two: { answers: ["For testing"] },
+          },
+        },
+      },
+      { id: "approval", result: { decision: "accept" } },
+      { id: "wrong-turn", result: { decision: "decline" } },
+    ]),
+  );
+  f.notify("item/completed", {
+    threadId: "child",
+    turnId: "turn-child",
+    item: {
+      id: "question-async",
+      type: "agentMessage",
+      delivery: "async",
+      questions: [{ title: "Any feedback?" }],
+    },
+  });
+  for (const id of ["grandchild", "child"])
+    f.notify("turn/completed", {
+      threadId: id,
+      turn: { id: "turn-" + id, status: "completed" },
+    });
+  f.notify("turn/completed", {
+    threadId: "thread",
+    turn: { id: "main", status: "completed" },
+  });
+  await expect(run).resolves.toBe(0);
+  expect(
+    events.find((event) => event.type === "turn.completed")?.payload,
+  ).toMatchObject({
+    usage: { input_tokens: 28 },
+    byAgent: expect.arrayContaining([
+      {
+        threadId: "child",
+        parentThreadId: "thread",
+        usage: { input_tokens: 5, output_tokens: 0 },
+      },
+      {
+        threadId: "grandchild",
+        parentThreadId: "child",
+        usage: { input_tokens: 3, output_tokens: 0 },
+      },
+    ]),
+    incomplete: false,
+  });
+  expect(
+    events.some(
+      (event) =>
+        event.type === "question.async" && event.payload.agentId === "child",
+    ),
+  ).toBe(true);
+  expect(events.some((event) => event.type === "plan.updated")).toBe(true);
+  expect(JSON.stringify(events)).not.toContain("external");
 });

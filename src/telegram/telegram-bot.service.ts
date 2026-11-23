@@ -205,6 +205,207 @@ export class TelegramBotService {
     });
     const [action, ...parts] = callback?.split(":") ?? [];
     const command = text.split(/\s/)[0]?.split("@")[0];
+    if (
+      [
+        "/answer",
+        "/approve",
+        "/deny",
+        "/pending",
+        "/goal",
+        "/agents",
+        "/usemodel",
+      ].includes(command ?? "") ||
+      action === "answer" ||
+      action === "approve" ||
+      action === "deny"
+    ) {
+      if (!state.sessionId)
+        throw new BadRequestException("Select a session first.");
+      const args = text.trim().split(/\s+/).slice(1);
+      const binding = await this.binding(actor.id, chatId, state.sessionId);
+      const session = await this.sessions.get(actor.id, binding.sessionId);
+      const turnId = session.turns.at(-1)?.id ?? "";
+      if (command === "/usemodel") {
+        requirePermissions(actor, P.SESSIONS_MANAGE);
+        const [model, reasoningEffort] = args;
+        if (!model || !reasoningEffort || args.length !== 2)
+          throw new BadRequestException(
+            "Use /usemodel MODEL EFFORT to change this session's next turn.",
+          );
+        const saved = await this.sessions.repairModel(
+          actor.id,
+          session.id,
+          {
+            providerId: session.providerId,
+            model,
+            reasoningEffort,
+            expected: {
+              providerId: session.providerId,
+              model: session.effectiveModel ?? session.model,
+              reasoningEffort: session.effectiveReasoningEffort,
+            },
+          },
+          true,
+        );
+        await this.telegram.sendMessage(
+          chatId,
+          `Next turn · ${saved.model} · ${saved.reasoningEffort}`,
+        );
+        return;
+      }
+      if (command === "/agents") {
+        const activity = await this.sessions.agentActivity(
+          actor.id,
+          session.id,
+          turnId,
+        );
+        const lines = activity.agents.map((agent) => {
+          const tokens = record(agent.usage);
+          return `${String(agent.path || agent.nickname || agent.agentId)} · ${agent.status ?? agent.kind ?? "observed"} · ${tokens.input_tokens ?? "?"} input / ${tokens.output_tokens ?? "?"} output`;
+        });
+        const totals = activity.usage;
+        await this.telegram.sendMessage(
+          chatId,
+          [
+            `Observed ${activity.usageScope === "root" ? "root" : "combined"} tokens · ${totals.input_tokens ?? "?"} input / ${totals.output_tokens ?? "?"} output`,
+            ...(activity.incomplete
+              ? ["Some agents did not report usage."]
+              : []),
+            ...(activity.truncated ? ["Showing recent agent activity."] : []),
+            ...lines,
+          ]
+            .join("\n")
+            .slice(0, 3600),
+        );
+        return;
+      }
+      if (command === "/goal") {
+        const objective = args.join(" ");
+        if (objective.length > 4000)
+          throw new BadRequestException(
+            "Goal must be at most 4000 characters.",
+          );
+        const update =
+          objective === "clear"
+            ? null
+            : objective === "pause"
+              ? { status: "paused" as const }
+              : objective === "resume"
+                ? { status: "active" as const }
+                : objective
+                  ? { objective }
+                  : undefined;
+        const live = session.status === "RUNNING";
+        if (!live && update !== undefined)
+          throw new BadRequestException(
+            "Start a turn before changing a Codex goal.",
+          );
+        const goal = record(
+          live
+            ? await this.sessions.live(
+                actor.id,
+                session.id,
+                turnId,
+                (connection) => connection.goal(update),
+                chatId,
+                update === undefined,
+              )
+            : (await this.sessions.goalSnapshot(actor.id, session.id)).goal,
+        );
+        await this.telegram.sendMessage(
+          chatId,
+          goal.status
+            ? `Goal · ${goal.status}\n${goal.objective}\nReported tokens: ${goal.tokensUsed ?? "unknown"}${goal.tokenBudget ? ` / ${goal.tokenBudget} advisory` : ""}`
+            : update === null
+              ? "Goal cleared."
+              : "No saved goal for this session.",
+        );
+        return;
+      }
+      if (command === "/pending") {
+        const pending = await this.sessions.live(
+          actor.id,
+          session.id,
+          turnId,
+          (connection) => connection.getInteractions(),
+          chatId,
+          true,
+        );
+        await this.telegram.sendMessage(
+          chatId,
+          pending.length
+            ? pending
+                .map(
+                  (entry) =>
+                    `${entry.kind} · ${entry.id}\n${entry.summary ?? entry.questions?.map((q) => `${q.id}: ${q.question}`).join("\n") ?? ""}`,
+                )
+                .join("\n\n")
+                .slice(0, 3600)
+            : "No unanswered requests for this turn.",
+        );
+        return;
+      }
+      const id = (callback ? parts[0] : args[0]) ?? "";
+      if (!/^[a-f0-9-]{36}$/i.test(id))
+        throw new BadRequestException("Use the request ID shown by the bot.");
+      if (
+        ["/approve", "/deny"].includes(command ?? "") ||
+        ["approve", "deny"].includes(action ?? "")
+      ) {
+        await this.sessions.answer(
+          actor.id,
+          session.id,
+          turnId,
+          id,
+          {
+            decision:
+              command === "/approve" || action === "approve"
+                ? "accept"
+                : "decline",
+          },
+          chatId,
+        );
+      } else {
+        const pending = await this.sessions.live(
+          actor.id,
+          session.id,
+          turnId,
+          (connection) => connection.getInteractions(),
+          chatId,
+        );
+        const questions = pending.find((entry) => entry.id === id)?.questions;
+        if (!questions?.length)
+          throw new BadRequestException("That question has expired.");
+        const answer = callback
+          ? `#${parts[1]}`
+          : text
+              .trim()
+              .slice(text.trim().indexOf(id) + id.length)
+              .trim();
+        const answers =
+          questions.length === 1
+            ? { [questions[0]!.id]: answer }
+            : Object.fromEntries(
+                answer.split(/\r?\n/).map((line) => {
+                  const equals = line.indexOf("=");
+                  return [
+                    line.slice(0, equals).trim(),
+                    line.slice(equals + 1).trim(),
+                  ];
+                }),
+              );
+        await this.sessions.answer(
+          actor.id,
+          session.id,
+          turnId,
+          id,
+          { answers },
+          chatId,
+        );
+      }
+      await this.telegram.sendMessage(chatId, "Response sent to Codex.");
+      return;
+    }
     if (action === "f") {
       requirePermissions(actor, P.SESSIONS_READ, P.PROJECT_FILES_READ);
       return this.download(actor, chatId, parts[0] ?? "", Number(parts[1]));
@@ -425,7 +626,7 @@ export class TelegramBotService {
     if (
       command === "/start" ||
       command === "/help" ||
-      text.startsWith("/") ||
+      (text.startsWith("/") && command !== "/plan") ||
       callback
     ) {
       await this.telegram.sendMessage(
@@ -433,12 +634,18 @@ export class TelegramBotService {
         (command === "/cancel"
           ? "Back to menu. Selections are unchanged; running work continues.\n\n"
           : "") +
-          "ProboxAI\nChoose a project, optionally choose a model, then send a task. Later messages continue the selected session.\n\n/projects · /sessions · /model · /status\n/new prepares a fresh session; it does not stop existing work.\n/stop requests interruption. /cancel returns to this menu.\nFile buttons download referenced project files.",
+          "ProboxAI\nChoose a project, optionally choose a model, then send a task. Later messages continue the selected session.\n\n/projects · /sessions · /model · /status\n/new prepares a fresh session; it does not stop existing work.\n/stop requests interruption. /cancel returns to this menu.\n/plan TASK starts a planning turn. Messages during a run steer it.\n/pending shows questions and approvals. /goal manages the live goal. /agents shows sub-agent status and usage.\n/usemodel MODEL EFFORT changes a saved session between turns.\nFile buttons download referenced project files.",
         this.menuKeyboard(),
       );
       return;
     }
-    if (!text.trim()) return;
+    const plan = command === "/plan";
+    if (plan) text = text.replace(/^\S+\s*/, "").trim();
+    if (!text.trim()) {
+      if (plan)
+        throw new BadRequestException("Use /plan followed by your task.");
+      return;
+    }
     if (text.length > 8000)
       throw new BadRequestException("Tasks must be at most 8000 characters.");
     if (!state.projectId) {
@@ -467,17 +674,39 @@ export class TelegramBotService {
         throw new BadRequestException(
           "The project directory changed. Start a /new session.",
         );
+      if (session.status === "RUNNING") {
+        if (plan)
+          throw new BadRequestException(
+            "Plan Mode can be selected between turns.",
+          );
+        await this.sessions.steer(
+          actor.id,
+          session.id,
+          session.turns.at(-1)?.id ?? "",
+          text,
+          telegramTurnRequestId(actor.id, chatId, updateId),
+          chatId,
+        );
+        await this.telegram.sendMessage(
+          chatId,
+          "Additional instructions accepted by Codex.",
+        );
+        return;
+      }
       if (!session.codexThreadId)
         throw new BadRequestException(
           "This session cannot be resumed yet. Check /status or use /new.",
         );
-      const accepted = await this.sessions.acceptTelegramTurn(
+      const followUp = [
         actor.id,
         chatId,
         session.id,
         text,
         telegramTurnRequestId(actor.id, chatId, updateId),
-      );
+      ] as const;
+      const accepted = plan
+        ? await this.sessions.acceptTelegramTurn(...followUp, false, "plan")
+        : await this.sessions.acceptTelegramTurn(...followUp);
       await this.telegram.sendMessage(
         chatId,
         `Follow-up accepted · ${accepted.status}\nProject: ${project.name}\nSession: ${session.id}\nTurn: ${accepted.turnId}\nAcceptance is not completion. Updates will arrive here; check Status if delivery is delayed.`,
@@ -534,6 +763,7 @@ export class TelegramBotService {
         text,
         telegramTurnRequestId(actor.id, chatId, updateId),
         true,
+        ...(plan ? (["plan"] as const) : []),
       );
       await this.telegram.sendMessage(
         chatId,

@@ -77,7 +77,6 @@ describe("ProboxAiRunner managed-session environment", () => {
 });
 
 describe("ProboxAiRunner start", () => {
-  const previousTransport = process.env.PROBOXAI_RUNNER_TRANSPORT;
   const archiveDirectories: string[] = [];
   const previousArchiveDirectory = process.env.PROBOXAI_ARCHIVE_DIR;
   it("refuses invalid directory at the final spawn boundary without starting a child", async () => {
@@ -114,7 +113,6 @@ describe("ProboxAiRunner start", () => {
   });
 
   beforeEach(async () => {
-    process.env.PROBOXAI_RUNNER_TRANSPORT = "exec";
     jest.clearAllMocks();
     editorOverrideMock.mockReset();
     const archiveDirectory = await mkdtemp(join(tmpdir(), "proboxai-runner-"));
@@ -132,9 +130,6 @@ describe("ProboxAiRunner start", () => {
   });
 
   afterAll(async () => {
-    if (previousTransport === undefined)
-      delete process.env.PROBOXAI_RUNNER_TRANSPORT;
-    else process.env.PROBOXAI_RUNNER_TRANSPORT = previousTransport;
     if (previousArchiveDirectory === undefined)
       delete process.env.PROBOXAI_ARCHIVE_DIR;
     else process.env.PROBOXAI_ARCHIVE_DIR = previousArchiveDirectory;
@@ -149,7 +144,7 @@ describe("ProboxAiRunner start", () => {
     { threadId: undefined, editor: true },
     { threadId: "thread-123", editor: true },
   ])(
-    "starts/resumes Codex with the non-Git repository check skipped (thread=$threadId, editor=$editor)",
+    "starts/resumes Codex through stdio (thread=$threadId, editor=$editor)",
     async ({ threadId, editor }) => {
       const override =
         'mcp_servers.image-editor={command="/usr/bin/bwrap",required=true}';
@@ -157,11 +152,40 @@ describe("ProboxAiRunner start", () => {
       const sandbox = editor ? "workspace-write" : "read-only";
       const actor = { projectId: "pilot-project", userId: "approved-actor" };
       const stdin = new PassThrough();
-      const endSpy = jest.spyOn(stdin, "end");
       const child = Object.assign(new EventEmitter(), {
         stdin,
         stderr: new PassThrough(),
         stdout: new PassThrough(),
+      });
+      const frames: Record<string, any>[] = [];
+      const frame = (value: unknown) =>
+        child.stdout.write(JSON.stringify(value) + "\n");
+      stdin.on("data", (chunk: Buffer) => {
+        const request = JSON.parse(chunk.toString()) as Record<string, any>;
+        frames.push(request);
+        if (!request.id) return;
+        const id = threadId ?? "new-thread";
+        const result = request.method.startsWith("thread/")
+          ? { thread: { id } }
+          : request.method === "turn/start"
+            ? { turn: { id: "turn" } }
+            : {};
+        frame({ id: request.id, result });
+        if (request.method === "turn/start") {
+          frame({
+            method: "turn/started",
+            params: { threadId: id, turn: { id: "turn" } },
+          });
+          frame({
+            method: "turn/completed",
+            params: { threadId: id, turn: { id: "turn", status: "completed" } },
+          });
+        }
+      });
+      stdin.once("finish", () => {
+        child.stdout.end();
+        child.stderr.end();
+        child.emit("close", 0);
       });
       spawnMock.mockReturnValue(child as never);
       const paths = {
@@ -197,45 +221,52 @@ describe("ProboxAiRunner start", () => {
         jest.fn(),
       );
       await closeListenerReady;
-      expect(endSpy).toHaveBeenCalledTimes(1);
-      child.stdout.end();
-      child.stderr.end();
-      child.emit("close", 0);
-
       await expect(start).resolves.toBe(0);
       expect(editorOverrideMock).toHaveBeenCalledWith(
         expect.objectContaining({ sandbox, imageEditorActor: actor }),
       );
       expect(spawnMock).toHaveBeenCalledWith(
         expect.any(String),
-        [
-          "exec",
-          "--json",
-          "--skip-git-repo-check",
-          "--sandbox",
-          sandbox,
-          "-C",
-          "/opt/marketing/Brandbook_E2E",
-          "-c",
+        expect.arrayContaining([
+          "app-server",
+          "--listen",
+          "stdio://",
           'model_provider="openai"',
-          "--model",
-          "gpt-5.4",
-          "-c",
-          'model_reasoning_effort="high"',
-          ...(editor ? ["-c", override] : []),
-          ...(threadId ? ["resume", threadId] : []),
-          "--",
-          editor
-            ? expect.stringMatching(
-                /Register \/workspace[\s\S]*Create the brandbook\.$/,
-              )
-            : "Create the brandbook.",
-        ],
+          "tools.update_plan.enabled=true",
+          ...(editor ? [override] : []),
+        ]),
         expect.objectContaining({ shell: false }),
       );
+      expect(
+        frames.find(
+          (frame) =>
+            frame.method === (threadId ? "thread/resume" : "thread/start"),
+        )?.params,
+      ).toMatchObject({
+        sandbox,
+        cwd: "/opt/marketing/Brandbook_E2E",
+        model: "gpt-5.4",
+        ...(threadId ? { threadId } : {}),
+      });
+      expect(
+        frames.find((frame) => frame.method === "turn/start")?.params,
+      ).toMatchObject({
+        effort: "high",
+        input: [
+          {
+            type: "text",
+            text: editor
+              ? expect.stringMatching(
+                  /Register \/workspace[\s\S]*Create the brandbook\.$/,
+                )
+              : "Create the brandbook.",
+          },
+        ],
+      });
     },
   );
   it("does not treat rejection or a kill signal as observed close", async () => {
+    const killGroup = jest.spyOn(process, "kill").mockReturnValue(true);
     const child = Object.assign(new EventEmitter(), {
       pid: 123,
       stdin: new PassThrough(),
@@ -273,11 +304,12 @@ describe("ProboxAiRunner start", () => {
     await expect(start).rejects.toThrow("Synthetic runner failure");
     expect(runner.stopObservation("observed", "old")).toBe("STOP_UNCONFIRMED");
     expect(runner.interrupt("observed", "new")).toBe(false);
-    expect(runner.interrupt("observed", "old")).toBe(true);
+    expect(runner.interrupt("observed", "old")).toBe(false);
     child.emit("close", 1);
     expect(runner.stopObservation("observed", "old")).toBe(
       "LOCAL_EXIT_OBSERVED",
     );
     expect(runner.interrupt("observed", "old")).toBe(false);
+    killGroup.mockRestore();
   });
 });

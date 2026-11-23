@@ -19,6 +19,11 @@ import {
 import { SAFE_COMMAND_LABELS } from "./command-disclosure";
 
 export class CreateSessionDto {
+  @ApiPropertyOptional({ enum: ["default", "plan"] })
+  @IsOptional()
+  @IsIn(["default", "plan"])
+  mode?: "default" | "plan";
+
   @ApiPropertyOptional({
     format: "uuid",
     description:
@@ -184,6 +189,11 @@ export class CreateTurnDto {
 }
 
 export class RequestFollowUpDto extends CreateTurnDto {
+  @ApiPropertyOptional({ enum: ["default", "plan"] })
+  @IsOptional()
+  @IsIn(["default", "plan"])
+  mode?: "default" | "plan";
+
   @ApiProperty({
     format: "uuid",
     description:
