@@ -1,5 +1,18 @@
 # Backend changelog
 
+## 0.4.1 — Spaces drafts and live AI Session controls in the browser
+
+- Create the first private article in an empty Space and edit existing drafts
+  through the authenticated browser gateway. Saves use the draft revision and
+  preserve the published article tree.
+- Start a native Codex goal on session creation or a follow-up. Browse live
+  interactions, send steering, answer pending requests, manage goals, inspect
+  agents, and select the next turn's model through the browser gateway.
+- Return JSON null for an absent or cleared live goal and recover per-agent
+  token usage from terminal events when earlier events fall outside the read window.
+
+Uses the existing 0.4.0 database schema and dependencies.
+
 ## 0.4.0 — bidirectional Codex App Server sessions
 
 - Run managed sessions over private stdio JSON-RPC. Resume existing Codex

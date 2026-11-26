@@ -200,7 +200,16 @@ export class AppServerSession {
         },
       );
       await this.emit("thread.started", { thread_id: this.root });
-      if (!this.requestedStop) {
+      if (!this.requestedStop && mode === "goal") {
+        // App Server schedules the idle turn when an active user goal is set.
+        const response = await this.request("thread/goal/set", {
+          threadId: this.root,
+          objective: this.options.prompt.trim(),
+          status: "active",
+          origin: "user",
+        });
+        this.goalState ??= this.projectGoal(response.goal).status;
+      } else if (!this.requestedStop) {
         const selectedModel = model ?? response.model;
         await this.request(
           "turn/start",
@@ -217,7 +226,7 @@ export class AppServerSession {
             ...(typeof selectedModel === "string"
               ? {
                   collaborationMode: {
-                    mode: mode ?? "default",
+                    mode: mode === "plan" ? mode : "default",
                     settings: {
                       model: selectedModel,
                       reasoning_effort: reasoningEffort,

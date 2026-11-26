@@ -1,5 +1,11 @@
 # Individual article draft foundation — 20 October 2026
 
+As of backend 0.4.1, the authenticated browser gateway exposes collection GET
+and POST and individual draft GET and PUT under
+`/api/v1/browser/api/projects/:projectId/article-drafts`. Browser writes use
+the session CSRF token and the same quoted `If-Match` revision as the bearer
+API. An empty space starts at revision zero. Saving creates a private draft.
+
 Later increment: the user has settled voter-list authority as the project owner.
 The separate `article-publication-review-contracts.md` now defines explicit
 single-article submission, a frozen electorate, all-votes completion and inclusive

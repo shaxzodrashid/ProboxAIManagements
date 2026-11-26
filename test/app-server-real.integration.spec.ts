@@ -46,9 +46,9 @@ function response(
   );
 }
 
-integration(
-  "starts, steers and resumes a real App Server through the backend runner",
-  async () => {
+integration.each(["chat continuity", "native goal"] as const)(
+  "runs %s through the real App Server",
+  async (scenario) => {
     const root = await mkdtemp(join(tmpdir(), "proboxai-real-app-server-"));
     const home = join(root, "codex");
     const cwd = join(root, "workspace");
@@ -75,13 +75,16 @@ integration(
       const chunks: Buffer[] = [];
       for await (const chunk of request) chunks.push(chunk as Buffer);
       bodies.push(Buffer.concat(chunks).toString("utf8"));
-      if (bodies.length === 1) {
+      if (bodies.length === 1 && scenario === "chat continuity") {
         held = res;
         arrive();
         return;
       }
       const body = bodies.at(-1)!;
-      if (body.includes("Check interruption")) {
+      if (
+        body.includes("Check interruption") ||
+        body.includes("Verify goal-only dispatch")
+      ) {
         interruptRequest?.();
         return;
       }
@@ -204,11 +207,12 @@ integration(
       prompt: "Controlled initial request",
     };
     const events: RunnerEvent[] = [];
+    let watchdog: NodeJS.Timeout | undefined;
     const collect = async (event: RunnerEvent) => {
       events.push(event);
+      watchdog?.refresh();
     };
     let phase = "initial provider request";
-    let watchdog: NodeJS.Timeout | undefined;
     const timeout = new Promise<never>((_resolve, reject) => {
       watchdog = setTimeout(
         () =>
@@ -228,10 +232,49 @@ integration(
                 ),
             ),
           ),
-        18000,
+        24000,
       );
     });
     try {
+      if (scenario === "native goal") {
+        phase = "goal-only provider request";
+        const goalTurnId = randomUUID();
+        const goalRequest = new Promise<void>((resolve) => {
+          interruptRequest = resolve;
+        });
+        const goalRun = runner.start(
+          {
+            ...options,
+            turnId: goalTurnId,
+            mode: "goal",
+            prompt: "Verify goal-only dispatch",
+          },
+          collect,
+        );
+        await Promise.race([
+          timeout,
+          goalRequest,
+          goalRun.then(() => {
+            throw new Error("The goal did not start a provider turn");
+          }),
+        ]);
+        const goalSession = runner.connection(options.sessionId, goalTurnId);
+        await expect(
+          Promise.race([timeout, goalSession?.goal()]),
+        ).resolves.toMatchObject({
+          objective: "Verify goal-only dispatch",
+          status: "active",
+        });
+        expect(
+          events.some(
+            (event) =>
+              event.type === "turn.started" && event.payload.mode === "goal",
+          ),
+        ).toBe(true);
+        expect(runner.interrupt(options.sessionId, goalTurnId)).toBe(true);
+        await expect(Promise.race([timeout, goalRun])).resolves.toBe(1);
+        return;
+      }
       const first = runner.start(options, collect);
       await Promise.race([
         timeout,
@@ -294,17 +337,21 @@ integration(
       expect(firstUsage).toMatchObject({
         output_tokens: firstInput === 19 ? 3 : 6,
       });
+      phase = "resumed turn completion";
       await expect(
-        runner.start(
-          {
-            ...options,
-            turnId: randomUUID(),
-            threadId,
-            prompt: "Controlled follow-up",
-            reasoningEffort: "medium",
-          },
-          collect,
-        ),
+        Promise.race([
+          timeout,
+          runner.start(
+            {
+              ...options,
+              turnId: randomUUID(),
+              threadId,
+              prompt: "Controlled follow-up",
+              reasoningEffort: "medium",
+            },
+            collect,
+          ),
+        ]),
       ).resolves.toBe(0);
       expect(
         events.findLast((event) => event.type === "thread.started")?.payload
@@ -349,7 +396,8 @@ integration(
             answers: { choice: "#2" },
           }),
       ).toBe(true);
-      await expect(plan).resolves.toBe(0);
+      phase = "Plan Mode completion";
+      await expect(Promise.race([timeout, plan])).resolves.toBe(0);
       expect(bodies.at(-1)).toContain("Thorough");
       expect(
         events.some((event) => event.type === "interaction.resolved"),

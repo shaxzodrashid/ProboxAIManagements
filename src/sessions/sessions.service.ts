@@ -30,7 +30,7 @@ import {
   turnResponse,
   acceptanceResponse,
 } from "./session-projections";
-import { CreateSessionDto } from "./dto";
+import { CreateSessionDto, type SessionTurnMode } from "./dto";
 import { ModelCatalogService } from "./model-catalog.service";
 import { personalSessionSelection } from "./personal-model-preferences.service";
 import { PutPersonalModelPreferencesDto } from "./personal-model-preferences.dto";
@@ -317,7 +317,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         ? {}
         : { projectId: dto.projectId.toLowerCase() }),
       ...(dto.cwd === undefined ? {} : { cwd: dto.cwd }),
-      ...(dto.mode === "plan" ? { mode: dto.mode } : {}),
+      ...(dto.mode === "plan" || dto.mode === "goal" ? { mode: dto.mode } : {}),
       ...(dto.providerId === undefined ? {} : { providerId: dto.providerId }),
       ...(dto.model === undefined ? {} : { model: dto.model }),
       ...(dto.reasoningEffort === undefined
@@ -383,6 +383,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     start: boolean,
     creation?: { requestId: string; inputHash: string; workspaceId: string },
   ) {
+    validateGoalObjective(dto.mode, dto.prompt);
     const explicitSelection =
       [dto.providerId, dto.model, dto.reasoningEffort].some(
         (value) => value !== undefined,
@@ -533,9 +534,9 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         where: { id: task.id },
         data: { status: TaskStatus.RUNNING },
       });
-      if (turn && dto.mode === "plan")
+      if (turn && (dto.mode === "plan" || dto.mode === "goal"))
         await appendSessionEvent(tx, session.id, turn.id, "session.turn-mode", {
-          mode: "plan",
+          mode: dto.mode,
         });
       await this.stateEvent(tx, session.id, turn?.id ?? null);
       return {
@@ -744,7 +745,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     sessionId: string,
     prompt: string,
     requestId: string,
-    mode?: "plan" | "default",
+    mode?: SessionTurnMode,
   ) {
     const accepted = await this.acceptTurn(
       sessionId,
@@ -765,7 +766,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     prompt: string,
     requestId: string,
     initial = false,
-    mode?: "plan" | "default",
+    mode?: SessionTurnMode,
   ) {
     const accepted = await this.acceptTurn(
       sessionId,
@@ -802,7 +803,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     actorId: string,
     requestId: string,
     telegram?: { chatId: bigint; initial: boolean },
-    mode?: "plan" | "default",
+    mode?: SessionTurnMode,
   ) {
     if (
       !actorId ||
@@ -813,9 +814,11 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException(
         "A current actor and UUIDv4 request ID are required",
       );
+    validateGoalObjective(mode, prompt);
     requestId = requestId.toLowerCase();
+    const customMode = mode === "plan" || mode === "goal";
     const inputHash = createHash("sha256")
-      .update(mode === "plan" ? JSON.stringify({ mode, prompt }) : prompt)
+      .update(customMode ? JSON.stringify({ mode, prompt }) : prompt)
       .digest("hex");
     return this.transaction(async (tx) => {
       await this.lockRun(tx, sessionId);
@@ -878,7 +881,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           if (
             (prior.inputHash
               ? prior.inputHash !== inputHash
-              : prior.prompt !== prompt || mode === "plan") ||
+              : prior.prompt !== prompt || customMode) ||
             prior.requestedById !== actorId
           )
             throw new ConflictException(
@@ -955,7 +958,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           where: { sessionId },
           data: { finished: false },
         });
-      if (mode === "plan")
+      if (customMode)
         await appendSessionEvent(tx, sessionId, turn.id, "session.turn-mode", {
           mode,
         });
@@ -1071,16 +1074,18 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         data: { stopConfirmation: "STOP_UNCONFIRMED" },
       });
       await this.stateEvent(tx, sessionId, turnId);
-      const plan = await tx.sessionEvent.findFirst({
+      const savedMode = await tx.sessionEvent.findFirst({
         where: { sessionId, turnId, type: "session.turn-mode" },
-        select: { type: true },
+        select: { rawPayload: true },
       });
+      const storedMode = record(savedMode?.rawPayload).mode;
+      const mode: SessionTurnMode | undefined =
+        storedMode === "plan" || storedMode === "goal" ? storedMode : undefined;
       return {
         session,
         turn,
         executionPrompt,
-        mode:
-          plan?.type === "session.turn-mode" ? ("plan" as const) : undefined,
+        mode,
       };
     });
     if (!claimed) return;
@@ -1260,6 +1265,22 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         if (Array.isArray(payload.byAgent)) {
           usage = record(payload.usage);
           incomplete = payload.incomplete === true;
+          for (const entry of payload.byAgent) {
+            const contribution = record(entry);
+            const agentId = contribution.threadId;
+            const parentAgentId = contribution.parentThreadId;
+            if (
+              typeof agentId !== "string" ||
+              typeof parentAgentId !== "string"
+            )
+              continue;
+            agents.set(agentId, {
+              ...agents.get(agentId),
+              agentId,
+              parentAgentId,
+              usage: record(contribution.usage),
+            });
+          }
         }
         if (typeof payload.agentId !== "string") {
           if (event.type === "usage.updated" && incomplete === null)
@@ -2329,6 +2350,15 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       throw new ForbiddenException("Session access is no longer available");
     return session;
   }
+}
+function validateGoalObjective(
+  mode: SessionTurnMode | undefined,
+  prompt: string,
+) {
+  if (mode === "goal" && (!prompt.trim() || prompt.trim().length > 4000))
+    throw new BadRequestException(
+      "A goal objective must contain 1 to 4,000 characters",
+    );
 }
 function numberOrNull(value: unknown): number | null {
   return typeof value === "number" &&

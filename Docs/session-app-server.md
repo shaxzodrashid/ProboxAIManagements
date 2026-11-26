@@ -13,17 +13,23 @@ checks. A live mutation also checks the requested ProboxAI turn ID and its runne
 lease. The backend chooses the Codex thread from the session record. Only the
 local lease holder can dispatch live requests.
 
-| Operation                                      | REST route                                                                                  |
-| ---------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| Start or resume a turn in Plan Mode            | Set `mode: "plan"` on session creation or `POST /sessions/:id/turns`                        |
-| Change the model or effort between runs        | `PUT /sessions/:id/next-turn-model` with the current expected selection                     |
-| Send additional instructions                   | `POST /sessions/:id/turns/:turnId/steer` with `prompt` and a UUID `requestId`               |
-| List pending questions and decisions           | `GET /sessions/:id/turns/:turnId/interactions`                                              |
-| Answer or decide                               | `POST /sessions/:id/turns/:turnId/interactions/:interactionId` with `answers` or `decision` |
-| Inspect, update or clear a live goal           | `GET`, `PUT` or `DELETE /sessions/:id/turns/:turnId/goal`                                   |
-| Read the last goal snapshot                    | `GET /sessions/:id/goal`                                                                    |
-| Inspect agent relationships and observed usage | `GET /sessions/:id/turns/:turnId/agents`                                                    |
-| Request interruption                           | `POST /sessions/:id/interrupt` with the ProboxAI turn ID                                    |
+Backend 0.4.1 exposes the live controls below through the authenticated
+browser gateway under `/api/v1/browser/api`. Browser writes use the session
+CSRF token. In Goal mode the trimmed prompt supplies the objective (1–4,000
+characters). Reading an absent live goal or clearing it returns JSON `null`.
+
+| Operation                                      | REST route                                                                                               |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Start or resume a turn in Plan Mode            | Set `mode: "plan"` on session creation or `POST /sessions/:id/turns`                                     |
+| Start a goal on a new or idle session          | Set `mode: "goal"` on session creation or `POST /sessions/:id/turns` and use the prompt as the objective |
+| Change the model or effort between runs        | `PUT /sessions/:id/next-turn-model` with the current expected selection                                  |
+| Send additional instructions                   | `POST /sessions/:id/turns/:turnId/steer` with `prompt` and a UUID `requestId`                            |
+| List pending questions and decisions           | `GET /sessions/:id/turns/:turnId/interactions`                                                           |
+| Answer or decide                               | `POST /sessions/:id/turns/:turnId/interactions/:interactionId` with `answers` or `decision`              |
+| Inspect, update or clear a live goal           | `GET`, `PUT` or `DELETE /sessions/:id/turns/:turnId/goal`                                                |
+| Read the last goal snapshot                    | `GET /sessions/:id/goal`                                                                                 |
+| Inspect agent relationships and observed usage | `GET /sessions/:id/turns/:turnId/agents`                                                                 |
+| Request interruption                           | `POST /sessions/:id/interrupt` with the ProboxAI turn ID                                                 |
 
 Answer keys come from the live question. Use the displayed option number
 prefixed with `#` or enter custom text. Answer every question in a blocking

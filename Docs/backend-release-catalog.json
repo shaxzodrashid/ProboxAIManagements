@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.4.1",
+      "gitRef": "refs/tags/v0.4.1",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.4.0",
       "gitRef": "refs/tags/v0.4.0",
       "channel": "production",
@@ -614,6 +620,20 @@
       "id": "session-bidirectional-app-server",
       "title": "Bidirectional Codex sessions and live Telegram controls",
       "since": "0.4.0",
+      "state": "supported",
+      "contract": "Docs/session-app-server.md"
+    },
+    {
+      "id": "browser-private-article-drafts",
+      "title": "Browser creation and revision of private Spaces drafts",
+      "since": "0.4.1",
+      "state": "supported",
+      "contract": "Docs/article-private-draft-contracts.md"
+    },
+    {
+      "id": "browser-live-session-controls",
+      "title": "Browser live session controls and native goal startup",
+      "since": "0.4.1",
       "state": "supported",
       "contract": "Docs/session-app-server.md"
     }

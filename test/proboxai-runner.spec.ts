@@ -139,13 +139,14 @@ describe("ProboxAiRunner start", () => {
   });
 
   it.each([
-    { threadId: undefined, editor: false },
-    { threadId: "thread-123", editor: false },
-    { threadId: undefined, editor: true },
-    { threadId: "thread-123", editor: true },
+    { threadId: undefined, editor: false, goal: false },
+    { threadId: "thread-123", editor: false, goal: false },
+    { threadId: undefined, editor: true, goal: false },
+    { threadId: "thread-123", editor: true, goal: false },
+    { threadId: "thread-123", editor: true, goal: true },
   ])(
-    "starts/resumes Codex through stdio (thread=$threadId, editor=$editor)",
-    async ({ threadId, editor }) => {
+    "starts/resumes Codex through stdio (thread=$threadId, editor=$editor, goal=$goal)",
+    async ({ threadId, editor, goal }) => {
       const override =
         'mcp_servers.image-editor={command="/usr/bin/bwrap",required=true}';
       if (editor) editorOverrideMock.mockResolvedValue(override);
@@ -165,17 +166,32 @@ describe("ProboxAiRunner start", () => {
         frames.push(request);
         if (!request.id) return;
         const id = threadId ?? "new-thread";
-        const result = request.method.startsWith("thread/")
-          ? { thread: { id } }
-          : request.method === "turn/start"
-            ? { turn: { id: "turn" } }
-            : {};
+        const settingGoal = request.method === "thread/goal/set";
+        const result = settingGoal
+          ? { goal: { objective: request.params.objective, status: "active" } }
+          : request.method.startsWith("thread/")
+            ? { thread: { id } }
+            : request.method === "turn/start"
+              ? { turn: { id: "turn" } }
+              : {};
         frame({ id: request.id, result });
-        if (request.method === "turn/start") {
+        if (request.method === "turn/start" || settingGoal) {
           frame({
             method: "turn/started",
             params: { threadId: id, turn: { id: "turn" } },
           });
+          if (settingGoal) {
+            frame({
+              method: "thread/goal/updated",
+              params: {
+                threadId: id,
+                goal: {
+                  objective: request.params.objective,
+                  status: "complete",
+                },
+              },
+            });
+          }
           frame({
             method: "turn/completed",
             params: { threadId: id, turn: { id: "turn", status: "completed" } },
@@ -215,6 +231,7 @@ describe("ProboxAiRunner start", () => {
           providerId: "openai",
           reasoningEffort: "high",
           prompt: "Create the brandbook.",
+          ...(goal ? { mode: "goal" as const } : {}),
           threadId,
           imageEditorActor: actor,
         },
@@ -248,6 +265,19 @@ describe("ProboxAiRunner start", () => {
         model: "gpt-5.4",
         ...(threadId ? { threadId } : {}),
       });
+      if (goal) {
+        expect(
+          frames.find((frame) => frame.method === "thread/goal/set")?.params,
+        ).toMatchObject({
+          threadId,
+          objective: "Create the brandbook.",
+          origin: "user",
+        });
+        expect(frames.some((frame) => frame.method === "turn/start")).toBe(
+          false,
+        );
+        return;
+      }
       expect(
         frames.find((frame) => frame.method === "turn/start")?.params,
       ).toMatchObject({

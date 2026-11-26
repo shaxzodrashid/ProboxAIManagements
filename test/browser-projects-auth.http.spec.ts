@@ -9,6 +9,33 @@ import {
 } from "./support/frontend-session-harness";
 
 describe("project browser allowlist", () => {
+  it("exposes only the App Server controls by method and UUID scope", () => {
+    const session = `sessions/${randomUUID()}`;
+    const turn = `${session}/turns/${randomUUID()}`;
+    const routes = [
+      [`${session}/next-turn-model`, ["PUT"]],
+      [`${session}/goal`, ["GET"]],
+      [`${turn}/steer`, ["POST"]],
+      [`${turn}/interactions`, ["GET"]],
+      [`${turn}/interactions/${randomUUID()}`, ["POST"]],
+      [`${turn}/goal`, ["GET", "PUT", "DELETE"]],
+      [`${turn}/agents`, ["GET"]],
+    ] as const;
+    for (const [path, enabled] of routes)
+      for (const method of ["GET", "POST", "PUT", "DELETE", "PATCH"]) {
+        expect(browserProxyAllowed(method, path)).toBe(
+          enabled.some((allowed) => method === allowed),
+        );
+        expect(browserProxyAllowed(method, `${path}/extra`)).toBe(false);
+      }
+    expect(browserProxyAllowed("POST", `${session}/turns/latest/steer`)).toBe(
+      false,
+    );
+    expect(browserProxyAllowed("POST", `${turn}/interactions/latest`)).toBe(
+      false,
+    );
+  });
+
   it("exposes only the catalog collection and single-record commands", () => {
     const collection = "admin/model-catalog/providers/openai/models";
     const model = collection + "/sol-6.2:preview";
@@ -71,9 +98,16 @@ describe("project browser allowlist", () => {
         `projects/${id}/article-documents/${id}/publication`,
       ),
     ).toBe(true);
-    expect(browserProxyAllowed("GET", `projects/${id}/article-drafts`)).toBe(
-      false,
-    );
+    const drafts = `projects/${id}/article-drafts`;
+    for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE"]) {
+      expect(browserProxyAllowed(method, drafts)).toBe(
+        ["GET", "POST"].includes(method),
+      );
+      expect(browserProxyAllowed(method, `${drafts}/${id}`)).toBe(
+        ["GET", "PUT"].includes(method),
+      );
+      expect(browserProxyAllowed(method, `${drafts}/latest`)).toBe(false);
+    }
     expect(
       browserProxyAllowed("POST", `projects/${id}/article-documents`),
     ).toBe(false);
@@ -110,6 +144,8 @@ integration("real browser authentication and project creation", () => {
     origin = new URL(f.manifest.baseUrl).origin;
     const grants = [
       "projects.create",
+      "articles.create",
+      "articles.edit",
       "departments.read",
       "configuration-templates.read",
     ];
@@ -181,6 +217,35 @@ integration("real browser authentication and project creation", () => {
       },
     };
   }
+  it("creates and revises a private Spaces draft through the browser gateway", async () => {
+    const c = client();
+    expect((await c.login()).status).toBe(200);
+    const project = `/browser/api/projects/${f.manifest.projectId}`;
+    const collection = project + "/article-drafts";
+    const id = randomUUID();
+    const draft = { id, title: "First article", text: "Initial draft" };
+    const update = { title: "Revised title", text: "Edited draft" };
+    const read = await c.call(collection);
+    expect(read.status).toBe(200);
+    const revision = read.value.revision;
+    const before = { "If-Match": `"${revision}"` };
+    expect((await c.call(collection, "POST", draft, before)).status).toBe(201);
+    expect(
+      (await c.call(collection + "/" + id, "PUT", update, before)).status,
+    ).toBe(409);
+    const after = { "If-Match": `"${revision + 1}"` };
+    expect(
+      (await c.call(collection + "/" + id, "PUT", update, after)).status,
+    ).toBe(200);
+    expect((await c.call(collection + "/" + id)).value).toMatchObject({
+      id,
+      ...update,
+      revision: revision + 2,
+    });
+    const published = await c.call(project + "/article-tree");
+    expect(published.status).toBe(200);
+    expect(published.value.forest.readingOrder).not.toContain(id);
+  });
   it("signs in, creates once, reads committed metadata and directories, and preserves guards", async () => {
     const c = client();
     expect((await c.login()).status).toBe(200);

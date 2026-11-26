@@ -133,6 +133,49 @@ function setup(selectedProjectId?: string) {
 }
 
 describe("Session continuity and terminal state", () => {
+  it("restores individual usage from the terminal aggregate when earlier agent events are outside the read window", async () => {
+    const { service, prisma } = setup();
+    prisma.user.findUnique.mockResolvedValue({
+      workspaceId: "workspace",
+      status: "OPEN",
+      roleAssignments: [
+        { role: { permissions: [{ permissionKey: "sessions.read" }] } },
+      ],
+    });
+    prisma.sessionEvent.findMany = jest.fn().mockResolvedValue([
+      {
+        type: "turn.completed",
+        rawPayload: {
+          usage: { totalTokens: 100 },
+          byAgent: [
+            {
+              threadId: "root",
+              parentThreadId: null,
+              usage: { totalTokens: 70 },
+            },
+            {
+              threadId: "child",
+              parentThreadId: "root",
+              usage: { totalTokens: 30 },
+            },
+          ],
+          incomplete: false,
+        },
+      },
+    ]);
+    await expect(
+      service.agentActivity("actor", "session", "turn"),
+    ).resolves.toEqual({
+      agents: [
+        { agentId: "child", parentAgentId: "root", usage: { totalTokens: 30 } },
+      ],
+      usage: { totalTokens: 100 },
+      usageScope: "root-and-subagents",
+      incomplete: false,
+      truncated: false,
+    });
+  });
+
   it("checks the manager, Telegram binding, active turn and lease before dispatching live input", async () => {
     const { service, runner, prisma, session, turn } = setup();
     Object.assign(session, {

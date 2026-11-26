@@ -24,6 +24,8 @@ import sharp from "sharp";
 
 const execFileAsync = promisify(execFile);
 
+import type { SessionTurnMode } from "./dto";
+
 export interface RunnerOptions {
   archiveToDatabase?: boolean;
   sessionId: string;
@@ -35,7 +37,7 @@ export interface RunnerOptions {
   model?: string;
   providerId: string;
   reasoningEffort?: string;
-  mode?: "plan" | "default";
+  mode?: SessionTurnMode;
   threadId?: string;
   imageEditorActor?: ImageEditorPilotActor;
 }
@@ -121,11 +123,13 @@ export class ProboxAiRunner implements OnModuleDestroy {
     if (this.processes.has(options.sessionId))
       throw new Error("Session runner is already tracked");
     if (imageEditor) args.push("-c", imageEditor);
-    const prompt = imageEditor
-      ? "ProboxAI Image Editor is available through MCP. Register /workspace with " +
-        "workspace_register and use project-relative paths for inputs and exports.\n\n" +
-        options.prompt
-      : options.prompt;
+    // Native goals persist the user's objective verbatim after trimming.
+    const prompt =
+      imageEditor && options.mode !== "goal"
+        ? "ProboxAI Image Editor is available through MCP. Register /workspace with " +
+          "workspace_register and use project-relative paths for inputs and exports.\n\n" +
+          options.prompt
+        : options.prompt;
     const processGroup = process.platform !== "win32";
     const child = spawn(bin, args, {
       stdio: "pipe",

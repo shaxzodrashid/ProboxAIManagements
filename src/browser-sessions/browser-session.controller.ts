@@ -86,6 +86,15 @@ const reads = new RegExp(
 const writes = new RegExp(
   `^sessions(?:/directory-preflight|/${id}/(?:turns|interrupt))?$`,
 );
+const sessionTurn = `sessions/${id}/turns/${id}`;
+const liveSessionRoutes: Record<string, RegExp> = {
+  GET: new RegExp(
+    `^(?:sessions/${id}/goal|${sessionTurn}/(?:interactions|goal|agents))$`,
+  ),
+  POST: new RegExp(`^${sessionTurn}/(?:steer|interactions/${id})$`),
+  PUT: new RegExp(`^(?:sessions/${id}/next-turn-model|${sessionTurn}/goal)$`),
+  DELETE: new RegExp(`^${sessionTurn}/goal$`),
+};
 const projectTask = `projects/${id}/tasks/${id}`;
 const board = `projects/${id}/task-board`;
 const taskDeadline = `tasks/${id}/deadline`;
@@ -123,6 +132,7 @@ const catalogItem =
   /^admin\/model-catalog\/providers\/(?:openai|anthropic|deepmind|amazon-bedrock(?:-runtime)?)\/models\/[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
 
 export function browserProxyAllowed(method: string, path: string) {
+  if (liveSessionRoutes[method]?.test(path)) return true;
   if (
     method === "PUT" &&
     new RegExp(`^sessions/${id}/model-selection$`).test(path)
@@ -162,6 +172,10 @@ export function browserProxyAllowed(method: string, path: string) {
   if (path === "users/me/model-preferences")
     return method === "GET" || method === "PUT";
   if (path === "users/me/profile/changes") return method === "PUT";
+  if (new RegExp(`^projects/${id}/article-drafts$`).test(path))
+    return method === "GET" || method === "POST";
+  if (new RegExp(`^projects/${id}/article-drafts/${id}$`).test(path))
+    return method === "GET" || method === "PUT";
   if (
     method === "GET" &&
     new RegExp(

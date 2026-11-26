@@ -18,11 +18,13 @@ import {
 } from "@nestjs/swagger";
 import { SAFE_COMMAND_LABELS } from "./command-disclosure";
 
+export type SessionTurnMode = "default" | "plan" | "goal";
+
 export class CreateSessionDto {
-  @ApiPropertyOptional({ enum: ["default", "plan"] })
+  @ApiPropertyOptional({ enum: ["default", "plan", "goal"] })
   @IsOptional()
-  @IsIn(["default", "plan"])
-  mode?: "default" | "plan";
+  @IsIn(["default", "plan", "goal"])
+  mode?: SessionTurnMode;
 
   @ApiPropertyOptional({
     format: "uuid",
@@ -189,10 +191,10 @@ export class CreateTurnDto {
 }
 
 export class RequestFollowUpDto extends CreateTurnDto {
-  @ApiPropertyOptional({ enum: ["default", "plan"] })
+  @ApiPropertyOptional({ enum: ["default", "plan", "goal"] })
   @IsOptional()
-  @IsIn(["default", "plan"])
-  mode?: "default" | "plan";
+  @IsIn(["default", "plan", "goal"])
+  mode?: SessionTurnMode;
 
   @ApiProperty({
     format: "uuid",

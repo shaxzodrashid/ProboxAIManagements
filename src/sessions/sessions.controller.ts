@@ -12,6 +12,7 @@ import {
   Post,
   Put,
   Query,
+  Res,
   Sse,
   UseGuards,
 } from "@nestjs/common";
@@ -29,6 +30,7 @@ import {
   ApiTags,
 } from "@nestjs/swagger";
 import { Observable } from "rxjs";
+import type { Response } from "express";
 import {
   DirectoryPreflightDto,
   ProjectExecutionQueryDto,
@@ -455,12 +457,13 @@ export class SessionsController {
   @Get(":id/turns/:turnId/goal")
   @Header("Cache-Control", "no-store")
   @RequirePermissions(Permissions.SESSIONS_READ)
-  getGoal(
+  async getGoal(
     @CurrentUser() user: AuthenticatedUser,
     @Param("id", ParseUUIDPipe) id: string,
     @Param("turnId", ParseUUIDPipe) turnId: string,
+    @Res() response: Response,
   ) {
-    return this.sessions.live(
+    const goal = await this.sessions.live(
       user.id,
       id,
       turnId,
@@ -468,6 +471,7 @@ export class SessionsController {
       undefined,
       true,
     );
+    response.json(goal);
   }
 
   @Put(":id/turns/:turnId/goal")
@@ -493,14 +497,16 @@ export class SessionsController {
 
   @Delete(":id/turns/:turnId/goal")
   @RequirePermissions(Permissions.SESSIONS_MANAGE)
-  clearGoal(
+  async clearGoal(
     @CurrentUser() user: AuthenticatedUser,
     @Param("id", ParseUUIDPipe) id: string,
     @Param("turnId", ParseUUIDPipe) turnId: string,
+    @Res() response: Response,
   ) {
-    return this.sessions.live(user.id, id, turnId, (connection) =>
+    const goal = await this.sessions.live(user.id, id, turnId, (connection) =>
       connection.goal(null),
     );
+    response.json(goal);
   }
 
   @Post(":id/turns")
