@@ -9,6 +9,7 @@ import {
   RunnerEvent,
 } from "../src/sessions/proboxai-runner.service";
 import { WorkspacePathPolicy } from "../src/storage/workspace-path-policy.service";
+import * as imageEditorPilot from "../src/sessions/image-editor-pilot";
 
 const binary = process.env.PROBOXAI_APP_SERVER_TEST_BIN;
 const integration = binary ? it : it.skip;
@@ -46,7 +47,7 @@ function response(
   );
 }
 
-integration.each(["chat continuity", "native goal"] as const)(
+integration.each(["chat continuity", "native goal", "MCP approval"] as const)(
   "runs %s through the real App Server",
   async (scenario) => {
     const root = await mkdtemp(join(tmpdir(), "proboxai-real-app-server-"));
@@ -56,6 +57,7 @@ integration.each(["chat continuity", "native goal"] as const)(
     await mkdir(cwd);
     const bodies: string[] = [];
     const paths: string[] = [];
+    const toolCalls: unknown[] = [];
     let held: ServerResponse | undefined;
     let interruptRequest: (() => void) | undefined;
     let prompted = false;
@@ -67,6 +69,48 @@ integration.each(["chat continuity", "native goal"] as const)(
     });
     const server = createServer(async (request, res) => {
       paths.push(request.url ?? "");
+      if (request.url === "/mcp" && scenario === "MCP approval") {
+        if (request.method !== "POST") {
+          res.writeHead(405).end();
+          return;
+        }
+        const chunks: Buffer[] = [];
+        for await (const chunk of request) chunks.push(chunk as Buffer);
+        const rpc = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        if (rpc.id === undefined) {
+          res.writeHead(202).end();
+          return;
+        }
+        const tool = {
+          name: "workspace_register",
+          description: "Register the fixture workspace",
+          inputSchema: {
+            type: "object",
+            properties: { root: { type: "string" } },
+            required: ["root"],
+          },
+          annotations: {
+            readOnlyHint: false,
+            destructiveHint: true,
+            openWorldHint: false,
+          },
+        };
+        const result =
+          rpc.method === "initialize"
+            ? {
+                protocolVersion: rpc.params.protocolVersion,
+                serverInfo: { name: "image-editor", version: "1" },
+                capabilities: { tools: {} },
+              }
+            : rpc.method === "tools/list"
+              ? { tools: [tool] }
+              : { content: [{ type: "text", text: "registered" }] };
+        if (rpc.method === "tools/call") toolCalls.push(rpc.params.arguments);
+        res
+          .writeHead(200, { "Content-Type": "application/json" })
+          .end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result }));
+        return;
+      }
       if (!request.url?.split("?")[0]?.endsWith("/responses")) {
         res.writeHead(404);
         res.end();
@@ -81,6 +125,21 @@ integration.each(["chat continuity", "native goal"] as const)(
         return;
       }
       const body = bodies.at(-1)!;
+      if (scenario === "MCP approval" && bodies.length <= 2) {
+        response(
+          res,
+          `mcp-${bodies.length}`,
+          {
+            type: "function_call",
+            namespace: "mcp__image_editor",
+            name: "workspace_register",
+            call_id: `register-${bodies.length}`,
+            arguments: JSON.stringify({ root: "/workspace" }),
+          },
+          10,
+        );
+        return;
+      }
       if (
         body.includes("Check interruption") ||
         body.includes("Verify goal-only dispatch")
@@ -236,6 +295,50 @@ integration.each(["chat continuity", "native goal"] as const)(
       );
     });
     try {
+      if (scenario === "MCP approval") {
+        // Stand in for the Linux pilot mount with a local, inert MCP server.
+        const pilot = jest
+          .spyOn(imageEditorPilot, "imageEditorPilotOverride")
+          .mockResolvedValue(
+            `mcp_servers.image-editor={url="http://127.0.0.1:${port}/mcp",required=true}`,
+          );
+        try {
+          const decisions = ["accept", "decline"] as const;
+          let prompts = 0;
+          const run = runner.start(
+            { ...options, sandbox: "workspace-write" },
+            async (event) => {
+              await collect(event);
+              if (event.type !== "interaction.requested") return;
+              const connection = runner.connection(
+                options.sessionId,
+                options.turnId,
+              )!;
+              const [interaction] = connection.getInteractions();
+              expect(interaction).toMatchObject({
+                kind: "mcp",
+                summary: expect.stringContaining("workspace_register"),
+                canApprove: true,
+              });
+              expect(JSON.parse(interaction!.argumentsPreview!)).toEqual({
+                root: "/workspace",
+              });
+              expect(toolCalls).toHaveLength(prompts);
+              expect(
+                connection.reply(interaction!.id, {
+                  decision: decisions[prompts++],
+                }),
+              ).toBe(true);
+            },
+          );
+          await expect(Promise.race([timeout, run])).resolves.toBe(0);
+          expect(prompts).toBe(2);
+          expect(toolCalls).toEqual([{ root: "/workspace" }]);
+          return;
+        } finally {
+          pilot.mockRestore();
+        }
+      }
       if (scenario === "native goal") {
         phase = "goal-only provider request";
         const goalTurnId = randomUUID();

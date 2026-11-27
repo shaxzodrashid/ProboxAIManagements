@@ -1,5 +1,21 @@
 # Backend changelog
 
+## 0.4.2 — one-time MCP tool approvals in web sessions
+
+- Session managers can review a pending Image Editor call and its redacted
+  arguments in the web conversation. Approving permits one call. A repeat call
+  requires another decision. A pending request survives a browser refresh while
+  the same turn is running.
+- New and resumed sessions use an approval policy that can prompt for MCP calls.
+  Shared hosts allow approval for the workspace-bound pilot attached to that
+  turn. Native command and file escalation still require an isolated runner.
+
+Deploy the matching web client to display the new `mcp` interaction kind.
+Version 0.4.2 uses the 0.4.1 database schema and dependencies. Verify a fresh
+Workspace write turn against the configured pilot by approving one call and
+declining the next. The [session contract](Docs/session-app-server.md) covers
+the approval scope and expiry.
+
 ## 0.4.1 — Spaces drafts and live AI Session controls in the browser
 
 - Create the first private article in an empty Space and edit existing drafts

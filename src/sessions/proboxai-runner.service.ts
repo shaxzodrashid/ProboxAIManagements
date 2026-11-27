@@ -101,6 +101,8 @@ export class ProboxAiRunner implements OnModuleDestroy {
       "-c",
       "tools.experimental_request_user_input.enabled=true",
       "-c",
+      "features.tool_call_mcp_elicitation=true",
+      "-c",
       'shell_environment_policy.exclude=["*TOKEN*","*SECRET*","*PASSWORD*","*API_KEY*","*ACCESS_KEY*","AWS_*"]',
       "-c",
       "sandbox_workspace_write.writable_roots=[]",
@@ -178,7 +180,10 @@ export class ProboxAiRunner implements OnModuleDestroy {
         await onEvent(event);
       },
       (item) => this.prepareItem(item, options.cwd),
-      isolated && sandbox === "workspace-write",
+      {
+        isolatedRunner: isolated,
+        workspaceMcpServer: imageEditor ? "image-editor" : undefined,
+      },
       terminate,
     );
     this.connections.set(options.sessionId, connection);

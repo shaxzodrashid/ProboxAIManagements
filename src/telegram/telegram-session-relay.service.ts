@@ -350,12 +350,22 @@ export class TelegramSessionRelay implements OnModuleInit, OnModuleDestroy {
           keyboard.inline_keyboard[0]?.length ? keyboard : undefined,
         );
       } else {
-        if (request.canApprove)
+        const preview = request.argumentsPreview ?? "";
+        const fitsMessage = preview.length <= 3000;
+        if (request.canApprove && fitsMessage)
           keyboard.text("Approve once", `approve:${request.id}`);
         keyboard.text("Decline", `deny:${request.id}`);
         await this.telegram.sendMessage(
           binding.chatId,
-          `${label} · Codex ${request.kind} approval\n${request.summary || "Codex requested approval."}`,
+          [
+            `${label} · Codex ${request.kind} approval`,
+            request.summary || "Codex requested approval.",
+            fitsMessage
+              ? preview
+              : "Open the web session to review the tool arguments.",
+          ]
+            .filter(Boolean)
+            .join("\n"),
           keyboard,
         );
       }

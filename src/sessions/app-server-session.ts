@@ -6,6 +6,7 @@ import { StringDecoder } from "node:string_decoder";
 import { backendReleaseVersion } from "../release-version";
 import type { RunnerEvent, RunnerOptions } from "./proboxai-runner.service";
 import { historyText } from "./session-history";
+import { toolDisclosure } from "./tool-disclosure";
 
 type Json = Record<string, unknown>;
 const record = (value: unknown): Json =>
@@ -33,12 +34,13 @@ export interface LiveQuestion {
 
 export interface Interaction {
   id: string;
-  kind: "question" | "command" | "file";
+  kind: "question" | "command" | "file" | "mcp";
   threadId: string;
   turnId: string;
   expiresAt: string;
   questions?: LiveQuestion[];
   summary?: string;
+  argumentsPreview?: string;
   canApprove?: boolean;
   itemId?: string;
 }
@@ -47,6 +49,48 @@ type Reply = {
   decision?: "accept" | "decline";
   answers?: Record<string, string>;
 };
+
+// On a shared host only the MCP process attached for this run has its own
+// workspace boundary. Native command and file escalation needs runner isolation.
+type ApprovalScope = { isolatedRunner?: boolean; workspaceMcpServer?: string };
+
+function mcpToolApproval(params: Json) {
+  const meta = record(params._meta);
+  const schema = record(params.requestedSchema);
+  const tool = meta.tool_name;
+  const server = params.serverName;
+  if (
+    params.mode !== "form" ||
+    meta.codex_approval_kind !== "mcp_tool_call" ||
+    schema.type !== "object" ||
+    !schema.properties ||
+    typeof schema.properties !== "object" ||
+    Array.isArray(schema.properties) ||
+    Object.keys(schema.properties).length ||
+    (schema.required !== undefined &&
+      !(Array.isArray(schema.required) && schema.required.length === 0)) ||
+    typeof server !== "string" ||
+    !/^[\w.-]{1,128}$/.test(server)
+  )
+    return null;
+
+  // Older App Servers identify the tool in the approval question only.
+  const prompt = safeText(params.message);
+  const summary =
+    tool === undefined && prompt
+      ? `${safeText(server)} · ${prompt}`
+      : typeof tool === "string" && /^[\w.-]{1,128}$/.test(tool)
+        ? safeText(`${server}.${tool}`)
+        : null;
+  if (!summary) return null;
+  const details = toolDisclosure({ arguments: meta.tool_params ?? {} });
+  const input = JSON.stringify(details.input, null, 2);
+  return {
+    summary,
+    argumentsPreview: details.truncated ? input + "…" : input,
+    canApprove: !details.truncated,
+  };
+}
 type GoalUpdate = {
   objective?: string;
   tokenBudget?: number | null;
@@ -140,7 +184,7 @@ export class AppServerSession {
     private readonly options: RunnerOptions,
     private readonly onEvent: (event: RunnerEvent) => Promise<void>,
     private readonly prepareItem: (item: Json) => Promise<Json>,
-    private readonly nativeApprovals = false,
+    private readonly approvalScope: ApprovalScope = {},
     private readonly terminate = () => child.kill(),
   ) {
     child.stdin.on("error", (error) => this.abort(error));
@@ -158,11 +202,24 @@ export class AppServerSession {
   async run() {
     const { threadId, model, providerId, cwd, sandbox, reasoningEffort, mode } =
       this.options;
-    const approvalPolicy = this.nativeApprovals ? "on-request" : "never";
+    const approvalPolicy = this.allowSandboxEscalation
+      ? "on-request"
+      : {
+          granular: {
+            sandbox_approval: false,
+            rules: false,
+            skill_approval: false,
+            request_permissions: false,
+            mcp_elicitations: true,
+          },
+        };
     try {
       await this.request("initialize", {
         clientInfo: { name: "proboxai", version: backendReleaseVersion },
-        capabilities: { experimentalApi: true },
+        capabilities: {
+          experimentalApi: true,
+          requiredHumanApproval: this.allowSandboxEscalation,
+        },
       });
       this.write({ method: "initialized" });
       const response = await this.request(
@@ -326,9 +383,23 @@ export class AppServerSession {
     return [...this.interactions.values()].map((entry) => entry.public);
   }
 
+  private get allowSandboxEscalation() {
+    return (
+      this.approvalScope.isolatedRunner === true &&
+      this.options.sandbox === "workspace-write"
+    );
+  }
+
   reply(id: string, reply: Reply) {
     const entry = this.interactions.get(id);
-    if (!entry || this.closing || this.requestedStop) return false;
+    if (
+      !entry ||
+      this.closing ||
+      this.requestedStop ||
+      Date.parse(entry.public.expiresAt) <= Date.now() ||
+      this.active.get(entry.public.threadId) !== entry.public.turnId
+    )
+      return false;
     let result: Json;
     if (entry.public.kind === "question") {
       const answers = reply.answers;
@@ -357,11 +428,14 @@ export class AppServerSession {
     } else {
       if (
         reply.answers ||
-        !reply.decision ||
+        (reply.decision !== "accept" && reply.decision !== "decline") ||
         (reply.decision === "accept" && !entry.public.canApprove)
       )
         return false;
-      result = { decision: reply.decision };
+      result =
+        entry.public.kind === "mcp"
+          ? { action: reply.decision }
+          : { decision: reply.decision };
     }
     this.write({ id: entry.wireId, result });
     if (this.answered.size < 256)
@@ -527,7 +601,9 @@ export class AppServerSession {
           ? "command"
           : method === "item/fileChange/requestApproval"
             ? "file"
-            : null;
+            : method === "mcpServer/elicitation/request"
+              ? "mcp"
+              : null;
     if (
       !kind ||
       typeof threadId !== "string" ||
@@ -589,6 +665,18 @@ export class AppServerSession {
         this.rejectRequest(wireId, method);
         return;
       }
+    } else if (kind === "mcp") {
+      const inScope =
+        this.options.sandbox !== "read-only" &&
+        (this.approvalScope.isolatedRunner ||
+          (this.approvalScope.workspaceMcpServer &&
+            params.serverName === this.approvalScope.workspaceMcpServer));
+      const approval = inScope && mcpToolApproval(params);
+      if (!approval) {
+        this.rejectRequest(wireId, method);
+        return;
+      }
+      Object.assign(view, approval);
     } else {
       const detail = kind === "command" ? params.command : params.reason;
       if (typeof params.itemId === "string")
@@ -606,7 +694,7 @@ export class AppServerSession {
       // These approvals can escape Codex's own sandbox. Only a deployment with
       // an independent runtime boundary may enable affirmative decisions.
       view.canApprove =
-        this.nativeApprovals &&
+        this.allowSandboxEscalation &&
         directoryAllowed &&
         (params.kind === undefined ||
           params.kind === "command" ||
@@ -633,7 +721,8 @@ export class AppServerSession {
     this.interactions.set(id, { public: view, wireId, choices, timer });
     // Durable event triggers delivery. The live list is authoritative for whether
     // a reply can still be sent after reconnects, timeouts or interruption.
-    await this.emit("interaction.requested", { ...view });
+    const { argumentsPreview: _preview, ...notification } = view;
+    await this.emit("interaction.requested", notification);
   }
 
   private owns(id: string) {

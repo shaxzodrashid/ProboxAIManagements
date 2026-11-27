@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.4.2",
+      "gitRef": "refs/tags/v0.4.2",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.4.1",
       "gitRef": "refs/tags/v0.4.1",
       "channel": "production",
@@ -634,6 +640,13 @@
       "id": "browser-live-session-controls",
       "title": "Browser live session controls and native goal startup",
       "since": "0.4.1",
+      "state": "supported",
+      "contract": "Docs/session-app-server.md"
+    },
+    {
+      "id": "session-mcp-tool-approvals",
+      "title": "One-time MCP tool approvals for active sessions",
+      "since": "0.4.2",
       "state": "supported",
       "contract": "Docs/session-app-server.md"
     }

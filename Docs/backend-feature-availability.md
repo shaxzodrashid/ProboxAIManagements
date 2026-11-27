@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.4.1**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.4.2**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -65,6 +65,7 @@ Available since refers to the first tracked Git release containing this bounded 
 | Bounded assigned session index                                                        | 0.2.0-dev.1     | supported  | [Contract](../Docs/session-index-contracts.md)                 |
 | Durable session intents, protected history and bounded retained projections           | 0.3.0           | foundation | [Contract](../Docs/session-intent-history-contracts.md)        |
 | Authorized tool activity snapshots with opt-in app-server streaming                   | 0.3.7           | supported  | [Contract](../Docs/session-command-disclosure-contracts.md)    |
+| One-time MCP tool approvals for active sessions                                       | 0.4.2           | supported  | [Contract](../Docs/session-app-server.md)                      |
 | Shared checklist tree admission and validation                                        | 0.3.0           | foundation | [Contract](../Docs/shared-checklist-tree-contracts.md)         |
 | Shared human task reads and revision-safe collaboration                               | 0.3.0           | foundation | [Contract](../Docs/shared-human-task-contracts.md)             |
 | One shared manual availability with self revision and retry recovery                  | 0.3.0-dev.8     | supported  | [Contract](../Docs/shared-manual-status-contracts.md)          |
@@ -79,6 +80,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.4.2**: `refs/tags/v0.4.2`, production, not-deployed.
 - **0.4.1**: `refs/tags/v0.4.1`, production, not-deployed.
 - **0.4.0**: `refs/tags/v0.4.0`, production, not-deployed.
 - **0.3.9**: `refs/tags/v0.3.9`, production, not-deployed.

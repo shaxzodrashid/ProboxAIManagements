@@ -154,7 +154,18 @@ describe("managed app-server streaming", () => {
     ).toBe(true);
     expect(
       f.requests.find((r) => r.method === "thread/start")?.params,
-    ).toMatchObject({ sandbox: "read-only", approvalPolicy: "never" });
+    ).toMatchObject({
+      sandbox: "read-only",
+      approvalPolicy: {
+        granular: {
+          sandbox_approval: false,
+          rules: false,
+          skill_approval: false,
+          request_permissions: false,
+          mcp_elicitations: true,
+        },
+      },
+    });
   });
   it("does not turn unexpected EOF into successful completion", async () => {
     const f = fixture();
@@ -182,17 +193,129 @@ describe("managed app-server streaming", () => {
   });
 });
 
+it("reviews only active workspace MCP tool calls, once per wire request", async () => {
+  const f = fixture();
+  const events: RunnerEvent[] = [];
+  const connection = new AppServerSession(
+    f.child as never,
+    { ...options, sandbox: "workspace-write", threadId: "thread" },
+    async (event) => {
+      events.push(event);
+    },
+    async (item) => item,
+    { workspaceMcpServer: "image-editor" },
+  );
+  const run = connection.run();
+  while (!f.requests.some((r) => r.method === "turn/start")) await tick();
+  for (const method of ["thread/resume", "turn/start"])
+    expect(
+      f.requests.find((r) => r.method === method)?.params.approvalPolicy,
+    ).toMatchObject({
+      granular: { mcp_elicitations: true, sandbox_approval: false },
+    });
+  f.notify("turn/started", { threadId: "thread", turn: { id: "main" } });
+  const meta = {
+    codex_approval_kind: "mcp_tool_call",
+    tool_name: "workspace_register",
+    tool_params: { root: "/workspace", token: "fixture-sensitive" },
+    persist: ["session", "always"],
+  };
+  const request = (id: string, override: Record<string, unknown> = {}) =>
+    f.send({
+      id,
+      method: "mcpServer/elicitation/request",
+      params: {
+        threadId: "thread",
+        turnId: "main",
+        mode: "form",
+        serverName: "image-editor",
+        requestedSchema: { type: "object", properties: {} },
+        _meta: meta,
+        ...override,
+      },
+    });
+  const rejected = {
+    stale: { turnId: "previous" },
+    foreign: { threadId: "foreign" },
+    unconfigured: { serverName: "other" },
+    url: { mode: "url" },
+    form: { _meta: {} },
+    auth: { _meta: { ...meta, codex_approval_kind: "browser_auth" } },
+    fields: {
+      requestedSchema: {
+        type: "object",
+        properties: { name: { type: "string" } },
+      },
+    },
+  };
+  for (const [id, override] of Object.entries(rejected)) request(id, override);
+  request("allow");
+  request("deny");
+  f.send({
+    id: "shell",
+    method: "item/commandExecution/requestApproval",
+    params: {
+      threadId: "thread",
+      turnId: "main",
+      command: "echo hello",
+    },
+  });
+  await tick();
+  for (const id of Object.keys(rejected))
+    expect(f.requests).toContainEqual({ id, result: { action: "decline" } });
+  const [allow, deny, command] = connection.getInteractions();
+  expect(allow).toMatchObject({
+    kind: "mcp",
+    summary: "image-editor.workspace_register",
+    canApprove: true,
+  });
+  expect(JSON.parse(allow!.argumentsPreview!)).toEqual({
+    root: "/workspace",
+    token: "[REDACTED]",
+  });
+  expect(JSON.stringify(events)).not.toContain("fixture-sensitive");
+  expect(connection.reply(command!.id, { decision: "accept" })).toBe(false);
+  expect(connection.reply(allow!.id, { answers: { persist: "always" } })).toBe(
+    false,
+  );
+  expect(connection.reply(allow!.id, { decision: "accept" })).toBe(true);
+  expect(connection.reply(allow!.id, { decision: "accept" })).toBe(false);
+  expect(connection.reply(deny!.id, { decision: "decline" })).toBe(true);
+  expect(f.requests).toContainEqual({
+    id: "allow",
+    result: { action: "accept" },
+  });
+  expect(f.requests).toContainEqual({
+    id: "deny",
+    result: { action: "decline" },
+  });
+  request("cancelled");
+  await tick();
+  const cancelled = connection.getInteractions().find((i) => i.kind === "mcp")!;
+  f.notify("serverRequest/resolved", {
+    threadId: "thread",
+    requestId: "cancelled",
+  });
+  await tick();
+  expect(connection.reply(cancelled.id, { decision: "accept" })).toBe(false);
+  f.notify("turn/completed", {
+    threadId: "thread",
+    turn: { id: "main", status: "completed" },
+  });
+  await expect(run).resolves.toBe(0);
+});
+
 it("routes scoped interactive input and totals cumulative usage across nested agents once", async () => {
   const f = fixture();
   const events: RunnerEvent[] = [];
   const connection = new AppServerSession(
     f.child as never,
-    { ...options, threadId: "thread", mode: "plan" },
+    { ...options, threadId: "thread", sandbox: "workspace-write" },
     async (event) => {
       events.push(structuredClone(event));
     },
     async (item) => item,
-    true,
+    { isolatedRunner: true },
   );
   const run = connection.run();
   while (!f.requests.some((request) => request.method === "turn/start"))

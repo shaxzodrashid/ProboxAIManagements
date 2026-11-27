@@ -62,6 +62,14 @@ shared-host configuration denies escalation. Codex's own sandbox and the project
 path allowlist do not provide tenant isolation for reads. Native requests use
 the session interaction endpoints independently of ProboxAI AI approvals.
 
+With backend 0.4.2 and the matching web client, the conversation shows
+the MCP server, tool and redacted arguments with
+**Approve once** and **Decline**. On the shared host, the runner requests MCP
+approvals for the workspace-bound Image Editor attached to the current turn.
+Isolated writable runners can also review other configured MCP tools.
+The decision applies to one call and awaiting requests can be reopened by
+refreshing the conversation.
+
 Questions and approvals belong to the active connection. They expire after ten
 minutes or when the turn ends, and they are not reconstructed after a backend
 restart. Reconnecting to SSE during a run can replay events and refresh the
