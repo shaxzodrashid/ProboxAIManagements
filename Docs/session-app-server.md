@@ -22,7 +22,7 @@ characters). Reading an absent live goal or clearing it returns JSON `null`.
 | ---------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
 | Start or resume a turn in Plan Mode            | Set `mode: "plan"` on session creation or `POST /sessions/:id/turns`                                     |
 | Start a goal on a new or idle session          | Set `mode: "goal"` on session creation or `POST /sessions/:id/turns` and use the prompt as the objective |
-| Change the model or effort between runs        | `PUT /sessions/:id/next-turn-model` with the current expected selection                                  |
+| Send a follow-up with new execution settings   | Set `model`, `reasoningEffort` and optionally `providerId` on `POST /sessions/:id/turns`                 |
 | Send additional instructions                   | `POST /sessions/:id/turns/:turnId/steer` with `prompt` and a UUID `requestId`                            |
 | List pending questions and decisions           | `GET /sessions/:id/turns/:turnId/interactions`                                                           |
 | Answer or decide                               | `POST /sessions/:id/turns/:turnId/interactions/:interactionId` with `answers` or `decision`              |
@@ -30,6 +30,20 @@ characters). Reading an absent live goal or clearing it returns JSON `null`.
 | Read the last goal snapshot                    | `GET /sessions/:id/goal`                                                                                 |
 | Inspect agent relationships and observed usage | `GET /sessions/:id/turns/:turnId/agents`                                                                 |
 | Request interruption                           | `POST /sessions/:id/interrupt` with the ProboxAI turn ID                                                 |
+
+Follow-up acceptance validates the submitted selection and saves it for the session in the same transaction. An effort alone applies to the session model. A model alone uses its catalog default effort. Omitting all selection fields reuses the saved settings. Identical retries return the existing receipt even if catalog eligibility has since changed. Changing the selection under the same request ID returns 409.
+
+`POST /sessions`, `POST /sessions/creations` and `POST /sessions/:id/turns` accept the optional `permissionMode` field. On creation, supply either the preset or a legacy `sandbox` value. When both are supplied they must agree. Follow-ups inherit the session’s current setting unless the request selects another. Keyed retries include the permission selection in their input.
+
+| Permission mode    | Codex behavior                                                                                                            |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| `ask-for-approval` | Workspace write with the user as reviewer. The deployment’s existing approval restrictions apply.                         |
+| `approve-for-me`   | Workspace write with on-request approval routed to Codex’s automatic reviewer. Requires an independently isolated runner. |
+| `full-access`      | Full sandbox access with approval policy `never`. Requires an independently isolated runner.                              |
+
+Plan Mode executes read-only. A mismatched sandbox returns 400. An unavailable isolated-runner mode returns 409 before acceptance. Session reads expose the chosen preset as `permissionMode`, or null for legacy sandbox-only sessions.
+
+`GET /sessions/:id` returns `modelChanges` in acceptance order. Each entry contains the acceptance event’s `id`, `sequence`, `createdAt`, the new `turnId`, and the previous and effective models (`providerId`, `model` and `displayName`). The journal retains each selection edit. Details combine edits between two accepted turns into one transition and omit effort-only changes. Earlier records without a saved display name use the retained model ID. A selection submitted with the follow-up also carries `acceptedTurnId` in its `session.model-selection` event.
 
 Answer keys come from the live question. Use the displayed option number
 prefixed with `#` or enter custom text. Answer every question in a blocking

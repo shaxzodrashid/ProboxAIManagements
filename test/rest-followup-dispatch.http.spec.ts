@@ -116,6 +116,30 @@ if (url) requireFixtureDatabase(url);
   }, 30000);
   it("recovers an accepted never-started follow-up after its process-local callback is lost", async () => {
     const id = await create();
+    await f.prisma.proboxAiSession.update({
+      where: { id },
+      data: {
+        effectiveModel: "retired-model",
+        effectiveReasoningEffort: "retired-effort",
+      },
+    });
+    const body = {
+      requestId: randomUUID(),
+      prompt: "Controlled follow-up",
+      model: "claude-fable-5-1",
+      reasoningEffort: "max",
+    };
+    const path = `/sessions/${id}/turns`;
+    await call("POST", path, { ...body, reasoningEffort: "invalid" }, 400);
+    await call("POST", path, { ...body, model: "unknown" }, 400);
+    await call("POST", path, { ...body, reasoningEffort: null }, 400);
+    expect(
+      await f.prisma.proboxAiSession.findUniqueOrThrow({ where: { id } }),
+    ).toMatchObject({
+      status: "COMPLETED",
+      effectiveModel: "retired-model",
+      effectiveReasoningEffort: "retired-effort",
+    });
     const suppress = jest
       .spyOn(
         f.sessions as unknown as {
@@ -126,12 +150,7 @@ if (url) requireFixtureDatabase(url);
       .mockImplementation(() => undefined);
     let receipt;
     try {
-      receipt = await call(
-        "POST",
-        `/sessions/${id}/turns`,
-        { requestId: randomUUID(), prompt: "Controlled follow-up" },
-        202,
-      );
+      receipt = await call("POST", path, body, 202);
     } finally {
       suppress.mockRestore();
     }
@@ -145,9 +164,18 @@ if (url) requireFixtureDatabase(url);
     });
     expect(state.status).not.toBe("INTERRUPTED");
     await completed(id);
+    expect((await call("POST", path, body, 202)).turnId).toBe(receipt.turnId);
+    await call("POST", path, { ...body, reasoningEffort: "low" }, 409);
+    await call("POST", path, { ...body, model: "gpt-6-sol" }, 409);
     expect(
       f.runner.starts.filter((start) => start.turnId === receipt.turnId),
-    ).toHaveLength(1);
+    ).toEqual([
+      expect.objectContaining({
+        providerId: "anthropic",
+        model: body.model,
+        reasoningEffort: body.reasoningEffort,
+      }),
+    ]);
   });
   it("preserves a live claim and serializes recovery across separate workers", async () => {
     const id = await create(),

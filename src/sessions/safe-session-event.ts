@@ -397,7 +397,11 @@ export function eventResponse(
     createdAt: e.createdAt,
     source:
       e.projectionVersion === 1 &&
-      ["session.state", "session.interruption"].includes(e.type)
+      [
+        "session.state",
+        "session.interruption",
+        "session.model-selection",
+      ].includes(e.type)
         ? "SERVER"
         : "RUNNER",
     legacyProjection: legacy,

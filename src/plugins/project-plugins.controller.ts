@@ -1,0 +1,231 @@
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Header,
+  HttpCode,
+  Param,
+  ParseUUIDPipe,
+  Post,
+  Put,
+  Query,
+  UseGuards,
+} from "@nestjs/common";
+import {
+  ApiOperation,
+  ApiProperty,
+  ApiPropertyOptional,
+  ApiTags,
+} from "@nestjs/swagger";
+import {
+  ArrayMaxSize,
+  IsArray,
+  IsIn,
+  IsObject,
+  IsOptional,
+  IsString,
+  Length,
+  Matches,
+  ValidateNested,
+} from "class-validator";
+import { Type } from "class-transformer";
+import { CurrentUser, RequirePermissions } from "../auth/auth.decorator";
+import { JwtAuthGuard, PermissionsGuard } from "../auth/auth.guards";
+import type { AuthenticatedUser } from "../auth/auth.types";
+import { ApiAccessToken } from "../openapi/api-docs";
+import { Permissions } from "../authorization/permission.catalog";
+import { ProjectPlugins } from "./project-plugins.service";
+import { PluginConnections } from "./plugin-connections";
+import { selectorPattern, ToolPolicy } from "./plugin-types";
+
+class InstallPluginDto {
+  @ApiProperty({ example: "notion@openai-curated-remote" })
+  @IsString()
+  @Matches(selectorPattern)
+  selector!: string;
+}
+class ConnectPluginDto {
+  @ApiPropertyOptional({
+    type: "object",
+    additionalProperties: { type: "string" },
+    writeOnly: true,
+  })
+  @IsOptional()
+  @IsObject()
+  credentials?: Record<string, unknown>;
+}
+class CompletePluginDto {
+  @ApiProperty({ writeOnly: true })
+  @IsString()
+  @Matches(/^[A-Za-z0-9_-]{43}$/)
+  receipt!: string;
+}
+class ApprovalRuleDto implements ToolPolicy {
+  @ApiProperty() @IsString() @Length(1, 256) server!: string;
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @Length(1, 256)
+  @Matches(/^[\p{L}\p{N}._:/@-]+$/u)
+  tool?: string;
+  @ApiProperty({ enum: ["prompt", "approve", "deny"] })
+  @IsIn(["prompt", "approve", "deny"])
+  mode!: "prompt" | "approve" | "deny";
+}
+class ApprovalsDto {
+  @ApiProperty({ type: [ApprovalRuleDto] })
+  @IsArray()
+  @ArrayMaxSize(1024)
+  @ValidateNested({ each: true })
+  @Type(() => ApprovalRuleDto)
+  rules!: ApprovalRuleDto[];
+}
+const actor = (projectId: string, user: AuthenticatedUser) => ({
+  projectId,
+  userId: user.id,
+});
+@Controller("projects/:projectId/plugins")
+@UseGuards(JwtAuthGuard, PermissionsGuard)
+@RequirePermissions(Permissions.PROJECTS_READ)
+@ApiTags("Project plugins")
+@ApiAccessToken()
+export class ProjectPluginsController {
+  constructor(private readonly plugins: ProjectPlugins) {}
+  @Get("catalog")
+  @Header("Cache-Control", "no-store")
+  catalog(
+    @Param("projectId", ParseUUIDPipe) p: string,
+    @CurrentUser() u: AuthenticatedUser,
+  ) {
+    return this.plugins.catalog(actor(p, u));
+  }
+  @Get()
+  @Header("Cache-Control", "no-store")
+  list(
+    @Param("projectId", ParseUUIDPipe) p: string,
+    @CurrentUser() u: AuthenticatedUser,
+  ) {
+    return this.plugins.list(actor(p, u));
+  }
+  @Get("catalog/:selector")
+  @Header("Cache-Control", "no-store")
+  detail(
+    @Param("projectId", ParseUUIDPipe) p: string,
+    @CurrentUser() u: AuthenticatedUser,
+    @Param("selector") selector: string,
+  ) {
+    return this.plugins.detail(actor(p, u), selector);
+  }
+  @Put()
+  @RequirePermissions(Permissions.PROJECTS_UPDATE)
+  @ApiOperation({ summary: "Install the complete Codex package in a project" })
+  install(
+    @Param("projectId", ParseUUIDPipe) p: string,
+    @CurrentUser() u: AuthenticatedUser,
+    @Body() body: InstallPluginDto,
+  ) {
+    return this.plugins.add(actor(p, u), body.selector);
+  }
+  @Delete(":installationId")
+  @HttpCode(204)
+  @RequirePermissions(Permissions.PROJECTS_UPDATE)
+  remove(
+    @Param("projectId", ParseUUIDPipe) p: string,
+    @CurrentUser() u: AuthenticatedUser,
+    @Param("installationId", ParseUUIDPipe) id: string,
+  ) {
+    return this.plugins.remove(actor(p, u), id);
+  }
+  @Get(":installationId/capabilities")
+  @Header("Cache-Control", "no-store")
+  capabilities(
+    @Param("projectId", ParseUUIDPipe) p: string,
+    @CurrentUser() u: AuthenticatedUser,
+    @Param("installationId", ParseUUIDPipe) id: string,
+  ) {
+    return this.plugins.capabilities(actor(p, u), id);
+  }
+  @Put(":installationId/approvals")
+  @RequirePermissions(Permissions.PROJECTS_UPDATE)
+  policies(
+    @Param("projectId", ParseUUIDPipe) p: string,
+    @CurrentUser() u: AuthenticatedUser,
+    @Param("installationId", ParseUUIDPipe) id: string,
+    @Body() body: ApprovalsDto,
+  ) {
+    return this.plugins.policies(actor(p, u), id, body.rules);
+  }
+  @Post("account/login")
+  @Header("Cache-Control", "no-store")
+  account(
+    @Param("projectId", ParseUUIDPipe) p: string,
+    @CurrentUser() u: AuthenticatedUser,
+  ) {
+    return this.plugins.account(actor(p, u));
+  }
+  @Post(":installationId/connections/:dependency")
+  @Header("Cache-Control", "no-store")
+  connect(
+    @Param("projectId", ParseUUIDPipe) p: string,
+    @CurrentUser() u: AuthenticatedUser,
+    @Param("installationId", ParseUUIDPipe) id: string,
+    @Param("dependency") d: string,
+    @Body() body: ConnectPluginDto,
+  ) {
+    return this.plugins.connect(actor(p, u), id, d, body.credentials);
+  }
+  @Delete(":installationId/connections/:dependency")
+  @Header("Cache-Control", "no-store")
+  disconnect(
+    @Param("projectId", ParseUUIDPipe) p: string,
+    @CurrentUser() u: AuthenticatedUser,
+    @Param("installationId", ParseUUIDPipe) id: string,
+    @Param("dependency") d: string,
+  ) {
+    return this.plugins.disconnect(actor(p, u), id, d);
+  }
+  @Get("attempts/:id")
+  @Header("Cache-Control", "no-store")
+  attempt(
+    @Param("projectId", ParseUUIDPipe) p: string,
+    @CurrentUser() u: AuthenticatedUser,
+    @Param("id", ParseUUIDPipe) id: string,
+  ) {
+    return this.plugins.attempt(actor(p, u), id);
+  }
+  @Post("attempts/:id/complete")
+  @Header("Cache-Control", "no-store")
+  complete(
+    @Param("projectId", ParseUUIDPipe) p: string,
+    @CurrentUser() u: AuthenticatedUser,
+    @Param("id", ParseUUIDPipe) id: string,
+    @Body() body: CompletePluginDto,
+  ) {
+    return this.plugins.complete(actor(p, u), id, body.receipt);
+  }
+}
+@Controller("plugins/oauth")
+@ApiTags("Project plugins")
+export class PluginCallbackController {
+  constructor(private readonly flows: PluginConnections) {}
+  @Get("callback/:callbackId")
+  @Header("Cache-Control", "no-store")
+  @Header("Referrer-Policy", "no-referrer")
+  @ApiOperation({
+    summary:
+      "Receive provider redirect and return a one-time receipt for authenticated completion",
+  })
+  serverCallback(
+    @Param("callbackId") suffix: string,
+    @Query() query: Record<string, unknown>,
+  ) {
+    return this.flows.receive(suffix, query);
+  }
+  @Get("callback")
+  @Header("Cache-Control", "no-store")
+  @Header("Referrer-Policy", "no-referrer")
+  callback(@Query() query: Record<string, unknown>) {
+    return this.flows.receive(undefined, query);
+  }
+}

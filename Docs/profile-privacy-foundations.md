@@ -1,5 +1,17 @@
 # Profile privacy and birthday foundations
 
+The current account editor uses the [revisioned profile save](atomic-profile-save-contracts.md).
+Migration `20261129010000_profile_presence_audience` adds `PRESENCE` to the five
+original fields described below. This stores one audience for online status and
+last active time. `STATUS` governs custom messages and badges. Manual availability
+is public. Activity tracking and delivery of live presence are separate features.
+
+The browser profile editor can stage a multipart avatar upload, look up the
+upload receipt, discard a staged upload, and manage contacts and their aliases.
+Use the existing browser CSRF token for mutations. The audience picker accepts
+`contactsOnly=true` to return the caller's contacts and the total matching count.
+Its workspace context includes the explicitly selected child account IDs.
+
 This batch adds owner-only management and an internal viewer-aware projection. It does not ship a public identity lookup or recipient discovery route. API10/API13 remain partial: known recipient UUID sets can be managed, but recipient selection and public profile/asset endpoints are not complete. API02 now includes self birthday storage; avatar/status writes and delivery remain pending.
 
 ## Routes

@@ -239,6 +239,7 @@ enum ProfileAudienceField {
   STATUS
   BIRTHDAY_DAY_MONTH
   BIRTHDAY_YEAR
+  PRESENCE
 }
 
 enum ProfileAudienceMode {
@@ -463,6 +464,7 @@ model TelegramSession {
 }
 
 model User {
+  pluginCredentials         ProjectPluginCredential[]
   authRevokedAt             DateTime?
   articleDraftSpaces        ArticleDraftSpace[]
   customStatusText          String?                           @db.VarChar(300)
@@ -1102,6 +1104,8 @@ model TaskDeadlineAudit {
 }
 
 model Project {
+  pluginProfiles            ProjectPluginMaterialization[]
+  plugins                   ProjectPlugin[]
   articleReviews            ArticleReview[]
   articleDraftSpaces        ArticleDraftSpace[]
   archivedAt                DateTime?
@@ -1372,6 +1376,44 @@ model ProjectMember {
   @@index([userId])
 }
 
+model ProjectPlugin {
+  id          String                    @id @default(uuid())
+  projectId   String
+  project     Project                   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  selector    String
+  version     String
+  inventory   Json
+  approvals   Json                      @default("[]")
+  credentials ProjectPluginCredential[]
+  createdAt   DateTime                  @default(now())
+
+  @@unique([projectId, selector])
+}
+
+model ProjectPluginMaterialization {
+  projectId      String
+  project        Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  userId         String
+  selector       String
+  installationId String
+  packagePath    String
+  servers        Json
+  remote         Boolean
+
+  @@id([projectId, userId, selector])
+}
+
+model ProjectPluginCredential {
+  pluginId   String
+  plugin     ProjectPlugin @relation(fields: [pluginId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  dependency String
+  sealed     String
+
+  @@id([pluginId, userId, dependency])
+}
+
 model ConfigurationTemplate {
   id           String                         @id @default(uuid())
   workspaceId  String
@@ -1547,6 +1589,8 @@ model TemplateObjectCleanup {
 }
 
 model ProboxAiSession {
+  permissionMode            String?           @db.VarChar(32)
+  pluginProfile             String?
   creationRequestId         String?
   creationInputHash         String?           @db.VarChar(64)
   creationInitialTurnId     String?
@@ -1646,6 +1690,7 @@ model SessionEvent {
   createdAt            DateTime        @default(now())
 
   @@unique([sessionId, sequence])
+  @@index([sessionId, type, sequence])
   @@index([sessionId, createdAt])
 }
 

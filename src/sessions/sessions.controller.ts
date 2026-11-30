@@ -516,7 +516,7 @@ export class SessionsController {
   @ApiOperation({
     summary: "Start a follow-up turn",
     description:
-      "Requires sessions.manage. One active turn per session. The turn is persisted before asynchronous launch. New REST follow-ups opt into durable dispatch: if the callback is lost, expired ownership can be recovered only while the turn remains QUEUED and never started. Current authority/directory are rechecked. Started/ambiguous executions are never automatically replayed; legacy pending rows keep their prior recovery policy. Reuse the same requestId and prompt to reconcile uncertainty without creating another turn.",
+      "Requires sessions.manage. One active turn per session. Optional model and reasoningEffort are validated and saved with the turn. Omit all selection fields to reuse the session settings. The turn is persisted before asynchronous launch. Never-started queued turns support durable dispatch after ownership expires. Reuse the same requestId and body to reconcile uncertainty.",
   })
   @ApiParam({ name: "id", format: "uuid", description: "Session ID." })
   @ApiAcceptedResponse({
@@ -546,7 +546,13 @@ export class SessionsController {
       id,
       dto.prompt,
       dto.requestId,
-      ...(dto.mode ? ([dto.mode] as const) : []),
+      dto.mode,
+      {
+        providerId: dto.providerId,
+        model: dto.model,
+        reasoningEffort: dto.reasoningEffort,
+        permissionMode: dto.permissionMode,
+      },
     );
   }
   @Get(":id/turns/by-request/:requestId")

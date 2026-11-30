@@ -166,6 +166,12 @@ if (url) {
       availability: "BUSY",
       audiences: [
         { field: "BIO", mode: "EVERYONE", accountIds: [], workspaceIds: [] },
+        {
+          field: "PRESENCE",
+          mode: "CUSTOM",
+          accountIds: [peer],
+          workspaceIds: [],
+        },
       ],
     });
     const result = await save(body);
@@ -191,6 +197,14 @@ if (url) {
     expect(
       current.body.audiences.find((p: any) => p.field === "BIO").mode,
     ).toBe("EVERYONE");
+    expect(current.body.audiences).toContainEqual(
+      expect.objectContaining({
+        field: "PRESENCE",
+        mode: "CUSTOM",
+        accountIds: [peer],
+        workspaceIds: [],
+      }),
+    );
     expect((await http().get(`/profiles/${owner}/status`)).body).toEqual({
       accountId: owner,
       availability: "BUSY",

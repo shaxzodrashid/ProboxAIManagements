@@ -8,7 +8,10 @@ import { JwtService } from "@nestjs/jwt";
 import { randomUUID } from "node:crypto";
 import { BrowserSessionController } from "../src/browser-sessions/browser-session.controller";
 import { BrowserSessionService } from "../src/browser-sessions/browser-session.service";
-import { PublicProfileAvatarController } from "../src/accounts/profile-avatar.controller";
+import {
+  ProfileAvatarController,
+  PublicProfileAvatarController,
+} from "../src/accounts/profile-avatar.controller";
 import { ProfileAvatarService } from "../src/accounts/profile-avatar.service";
 import { PrismaService } from "../src/prisma/prisma.service";
 
@@ -27,12 +30,17 @@ describe("browser project avatar proxy transport", () => {
   const jwt = new JwtService({ secret: "local-browser-avatar-transport-test" });
   const authorize = jest.fn();
   const publicContent = jest.fn();
+  const stage = jest.fn();
   beforeAll(async () => {
     const module = await Test.createTestingModule({
-      controllers: [BrowserSessionController, PublicProfileAvatarController],
+      controllers: [
+        BrowserSessionController,
+        PublicProfileAvatarController,
+        ProfileAvatarController,
+      ],
       providers: [
         { provide: BrowserSessionService, useValue: { authorize } },
-        { provide: ProfileAvatarService, useValue: { publicContent } },
+        { provide: ProfileAvatarService, useValue: { publicContent, stage } },
         { provide: JwtService, useValue: jwt },
         {
           provide: PrismaService,
@@ -63,6 +71,40 @@ describe("browser project avatar proxy transport", () => {
   });
   afterAll(async () => {
     await app?.close();
+  });
+  it("forwards multipart avatar bytes with all three oriented crop coordinates", async () => {
+    const requestId = randomUUID();
+    const body = new FormData();
+    for (const [key, value] of Object.entries({
+      requestId,
+      cropX: "0",
+      cropY: "0",
+      cropSize: "1",
+    }))
+      body.append(key, value);
+    body.append("file", new Blob([png], { type: "image/png" }), "avatar.png");
+    stage.mockResolvedValue({ requestId, assetId, state: "STAGED" });
+    const response = await fetch(
+      baseUrl + "/api/v1/browser/api/users/me/avatar-uploads",
+      { method: "POST", body },
+    );
+    expect(response.status).toBe(201);
+    expect(await response.json()).toMatchObject({ requestId, assetId });
+    expect(authorize).toHaveBeenCalledWith(
+      expect.anything(),
+      true,
+      expect.anything(),
+    );
+    expect(stage).toHaveBeenCalledWith(
+      expect.objectContaining({ id: viewerId }),
+      expect.objectContaining({
+        requestId,
+        cropX: "0",
+        cropY: "0",
+        cropSize: "1",
+      }),
+      png,
+    );
   });
   it("forwards binary PNG with the session viewer and private-image response headers", async () => {
     const response = await fetch(baseUrl + endpoint);

@@ -173,7 +173,10 @@ if (url) {
         .set("Authorization", "Bearer " + a)
         .expect(200);
       expect(result.headers["cache-control"]).toBe("no-store");
-      expect(result.body).toHaveLength(5);
+      expect(result.body).toHaveLength(6);
+      expect(result.body).toContainEqual(
+        expect.objectContaining({ field: "PRESENCE", mode: "NO_ONE" }),
+      );
       for (const row of result.body)
         expect(row).toMatchObject({
           mode: "NO_ONE",
@@ -343,7 +346,7 @@ if (url) {
         bio: "saved bio",
         birthDate: "2000-02-29",
       });
-      expect(result.body.audiences).toHaveLength(5);
+      expect(result.body.audiences).toHaveLength(6);
       expect(
         await prisma.profileContact.count({
           where: { ownerId: a, contactAccountId: b },

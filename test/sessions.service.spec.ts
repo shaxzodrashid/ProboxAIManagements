@@ -241,7 +241,11 @@ describe("Session continuity and terminal state", () => {
       expect.objectContaining({
         data: expect.objectContaining({
           type: "session.model-selection",
-          rawPayload: { previous: expected, effective: next, actorId: "actor" },
+          rawPayload: {
+            previous: { ...expected, displayName: expected.model },
+            effective: { ...next, displayName: "GPT-6 Sol" },
+            actorId: "actor",
+          },
         }),
       }),
     );
@@ -304,6 +308,51 @@ describe("Session continuity and terminal state", () => {
     await new Promise<void>((r) => setImmediate(r));
     expect(h.runner.start).toHaveBeenCalledTimes(1);
     expect(h.prisma.proboxAiTurn.create).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [{ reasoningEffort: "low" }, "anthropic", "claude-fable-5-1", "low"],
+    [{ model: "gpt-6-sol" }, "openai", "gpt-6-sol", "medium"],
+  ] as const)(
+    "runs a partial follow-up selection %j",
+    async (selection, providerId, model, reasoningEffort) => {
+      const h = setup();
+      await h.service.acceptFollowUp(
+        "actor",
+        "session",
+        "Follow up",
+        randomUUID(),
+        undefined,
+        selection,
+      );
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(h.runner.start).toHaveBeenCalledWith(
+        expect.objectContaining({
+          threadId: "existing-thread",
+          providerId,
+          model,
+          reasoningEffort,
+        }),
+        expect.any(Function),
+      );
+    },
+  );
+
+  it("protects the accepted selection while a queued turn awaits dispatch", async () => {
+    const h = setup();
+    h.session.status = "QUEUED";
+    await expect(
+      h.service.acceptFollowUp(
+        "actor",
+        "session",
+        "Another turn",
+        randomUUID(),
+        undefined,
+        { model: "gpt-6-sol", reasoningEffort: "medium" },
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(h.prisma.proboxAiSession.update).not.toHaveBeenCalled();
+    expect(h.prisma.proboxAiTurn.create).not.toHaveBeenCalled();
   });
 
   it("treats a failed turn event as a failure even when the process exits zero", async () => {

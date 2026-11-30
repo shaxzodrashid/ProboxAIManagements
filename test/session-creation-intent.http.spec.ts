@@ -153,7 +153,18 @@ if (url) requireFixtureDatabase(url);
     );
   });
   it("claims committed pending work once and recovers without the original callback", async () => {
-    const receipt = await call("POST", "/sessions/creations", input(), 201);
+    const body = {
+      ...input(),
+      sandbox: "workspace-write",
+      permissionMode: "ask-for-approval",
+    };
+    const receipt = await call("POST", "/sessions/creations", body, 201);
+    await call(
+      "POST",
+      "/sessions/creations",
+      { ...body, permissionMode: "approve-for-me" },
+      409,
+    );
     const before = f.runner.starts.length;
     await Promise.all([
       f.sessions.dispatchPendingCreations(),
@@ -169,7 +180,12 @@ if (url) requireFixtureDatabase(url);
     );
     expect(
       f.runner.starts.filter((start) => start.sessionId === receipt.sessionId),
-    ).toHaveLength(1);
+    ).toEqual([
+      expect.objectContaining({
+        permissionMode: "ask-for-approval",
+        sandbox: "workspace-write",
+      }),
+    ]);
     expect(f.runner.starts.length).toBeGreaterThan(before);
     await f.sessions.dispatchPendingCreations();
     expect(

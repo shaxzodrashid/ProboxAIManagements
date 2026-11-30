@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.4.3",
+      "gitRef": "refs/tags/v0.4.3",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.4.2",
       "gitRef": "refs/tags/v0.4.2",
       "channel": "production",
@@ -647,6 +653,34 @@
       "id": "session-mcp-tool-approvals",
       "title": "One-time MCP tool approvals for active sessions",
       "since": "0.4.2",
+      "state": "supported",
+      "contract": "Docs/session-app-server.md"
+    },
+    {
+      "id": "project-marketplace-plugins",
+      "title": "Project plugin installations, personal connections and tool policies",
+      "since": "0.4.3",
+      "state": "supported",
+      "contract": "Docs/project-plugins.md"
+    },
+    {
+      "id": "browser-profile-editor",
+      "title": "Browser avatar uploads, contact selection and presence privacy settings",
+      "since": "0.4.3",
+      "state": "supported",
+      "contract": "Docs/profile-privacy-foundations.md"
+    },
+    {
+      "id": "session-permission-presets",
+      "title": "Session permission presets with isolated-runner enforcement",
+      "since": "0.4.3",
+      "state": "supported",
+      "contract": "Docs/session-app-server.md"
+    },
+    {
+      "id": "session-followup-model-history",
+      "title": "Atomic follow-up model selection and accepted model change history",
+      "since": "0.4.3",
       "state": "supported",
       "contract": "Docs/session-app-server.md"
     }

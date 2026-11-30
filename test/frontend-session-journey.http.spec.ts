@@ -259,6 +259,158 @@ describe("controlled handoff target restrictions", () => {
         ["openai", "gpt-6-sol", "medium"],
       ]);
     }, 20000);
+    it("records confirmed models and applies the permission preset from each accepted request", async () => {
+      const originalIsolation = process.env.PROBOXAI_ISOLATED_RUNNER;
+      try {
+        process.env.PROBOXAI_ISOLATED_RUNNER = "false";
+        const initial = {
+          taskId: h.manifest.taskId,
+          projectId: h.manifest.projectId,
+          prompt: "Controlled initial run",
+          model: "gpt-6-sol",
+          permissionMode: "ask-for-approval",
+        };
+        await call(
+          "POST",
+          "/sessions",
+          { ...initial, permissionMode: "unknown" },
+          400,
+        );
+        await call(
+          "POST",
+          "/sessions",
+          { ...initial, sandbox: "danger-full-access" },
+          400,
+        );
+        const { id } = await call("POST", "/sessions", initial, 201);
+        const original = await completed(id);
+        expect(original).toMatchObject({
+          permissionMode: "ask-for-approval",
+          sandbox: "workspace-write",
+          modelChanges: [],
+        });
+        const path = `/sessions/${id}/turns`;
+        const followUp = {
+          requestId: randomUUID(),
+          prompt: "Controlled follow-up",
+          model: "gpt-6-astra",
+          permissionMode: "approve-for-me",
+        };
+        await call("POST", path, followUp, 409);
+        await call(
+          "POST",
+          path,
+          { ...followUp, permissionMode: "full-access" },
+          409,
+        );
+        expect((await call("GET", `/sessions/${id}`)).modelChanges).toEqual([]);
+        process.env.PROBOXAI_ISOLATED_RUNNER = "true";
+        const accepted = await call("POST", path, followUp, 202);
+        const replay = await call("POST", path, followUp, 202);
+        expect(replay.turnId).toBe(accepted.turnId);
+        await call(
+          "POST",
+          path,
+          { ...followUp, permissionMode: "ask-for-approval" },
+          409,
+        );
+        const detail = await completed(id);
+        expect(detail.modelChanges).toEqual([
+          expect.objectContaining({
+            turnId: accepted.turnId,
+            sequence: expect.any(Number),
+            previous: {
+              providerId: "openai",
+              model: "gpt-6-sol",
+              displayName: "GPT-6 Sol",
+            },
+            effective: {
+              providerId: "openai",
+              model: "gpt-6-astra",
+              displayName: "GPT-6 Astra",
+            },
+          }),
+        ]);
+        const history = await call("GET", `/sessions/${id}/events`);
+        expect(
+          history.events.find(
+            (e: { type: string }) => e.type === "session.model-selection",
+          ),
+        ).toMatchObject({
+          source: "SERVER",
+          data: {
+            acceptedTurnId: accepted.turnId,
+            previous: detail.modelChanges[0].previous,
+            effective: detail.modelChanges[0].effective,
+          },
+        });
+        await call(
+          "POST",
+          path,
+          {
+            requestId: randomUUID(),
+            prompt: "Different effort",
+            reasoningEffort: "high",
+            permissionMode: "full-access",
+          },
+          202,
+        );
+        expect(await completed(id)).toMatchObject({
+          permissionMode: "full-access",
+          sandbox: "danger-full-access",
+          modelChanges: detail.modelChanges,
+        });
+        expect(
+          h.runner.starts
+            .filter((s) => s.sessionId === id)
+            .map((s) => [s.permissionMode, s.sandbox]),
+        ).toEqual([
+          ["ask-for-approval", "workspace-write"],
+          ["approve-for-me", "workspace-write"],
+          ["full-access", "danger-full-access"],
+        ]);
+      } finally {
+        if (originalIsolation === undefined)
+          delete process.env.PROBOXAI_ISOLATED_RUNNER;
+        else process.env.PROBOXAI_ISOLATED_RUNNER = originalIsolation;
+      }
+    }, 30000);
+    it("coalesces idle model edits on acceptance and omits an abandoned selection", async () => {
+      const { id } = await create();
+      await completed(id);
+      const a = {
+        providerId: "openai",
+        model: "gpt-6-sol",
+        reasoningEffort: "medium",
+      };
+      const b = { ...a, model: "gpt-6-astra" };
+      const change = (expected: typeof a, next: typeof a) =>
+        call("PUT", `/sessions/${id}/next-turn-model`, { expected, ...next });
+      await change(a, b);
+      expect((await call("GET", `/sessions/${id}`)).modelChanges).toEqual([]);
+      await change(b, a);
+      await call(
+        "POST",
+        `/sessions/${id}/turns`,
+        { requestId: randomUUID(), prompt: "Use the original model" },
+        202,
+      );
+      expect((await completed(id)).modelChanges).toEqual([]);
+      await change(a, b);
+      const accepted = await call(
+        "POST",
+        `/sessions/${id}/turns`,
+        { requestId: randomUUID(), prompt: "Use the selected model" },
+        202,
+      );
+      expect((await completed(id)).modelChanges).toEqual([
+        expect.objectContaining({
+          turnId: accepted.turnId,
+          previous: expect.objectContaining({ model: a.model }),
+          effective: expect.objectContaining({ model: b.model }),
+        }),
+      ]);
+    });
     it.each(["event", "lease"])(
       "keeps %s persistence from holding the session while a workspace mutation is ahead of it",
       async (path) => {

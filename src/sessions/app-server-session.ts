@@ -52,7 +52,11 @@ type Reply = {
 
 // On a shared host only the MCP process attached for this run has its own
 // workspace boundary. Native command and file escalation needs runner isolation.
-type ApprovalScope = { isolatedRunner?: boolean; workspaceMcpServer?: string };
+type ApprovalScope = {
+  isolatedRunner?: boolean;
+  workspaceMcpServer?: string;
+  pluginServers?: string[];
+};
 
 function mcpToolApproval(params: Json) {
   const meta = record(params._meta);
@@ -202,17 +206,28 @@ export class AppServerSession {
   async run() {
     const { threadId, model, providerId, cwd, sandbox, reasoningEffort, mode } =
       this.options;
-    const approvalPolicy = this.allowSandboxEscalation
-      ? "on-request"
-      : {
-          granular: {
-            sandbox_approval: false,
-            rules: false,
-            skill_approval: false,
-            request_permissions: false,
-            mcp_elicitations: true,
-          },
-        };
+    const fullAccess =
+      this.options.permissionMode === "full-access" &&
+      sandbox === "danger-full-access" &&
+      this.approvalScope.isolatedRunner;
+    const approvalsReviewer =
+      this.options.permissionMode === "approve-for-me" &&
+      this.allowSandboxEscalation
+        ? "auto_review"
+        : "user";
+    const approvalPolicy = fullAccess
+      ? "never"
+      : this.allowSandboxEscalation
+        ? "on-request"
+        : {
+            granular: {
+              sandbox_approval: false,
+              rules: false,
+              skill_approval: false,
+              request_permissions: false,
+              mcp_elicitations: true,
+            },
+          };
     try {
       await this.request("initialize", {
         clientInfo: { name: "proboxai", version: backendReleaseVersion },
@@ -240,9 +255,18 @@ export class AppServerSession {
           sandbox,
           approvalPolicy,
           runtimeWorkspaceRoots: [cwd],
-          approvalsReviewer: "user",
-          ...(reasoningEffort
-            ? { config: { model_reasoning_effort: reasoningEffort } }
+          approvalsReviewer,
+          ...(reasoningEffort || approvalsReviewer === "auto_review"
+            ? {
+                config: {
+                  ...(reasoningEffort
+                    ? { model_reasoning_effort: reasoningEffort }
+                    : {}),
+                  ...(approvalsReviewer === "auto_review"
+                    ? { "features.guardian_approval": true }
+                    : {}),
+                },
+              }
             : {}),
         },
         (result) => {
@@ -280,6 +304,7 @@ export class AppServerSession {
             model,
             effort: reasoningEffort,
             approvalPolicy,
+            approvalsReviewer,
             ...(typeof selectedModel === "string"
               ? {
                   collaborationMode: {
@@ -669,6 +694,8 @@ export class AppServerSession {
       const inScope =
         this.options.sandbox !== "read-only" &&
         (this.approvalScope.isolatedRunner ||
+          (typeof params.serverName === "string" &&
+            this.approvalScope.pluginServers?.includes(params.serverName)) ||
           (this.approvalScope.workspaceMcpServer &&
             params.serverName === this.approvalScope.workspaceMcpServer));
       const approval = inScope && mcpToolApproval(params);

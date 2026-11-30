@@ -1,5 +1,23 @@
 # Backend changelog
 
+## 0.4.3 — project plugins, profile editing and session controls
+
+- Install versioned Codex marketplace packages per project, connect individual
+  accounts and apply project tool policies. Plugin-enabled sessions bind their
+  thread and credentials to the requesting user's project profile. The install
+  list shows each member's connection status, next action and effective policy.
+- Stage and discard avatar uploads, manage contact aliases and select contacts
+  through the browser gateway. Users can save a separate privacy preference
+  for online status and last-active time.
+- Select a model, reasoning effort and permission preset when submitting a
+  follow-up. Session details report model transitions at the turn that first
+  uses the new selection. Existing sandbox-only clients remain compatible.
+- Populate the two article draft permission definitions on migration-only
+  installations, so operators can assign them through the existing role API.
+
+Apply the five migrations before activating the backend. Project plugins also
+require a configured worker. See the [0.4.3 rollout](Docs/release-0.4.3-rollout.md).
+
 ## 0.4.2 — one-time MCP tool approvals in web sessions
 
 - Session managers can review a pending Image Editor call and its redacted

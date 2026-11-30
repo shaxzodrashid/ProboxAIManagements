@@ -56,17 +56,6 @@ if (url) requireFixtureDatabase(url);
           where: { userId: f.manifest.userId },
         })
       ).roleId;
-      for (const key of ["articles.create", "articles.edit"])
-        await f.prisma.permission.upsert({
-          where: { key },
-          create: {
-            key,
-            name: key,
-            description: "Synthetic fixture",
-            category: "Articles",
-          },
-          update: {},
-        });
       otherId = (
         await f.prisma.user.create({
           data: {

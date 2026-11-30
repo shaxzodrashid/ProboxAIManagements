@@ -66,7 +66,7 @@ export class ProfilePrivacyController {
   @ApiOperation({
     summary: "Read your field audiences",
     description:
-      "Missing policy is NO_ONE. Avatar/status policies are foundations only; their data writes and delivery are not implemented.",
+      "Missing policies default to NO_ONE. Avatar, bio, custom status, birthday day/month, birthday year, and online/last-active visibility have independent policies.",
   })
   @ApiOkResponse({ type: ProfileAudienceResponseDto, isArray: true })
   policies(@CurrentUser() user: AuthenticatedUser) {

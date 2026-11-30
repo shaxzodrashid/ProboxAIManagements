@@ -1,0 +1,281 @@
+import { Injectable, ServiceUnavailableException } from "@nestjs/common";
+import { spawn, ChildProcessWithoutNullStreams } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { isAbsolute } from "node:path";
+import { createInterface } from "node:readline";
+import { PluginActor, profileId, RuntimeSettings } from "./plugin-types";
+
+export const workerUnavailable = () =>
+  new ServiceUnavailableException("Codex plugin worker unavailable");
+export function workerDirectory(host: string) {
+  return process.platform === "win32" ? "/workspace" : host;
+}
+export function workerInputPath(host: string) {
+  return process.platform === "win32"
+    ? "/run/probox-inputs/" + createHash("sha256").update(host).digest("hex")
+    : host;
+}
+export interface LaunchOptions {
+  cwd?: string;
+  writable?: boolean;
+  env?: NodeJS.ProcessEnv;
+  entrypoint?: string;
+  mounts?: string[];
+}
+export interface ProcessCommand {
+  bin: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  container?: string;
+}
+const maximumOutput = 16 * 1024 * 1024;
+@Injectable()
+export class PluginWorker {
+  get enabled() {
+    return Boolean(process.env.PROBOXAI_PLUGIN_IMAGE);
+  }
+  command(
+    actor: PluginActor,
+    args: string[],
+    options: LaunchOptions = {},
+  ): ProcessCommand {
+    const image = process.env.PROBOXAI_PLUGIN_IMAGE;
+    if (!image || image.startsWith("-")) throw workerUnavailable();
+    const name = "probox-plugin-" + randomUUID();
+    const profile = "probox-plugin-" + profileId(actor);
+    const flags = [
+      "run",
+      "--rm",
+      "--init",
+      "--interactive",
+      "--name",
+      name,
+      "--read-only",
+      "--cap-drop=ALL",
+      "--security-opt=no-new-privileges",
+      "--pids-limit=512",
+      "--tmpfs",
+      "/tmp:rw,nosuid,nodev",
+      "--mount",
+      "type=volume,source=" + profile + ",target=/profile",
+      "--env",
+      "HOME=/profile",
+      "--env",
+      "CODEX_HOME=/profile/.codex",
+      "--workdir",
+      options.cwd ? workerDirectory(options.cwd) : "/tmp",
+    ];
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    // Docker forwards only named variables. Their values stay out of argv.
+    for (const [key, val] of Object.entries(options.env ?? {}))
+      if (val !== undefined) {
+        flags.push("--env", key);
+        env[key] = val;
+      }
+    for (const location of options.mounts ?? []) {
+      if (!isAbsolute(location) || location.includes(","))
+        throw workerUnavailable();
+      flags.push(
+        "--mount",
+        "type=bind,source=" +
+          location +
+          ",target=" +
+          workerInputPath(location) +
+          ",readonly",
+      );
+    }
+    if (options.cwd) {
+      if (!isAbsolute(options.cwd) || options.cwd.includes(","))
+        throw workerUnavailable();
+      flags.push(
+        "--mount",
+        "type=bind,source=" +
+          options.cwd +
+          ",target=" +
+          workerDirectory(options.cwd) +
+          (options.writable ? "" : ",readonly"),
+      );
+    }
+    flags.push("--entrypoint", options.entrypoint ?? "codex", image, ...args);
+    return { bin: "docker", args: flags, env, container: name };
+  }
+  launch(actor: PluginActor, args: string[], options?: LaunchOptions) {
+    const cmd = this.command(actor, args, options);
+    const child = spawn(cmd.bin, cmd.args, {
+      env: cmd.env,
+      stdio: "pipe",
+      shell: false,
+      windowsHide: true,
+    });
+    child.on("error", () => undefined); // A concurrently rejected login can close before its consumer attaches.
+    // Killing an attached Docker client does not guarantee its container exits.
+    if (cmd.container)
+      child.once("close", (_code, signal) => {
+        if (signal) this.stopContainer(cmd.container!);
+      });
+    return child;
+  }
+  stopContainer(name: string) {
+    const cleanup = spawn("docker", ["rm", "-f", name], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    cleanup.on("error", () => undefined);
+    cleanup.unref();
+  }
+  async json<T>(
+    actor: PluginActor,
+    args: string[],
+    options?: LaunchOptions,
+  ): Promise<T> {
+    const value = await this.text(actor, args, options);
+    try {
+      return JSON.parse(value) as T;
+    } catch {
+      throw workerUnavailable();
+    }
+  }
+  async text(
+    actor: PluginActor,
+    args: string[],
+    options?: LaunchOptions,
+  ): Promise<string> {
+    const child = this.launch(actor, args, options);
+    child.stdin.on("error", () => undefined);
+    child.stdin.end();
+    child.stderr.resume();
+    const completion = new Promise<number | null>((ok) => {
+      child.once("error", () => ok(null));
+      child.once("close", ok);
+    });
+    let size = 0;
+    const chunks: Buffer[] = [];
+    const timer = setTimeout(() => child.kill(), 60_000);
+    try {
+      for await (const chunk of child.stdout) {
+        const data = Buffer.from(chunk);
+        size += data.length;
+        if (size > maximumOutput) {
+          child.kill();
+          throw workerUnavailable();
+        }
+        chunks.push(data);
+      }
+      const exit = await completion;
+      if (exit !== 0) throw workerUnavailable();
+      return Buffer.concat(chunks).toString("utf8");
+    } catch {
+      throw workerUnavailable();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  open(
+    actor: PluginActor,
+    settings: RuntimeSettings = { config: [], env: {} },
+  ) {
+    const child = this.launch(
+      actor,
+      ["app-server", "--listen", "stdio://", ...configArgs(settings.config)],
+      { env: settings.env },
+    );
+    return new PluginRpc(child);
+  }
+  async call<T>(
+    actor: PluginActor,
+    method: string,
+    params: object,
+    settings?: RuntimeSettings,
+  ): Promise<T> {
+    const rpc = this.open(actor, settings);
+    try {
+      await rpc.initialize();
+      return await rpc.request<T>(method, params);
+    } finally {
+      rpc.close();
+    }
+  }
+}
+export function configArgs(entries: string[]) {
+  return entries.flatMap((v) => ["-c", v]);
+}
+export class PluginRpc {
+  private nextId = 0;
+  private readonly pending = new Map<
+    number,
+    { ok: (r: unknown) => void; fail: () => void }
+  >();
+  private closed = false;
+  onEvent?: (name: string, params: Record<string, unknown>) => void;
+  onClose?: () => void;
+  constructor(private child: ChildProcessWithoutNullStreams) {
+    child.stderr.resume();
+    child.once("error", () => this.close());
+    child.once("close", () => this.close());
+    child.stdin.on("error", () => this.close());
+    createInterface({ input: child.stdout }).on("line", (line) => {
+      if (line.length > maximumOutput) return this.close();
+      try {
+        const m = JSON.parse(line);
+        if (m.method && m.id !== undefined) {
+          this.send({
+            id: m.id,
+            error: {
+              code: -32601,
+              message: "Unavailable during plugin management",
+            },
+          });
+          return;
+        }
+        if (typeof m.id === "number") {
+          const p = this.pending.get(m.id);
+          if (m.error) p?.fail();
+          else p?.ok(m.result);
+        } else if (m.method) this.onEvent?.(m.method, m.params ?? {});
+      } catch {
+        this.close();
+      }
+    });
+  }
+  private send(message: object) {
+    if (this.closed) throw workerUnavailable();
+    this.child.stdin.write(JSON.stringify(message) + "\n");
+  }
+  async initialize() {
+    await this.request("initialize", {
+      clientInfo: { name: "proboxai_plugins", version: "1" },
+      capabilities: { experimentalApi: true },
+    });
+    this.send({ method: "initialized" });
+  }
+  request<T>(method: string, params: object): Promise<T> {
+    if (this.closed) return Promise.reject(workerUnavailable());
+    const id = ++this.nextId;
+    return new Promise((resolve, reject) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.pending.delete(id);
+      };
+      const fail = () => {
+        done();
+        reject(workerUnavailable());
+      };
+      const timer = setTimeout(fail, 55_000);
+      this.pending.set(id, {
+        ok: (r) => {
+          done();
+          resolve(r as T);
+        },
+        fail,
+      });
+      this.send({ method, id, params });
+    });
+  }
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    for (const p of this.pending.values()) p.fail();
+    this.child.kill();
+    this.onClose?.();
+  }
+}

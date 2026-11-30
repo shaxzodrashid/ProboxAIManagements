@@ -16,6 +16,7 @@ export function sessionResponse(s: ProboxAiSession) {
     runnerExitedAt: s.runnerExitedAt,
     cwd: s.cwd,
     sandbox: s.sandbox,
+    permissionMode: s.permissionMode ?? null,
     model: s.model,
     providerId: s.providerId,
     requestedModel: s.requestedModel,

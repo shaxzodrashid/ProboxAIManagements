@@ -281,6 +281,33 @@ if (url) {
       ])
         expect(serialized).not.toContain('"' + field + '"');
     };
+    it("pages only current directed Contacts across workspaces, with owner-private aliases and scoped cursors", async () => {
+      await contact(b).expect(200);
+      await contact(c).expect(200);
+      await alias({ alias: "Private address book label" }).expect(200);
+      const query = { contactsOnly: "true", q: "", limit: 1 };
+      const first = (await picker(query).expect(200)).body;
+      const next = (
+        await picker({ ...query, cursor: first.nextCursor }).expect(200)
+      ).body;
+      expect(first.contactCount).toBe(2);
+      expect(next.contactCount).toBe(2);
+      expect(
+        [...first.items, ...next.items].map((row) => row.id).sort(),
+      ).toEqual([b, c].sort());
+      expect(next.nextCursor).toBeNull();
+      expect(
+        (await picker({ ...query, q: "Private address book" }).expect(200)).body
+          .items[0],
+      ).toMatchObject({
+        id: b,
+        alias: "Private address book label",
+        parentWorkspaceId: null,
+      });
+      expect((await picker(query, c).expect(200)).body.items).toEqual([]);
+      await picker({ q: "", cursor: first.nextCursor }).expect(400);
+      await picker({ ...query, workspaceId: w1 }).expect(400);
+    });
     it("returns mixed typed results with public identity and only authorized parent context", async () => {
       const result = await picker().expect(200);
       expect(result.headers["cache-control"]).toBe("no-store");
@@ -679,6 +706,7 @@ if (url) {
       expect(result.body.workspaceContext).toMatchObject({
         explicitSelected: false,
         hasExplicitChildren: true,
+        explicitChildAccountIds: [c],
         selectionState: "INDETERMINATE",
       });
       await policy(F.BIO, M.CUSTOM, [], [w1]).expect(200);

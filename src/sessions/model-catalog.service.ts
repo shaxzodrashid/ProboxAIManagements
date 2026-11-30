@@ -162,9 +162,25 @@ export class ModelCatalogService {
     providerId?: string,
     requestedModel?: string,
     requestedReasoningEffort?: string,
+    preferredProviderId?: string,
   ): ResolvedModelSelection {
     const snapshot = this.snapshot();
-    const provider = this.provider(snapshot.providers, providerId ?? "openai");
+    if (providerId === undefined && preferredProviderId && requestedModel) {
+      const matching = snapshot.providers.filter((p) =>
+        p.models.some((m) => m.id === requestedModel),
+      );
+      if (matching.some((p) => p.id === preferredProviderId))
+        providerId = preferredProviderId;
+      else if (matching.length === 1) providerId = matching[0]!.id;
+      else if (matching.length > 1)
+        throw new BadRequestException(
+          "A providerId is required for this ambiguous model",
+        );
+    }
+    const provider = this.provider(
+      snapshot.providers,
+      providerId ?? preferredProviderId ?? "openai",
+    );
     const effectiveModel = requestedModel ?? provider.defaultModel;
     const selectedModel = provider.models.find(
       (candidate) => candidate.id === effectiveModel,

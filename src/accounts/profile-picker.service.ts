@@ -20,6 +20,7 @@ type Cursor = {
   field: string;
   q: string;
   workspaceId: string | null;
+  contactsOnly?: boolean;
   kind: "ACCOUNT" | "WORKSPACE";
   id: string;
 };
@@ -101,6 +102,11 @@ export class ProfilePickerService {
   }
   picker(workspaceId: string, ownerId: string, dto: AudiencePickerQueryDto) {
     const q = dto.q.trim();
+    const contactsOnly = dto.contactsOnly === "true";
+    if (contactsOnly && dto.workspaceId)
+      throw new BadRequestException(
+        "Contacts search does not take a workspace",
+      );
     let cursor: Cursor | undefined;
     if (dto.cursor) {
       try {
@@ -116,6 +122,7 @@ export class ProfilePickerService {
           cursor.field !== dto.field ||
           cursor.q !== q ||
           cursor.workspaceId !== (dto.workspaceId ?? null) ||
+          (cursor.contactsOnly === true) !== contactsOnly ||
           !["ACCOUNT", "WORKSPACE"].includes(cursor.kind) ||
           !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
             cursor.id,
@@ -155,14 +162,17 @@ export class ProfilePickerService {
         accountCount: accountIds.length,
         workspaceCount: workspaceIds.length,
       };
-      const hasExplicitChildren = !!(await tx.user.findFirst({
+      const selectedChildren = await tx.user.findMany({
         where: {
           id: { in: accountIds },
           workspaceId: workspace.id,
           status: "OPEN",
         },
         select: { id: true },
-      }));
+        orderBy: { id: "asc" },
+      });
+      const explicitChildAccountIds = selectedChildren.map((child) => child.id);
+      const hasExplicitChildren = explicitChildAccountIds.length > 0;
       const explicitSelected = workspaceIds.includes(workspace.id);
       const workspaceContext = {
         kind: "WORKSPACE" as const,
@@ -175,29 +185,42 @@ export class ProfilePickerService {
             ? "INDETERMINATE"
             : "UNCHECKED",
         hasExplicitChildren,
+        explicitChildAccountIds,
       };
-      const accountScope =
-        dto.workspaceId || !q || q === "@"
+      const accountScope = contactsOnly
+        ? Prisma.sql`AND c."ownerId" IS NOT NULL`
+        : dto.workspaceId || !q || q === "@"
           ? Prisma.sql`AND u."workspaceId" = ${workspace.id}`
           : Prisma.empty;
-      const workspaceRows = dto.workspaceId
-        ? Prisma.empty
-        : Prisma.sql`UNION ALL SELECT 'WORKSPACE'::text AS kind, w.id, w.slug AS label, NULL::text AS "fullName", NULL::text AS "firstName", NULL::text AS "lastName", NULL::text AS username, NULL::text AS "parentWorkspaceId", NULL::text AS alias, false AS "isContact" FROM "Workspace" w WHERE w.id = ${workspace.id} AND lower(w.slug) LIKE lower(${pattern})`;
+      const workspaceRows =
+        dto.workspaceId || contactsOnly
+          ? Prisma.empty
+          : Prisma.sql`UNION ALL SELECT 'WORKSPACE'::text AS kind, w.id, w.slug AS label, NULL::text AS "fullName", NULL::text AS "firstName", NULL::text AS "lastName", NULL::text AS username, NULL::text AS "parentWorkspaceId", NULL::text AS alias, false AS "isContact" FROM "Workspace" w WHERE w.id = ${workspace.id} AND lower(w.slug) LIKE lower(${pattern})`;
       const after = cursor
         ? Prisma.sql`WHERE (kind, id) > (${cursor.kind}, ${cursor.id})`
         : Prisma.empty;
-      const rows = await tx.$queryRaw<Row[]>(Prisma.sql`
-        WITH candidates AS (
+      const nameFilter = q
+        ? Prisma.sql`AND u.id IN (
+            SELECT n.id FROM "User" n WHERE n.status = 'OPEN' AND (lower(n."fullName") LIKE lower(${pattern}) OR lower(n."firstName") LIKE lower(${pattern}) OR lower(n."lastName") LIKE lower(${pattern}) OR lower(n.username) LIKE lower(${usernamePattern}))
+            UNION SELECT "contactAccountId" FROM "ProfileContact" WHERE "ownerId" = ${ownerId} AND lower(alias) LIKE lower(${pattern})
+          )`
+        : Prisma.empty;
+      const candidates = Prisma.sql`
           SELECT 'ACCOUNT'::text AS kind, u.id, NULL::text AS label, u."fullName", u."firstName", u."lastName", u.username,
             CASE WHEN u."workspaceId" = ${workspace.id} THEN ${workspace.id} ELSE NULL END AS "parentWorkspaceId",
             c.alias, (c."ownerId" IS NOT NULL) AS "isContact"
           FROM "User" u LEFT JOIN "ProfileContact" c ON c."contactAccountId" = u.id AND c."ownerId" = ${ownerId}
-          WHERE u.status = 'OPEN' ${accountScope} AND u.id IN (
-            SELECT n.id FROM "User" n WHERE n.status = 'OPEN' AND (lower(n."fullName") LIKE lower(${pattern}) OR lower(n."firstName") LIKE lower(${pattern}) OR lower(n."lastName") LIKE lower(${pattern}) OR lower(n.username) LIKE lower(${usernamePattern}))
-            UNION SELECT "contactAccountId" FROM "ProfileContact" WHERE "ownerId" = ${ownerId} AND lower(alias) LIKE lower(${pattern})
-          ) ${workspaceRows}
-        ) SELECT * FROM candidates ${after} ORDER BY kind, id LIMIT ${dto.limit + 1}
+          WHERE u.status = 'OPEN' ${accountScope} ${nameFilter} ${workspaceRows}`;
+      const rows = await tx.$queryRaw<Row[]>(Prisma.sql`
+        WITH candidates AS (${candidates}) SELECT * FROM candidates ${after} ORDER BY kind, id LIMIT ${dto.limit + 1}
       `);
+      const contactCount = contactsOnly
+        ? ((
+            await tx.$queryRaw<{ count: number }[]>(Prisma.sql`
+            SELECT count(*)::int AS count FROM (${candidates}) matches
+          `)
+          )[0]?.count ?? 0)
+        : undefined;
       const page = rows.slice(0, dto.limit);
       const items = page.map((row) =>
         row.kind === "WORKSPACE"
@@ -226,12 +249,19 @@ export class ProfilePickerService {
                 field: dto.field,
                 q,
                 workspaceId: dto.workspaceId ?? null,
+                ...(contactsOnly ? { contactsOnly: true } : {}),
                 kind: last.kind,
                 id: last.id,
               } satisfies Cursor),
             ).toString("base64url")
           : null;
-      return { items, nextCursor, selection, workspaceContext };
+      return {
+        items,
+        nextCursor,
+        selection,
+        workspaceContext,
+        ...(contactCount === undefined ? {} : { contactCount }),
+      };
     });
   }
 }

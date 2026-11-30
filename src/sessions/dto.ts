@@ -2,6 +2,7 @@ import { ACTIVE_PROVIDERS, PROVIDER_NAMES } from "./model-catalog.service";
 import {
   IsIn,
   IsOptional,
+  ValidateIf,
   IsString,
   IsUUID,
   MaxLength,
@@ -17,10 +18,26 @@ import {
   getSchemaPath,
 } from "@nestjs/swagger";
 import { SAFE_COMMAND_LABELS } from "./command-disclosure";
+import {
+  PERMISSION_MODES,
+  type SessionPermissionMode,
+  type SessionSandbox,
+} from "./session-permissions";
 
 export type SessionTurnMode = "default" | "plan" | "goal";
 
-export class CreateSessionDto {
+class SessionPermissionInputDto {
+  @ApiPropertyOptional({
+    enum: [...PERMISSION_MODES],
+    description:
+      "Codex permission preset. Approve for me and Full access require an independently isolated runner.",
+  })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsIn(PERMISSION_MODES)
+  permissionMode?: SessionPermissionMode;
+}
+
+export class CreateSessionDto extends SessionPermissionInputDto {
   @ApiPropertyOptional({ enum: ["default", "plan", "goal"] })
   @IsOptional()
   @IsIn(["default", "plan", "goal"])
@@ -62,13 +79,17 @@ export class CreateSessionDto {
   @MaxLength(4096)
   cwd?: string;
 
-  @ApiProperty({
+  @ApiPropertyOptional({
     enum: ["read-only", "workspace-write", "danger-full-access"],
     example: "workspace-write",
-    description: "Sandbox policy passed to the managed ProboxAI runner.",
+    description:
+      "Required when permissionMode is omitted. If both are sent, their sandbox policies must agree.",
   })
+  @ValidateIf(
+    (input, value) => value !== undefined || input.permissionMode === undefined,
+  )
   @IsIn(["read-only", "workspace-write", "danger-full-access"])
-  sandbox!: "read-only" | "workspace-write" | "danger-full-access";
+  sandbox?: SessionSandbox;
 
   @ApiPropertyOptional({
     example: "gpt-5.4",
@@ -179,7 +200,7 @@ export class ProjectExecutionResponseDto extends DirectoryPreflightResponseDto {
   capabilities!: ExecutionCapabilitiesDto;
 }
 
-export class CreateTurnDto {
+export class CreateTurnDto extends SessionPermissionInputDto {
   @ApiProperty({
     example: "Now add a regression test for the error case.",
     maxLength: 8000,
@@ -191,6 +212,32 @@ export class CreateTurnDto {
 }
 
 export class RequestFollowUpDto extends CreateTurnDto {
+  @ApiPropertyOptional({
+    description:
+      "Provider of the selected model. A unique catalog model can be sent without its provider.",
+  })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsString()
+  @MaxLength(100)
+  providerId?: string;
+
+  @ApiPropertyOptional({
+    description: "Catalog model to use for this follow-up.",
+  })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsString()
+  @MaxLength(256)
+  model?: string;
+
+  @ApiPropertyOptional({
+    description:
+      "Thinking effort for the selected model. An explicit model with no effort uses its catalog default.",
+  })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsString()
+  @MaxLength(64)
+  reasoningEffort?: string;
+
   @ApiPropertyOptional({ enum: ["default", "plan", "goal"] })
   @IsOptional()
   @IsIn(["default", "plan", "goal"])
@@ -199,7 +246,7 @@ export class RequestFollowUpDto extends CreateTurnDto {
   @ApiProperty({
     format: "uuid",
     description:
-      "Client-generated UUIDv4. Reuse the same ID and prompt after an uncertain response; a different prompt with this ID conflicts.",
+      "Client-generated UUIDv4. Retry with the same prompt, mode and model selection.",
   })
   @IsUUID("4")
   requestId!: string;
@@ -253,6 +300,8 @@ export class SessionResponseDto {
   sandbox!: string;
   @ApiProperty({ nullable: true, example: "gpt-5.4" }) model!: string | null;
   @ApiProperty({ example: "openai" }) providerId!: string;
+  @ApiProperty({ type: String, nullable: true, enum: [...PERMISSION_MODES] })
+  permissionMode!: SessionPermissionMode | null;
   @ApiProperty({ nullable: true, example: "gpt-5.6-terra" })
   requestedModel!: string | null;
   @ApiProperty({ nullable: true, example: "gpt-5.6-terra" })
@@ -313,7 +362,27 @@ export class TurnResponseDto {
   endedAt!: string | null;
 }
 
+class HistoricalModelDto {
+  @ApiProperty() providerId!: string;
+  @ApiProperty() model!: string;
+  @ApiProperty() displayName!: string;
+}
+class SessionModelChangeDto {
+  @ApiProperty({ format: "uuid" }) id!: string;
+  @ApiProperty({ format: "uuid" }) turnId!: string;
+  @ApiProperty() sequence!: number;
+  @ApiProperty({ type: String, format: "date-time" }) createdAt!: string;
+  @ApiProperty({ type: HistoricalModelDto }) previous!: HistoricalModelDto;
+  @ApiProperty({ type: HistoricalModelDto }) effective!: HistoricalModelDto;
+}
 export class SessionDetailResponseDto extends SessionResponseDto {
+  @ApiProperty({
+    type: SessionModelChangeDto,
+    isArray: true,
+    description:
+      "Confirmed model transitions ordered by the accepting turn's history sequence. Historical model IDs serve as names when no label was recorded.",
+  })
+  modelChanges!: SessionModelChangeDto[];
   @ApiProperty({ type: TurnResponseDto, isArray: true })
   turns!: TurnResponseDto[];
 }

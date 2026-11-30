@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.4.2**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.4.3**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -24,6 +24,7 @@ Available since refers to the first tracked Git release containing this bounded 
 | Browser live session controls and native goal startup                                 | 0.4.1           | supported  | [Contract](../Docs/session-app-server.md)                      |
 | Operator Model Catalog and saved model selection repair through the browser gateway   | 0.3.9           | supported  | [Contract](../Docs/MODEL_PROVIDER_SESSION_MANAGEMENT.md)       |
 | Browser creation and revision of private Spaces drafts                                | 0.4.1           | supported  | [Contract](../Docs/article-private-draft-contracts.md)         |
+| Browser avatar uploads, contact selection and presence privacy settings               | 0.4.3           | supported  | [Contract](../Docs/profile-privacy-foundations.md)             |
 | Unified task board queries, card placement, invalidation streams and assignee avatars | 0.3.5           | foundation | [Contract](../Docs/frontend/tasks.md)                          |
 | Browser cookie sessions with CSRF and bounded proxy admission                         | 0.3.0           | foundation | [Contract](../Docs/browser-session-local-implementation.md)    |
 | Exact browser frontend origin allowlist with secure same-origin proxies               | 0.3.6           | supported  | [Contract](../Docs/browser-session-origins.md)                 |
@@ -49,6 +50,7 @@ Available since refers to the first tracked Git release containing this bounded 
 | Durable project creation outcome and retry readback                                   | 0.2.0-dev.1     | supported  | [Contract](../Docs/project-creation-readback-contracts.md)     |
 | Setup enqueue failure reconciliation                                                  | 0.2.0-dev.1     | supported  | [Contract](../Docs/project-enqueue-recovery-contracts.md)      |
 | Project list member names and audience-authorized read-all photos                     | 0.3.5           | supported  | [Contract](../Docs/frontend/projects.md)                       |
+| Project plugin installations, personal connections and tool policies                  | 0.4.3           | supported  | [Contract](../Docs/project-plugins.md)                         |
 | Permitted active-workspace project member discovery                                   | 0.2.0-dev.1     | supported  | [Contract](../Docs/project-member-picker-contracts.md)         |
 | Current persisted project authority at mutation admission                             | 0.3.0           | supported  | [Contract](../Docs/project-mutation-authority-contracts.md)    |
 | Member-scoped session index for explicit project-board tasks                          | 0.3.0-dev.1     | supported  | [Contract](../Docs/project-session-query-contracts.md)         |
@@ -61,11 +63,13 @@ Available since refers to the first tracked Git release containing this bounded 
 | Bidirectional Codex sessions and live Telegram controls                               | 0.4.0           | supported  | [Contract](../Docs/session-app-server.md)                      |
 | Authorized saved project/directory execution context                                  | 0.2.0-dev.1     | supported  | [Contract](../Docs/session-directory-context-contracts.md)     |
 | Durable turn acceptance, replay and terminal state                                    | 0.2.0-dev.1     | foundation | [Contract](../Docs/session-durability-contracts.md)            |
+| Atomic follow-up model selection and accepted model change history                    | 0.4.3           | supported  | [Contract](../Docs/session-app-server.md)                      |
 | Newest-first persisted session history with fixed-boundary older pages                | 0.3.6           | supported  | [Contract](../Docs/session-assistant-text-contracts.md)        |
 | Bounded assigned session index                                                        | 0.2.0-dev.1     | supported  | [Contract](../Docs/session-index-contracts.md)                 |
 | Durable session intents, protected history and bounded retained projections           | 0.3.0           | foundation | [Contract](../Docs/session-intent-history-contracts.md)        |
 | Authorized tool activity snapshots with opt-in app-server streaming                   | 0.3.7           | supported  | [Contract](../Docs/session-command-disclosure-contracts.md)    |
 | One-time MCP tool approvals for active sessions                                       | 0.4.2           | supported  | [Contract](../Docs/session-app-server.md)                      |
+| Session permission presets with isolated-runner enforcement                           | 0.4.3           | supported  | [Contract](../Docs/session-app-server.md)                      |
 | Shared checklist tree admission and validation                                        | 0.3.0           | foundation | [Contract](../Docs/shared-checklist-tree-contracts.md)         |
 | Shared human task reads and revision-safe collaboration                               | 0.3.0           | foundation | [Contract](../Docs/shared-human-task-contracts.md)             |
 | One shared manual availability with self revision and retry recovery                  | 0.3.0-dev.8     | supported  | [Contract](../Docs/shared-manual-status-contracts.md)          |
@@ -80,6 +84,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.4.3**: `refs/tags/v0.4.3`, production, not-deployed.
 - **0.4.2**: `refs/tags/v0.4.2`, production, not-deployed.
 - **0.4.1**: `refs/tags/v0.4.1`, production, not-deployed.
 - **0.4.0**: `refs/tags/v0.4.0`, production, not-deployed.

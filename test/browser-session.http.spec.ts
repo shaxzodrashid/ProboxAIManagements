@@ -220,6 +220,23 @@ integration("isolated browser cookie HTTP boundary", () => {
     ).toBe(401);
     expect((await c.call("/browser/api/users/me")).status).toBe(401);
   });
+  it("requires a same-origin session and synchronizer token on the multipart avatar route", async () => {
+    const c = client();
+    await c.signIn();
+    const body = new FormData();
+    body.set("requestId", randomUUID());
+    const send = (path: string, Origin: string, token: string) =>
+      fetch(f.manifest.baseUrl + path, {
+        method: "POST",
+        headers: { Cookie: c.cookie, Origin, "X-CSRF-Token": token },
+        body,
+      });
+    const path = "/browser/api/users/me/avatar-uploads";
+    expect((await send(path, origin, "")).status).toBe(403);
+    expect((await send(path, "https://other.test", c.csrf)).status).toBe(403);
+    expect((await send("/browser/logout", origin, c.csrf)).status).toBe(403);
+    expect((await c.call(path, "POST", {})).status).toBe(403);
+  });
   it("emits the production Host-prefixed Secure HttpOnly cookie without Domain", async () => {
     const config = f.app.get(BrowserSessionService).config;
     const previous = config.secure;

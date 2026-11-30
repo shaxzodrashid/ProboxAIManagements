@@ -76,7 +76,7 @@ export class ProfileAvatarController {
   @Header("Cache-Control", "no-store")
   @UseInterceptors(
     EffectiveFileInterceptor(() => ({
-      limits: { fileSize: AVATAR_UPLOAD_LIMIT, files: 1, fields: 4, parts: 5 },
+      limits: { fileSize: AVATAR_UPLOAD_LIMIT, files: 1, fields: 4, parts: 6 },
     })),
   )
   @ApiConsumes("multipart/form-data")

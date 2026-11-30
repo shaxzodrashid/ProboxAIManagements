@@ -4,6 +4,7 @@ import {
 } from "./managed-model.controller";
 import { ManagedModelService } from "./managed-model.service";
 import { Module } from "@nestjs/common";
+import { ProjectPluginsModule } from "../plugins/project-plugins.module";
 import { PersonalModelPreferencesController } from "./personal-model-preferences.controller";
 import { PersonalModelPreferencesService } from "./personal-model-preferences.service";
 import { AuthModule } from "../auth/auth.module";
@@ -18,7 +19,7 @@ import {
 } from "./model-catalog.service";
 
 @Module({
-  imports: [AuthModule],
+  imports: [AuthModule, ProjectPluginsModule],
   controllers: [
     ManagedModelController,
     SessionsController,

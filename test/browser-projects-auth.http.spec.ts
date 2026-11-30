@@ -115,7 +115,19 @@ describe("project browser allowlist", () => {
     expect(
       browserProxyAllowed("GET", `users/me/avatar-uploads/${id}/content`),
     ).toBe(true);
-    expect(browserProxyAllowed("POST", "users/me/avatar-uploads")).toBe(false);
+    expect(browserProxyAllowed("POST", "users/me/avatar-uploads")).toBe(true);
+    expect(browserProxyAllowed("GET", "users/me/audience-picker")).toBe(true);
+    expect(browserProxyAllowed("PUT", "users/me/audience-picker")).toBe(false);
+    expect(browserProxyAllowed("DELETE", `users/me/avatar-uploads/${id}`)).toBe(
+      true,
+    );
+    expect(
+      browserProxyAllowed("GET", `users/me/avatar-uploads/operations/${id}`),
+    ).toBe(true);
+    expect(browserProxyAllowed("PUT", `users/me/contacts/${id}/alias`)).toBe(
+      true,
+    );
+    expect(browserProxyAllowed("POST", `users/me/contacts/${id}`)).toBe(false);
     expect(browserProxyAllowed("PUT", "users/me/profile/changes")).toBe(true);
     expect(
       browserProxyAllowed("GET", `users/me/profile/operations/${id}`),

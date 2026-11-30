@@ -214,7 +214,7 @@ export class ProfilePrivacyService {
   save(workspaceId: string, ownerId: string, dto: SaveSelfProfileDto) {
     if (
       !Array.isArray(dto.audiences) ||
-      dto.audiences.length > 5 ||
+      dto.audiences.length > fields.length ||
       dto.audiences.some((p) => !p || typeof p !== "object" || Array.isArray(p))
     )
       throw new BadRequestException("Invalid profile audiences");

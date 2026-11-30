@@ -10,6 +10,9 @@ import {
   IsEnum,
   IsUUID,
 } from "class-validator";
+export const profileAudienceFieldDescription =
+  "STATUS controls custom text/emoji visibility. PRESENCE controls online and last-active visibility. Manual availability is public.";
+
 export class ReplaceProfileAudienceDto {
   @ApiProperty({ enum: ProfileAudienceMode })
   @IsEnum(ProfileAudienceMode)
@@ -43,8 +46,7 @@ export class ReplaceProfileAudienceDto {
 export class ProfileAudienceResponseDto extends ReplaceProfileAudienceDto {
   @ApiProperty({
     enum: ProfileAudienceField,
-    description:
-      "STATUS controls custom text/emoji only; it never hides or varies shared manual availability at /profiles/:accountId/status. Other field audiences remain independent.",
+    description: profileAudienceFieldDescription,
   })
   field!: ProfileAudienceField;
   @ApiProperty({
@@ -67,8 +69,7 @@ export class ProfileContactRemovedDto {
 export class SaveProfileAudienceDto extends ReplaceProfileAudienceDto {
   @ApiProperty({
     enum: ProfileAudienceField,
-    description:
-      "STATUS selects custom text/emoji visibility only and has no effect on shared manual availability. Other field privacy policies remain independent.",
+    description: profileAudienceFieldDescription,
   })
   @IsEnum(ProfileAudienceField)
   field!: ProfileAudienceField;
@@ -77,12 +78,12 @@ export class SaveSelfProfileDto extends UpdateSelfProfileDto {
   @ApiProperty({
     type: SaveProfileAudienceDto,
     isArray: true,
-    maxItems: 5,
+    maxItems: Object.values(ProfileAudienceField).length,
     description:
       "Staged audience replacements saved atomically with profile fields. Omitted audience fields retain their policies. Contacts are separate mutations.",
   })
   @IsArray()
-  @ArrayMaxSize(5)
+  @ArrayMaxSize(Object.values(ProfileAudienceField).length)
   @IsObject({ each: true })
   @ValidateNested({ each: true })
   @Type(() => SaveProfileAudienceDto)

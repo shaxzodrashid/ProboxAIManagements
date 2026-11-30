@@ -39,6 +39,13 @@ import { AuthController } from "../../src/auth/auth.controller";
 import { AuthService } from "../../src/auth/auth.service";
 import { AccountsController } from "../../src/accounts/accounts.controller";
 import { AccountsService } from "../../src/accounts/accounts.service";
+import { ProfileSaveController } from "../../src/accounts/profile-save.controller";
+import { ProfileSaveService } from "../../src/accounts/profile-save.service";
+import { ProfilePrivacyController } from "../../src/accounts/profile-privacy.controller";
+import { ProfilePrivacyService } from "../../src/accounts/profile-privacy.service";
+import { ProfilePickerController } from "../../src/accounts/profile-picker.controller";
+import { ProfilePickerService } from "../../src/accounts/profile-picker.service";
+import { ManualStatusService } from "../../src/accounts/manual-status.service";
 import { AuthorizationController } from "../../src/authorization/authorization.controller";
 import { AuthorizationService } from "../../src/authorization/authorization.service";
 import { ProjectsController } from "../../src/projects/projects.controller";
@@ -89,6 +96,8 @@ export class ControlledFrontendRunner {
     providerId: string;
     model?: string;
     reasoningEffort?: string;
+    permissionMode?: RunnerOptions["permissionMode"];
+    sandbox: RunnerOptions["sandbox"];
   }[] = [];
   private readonly active = new Map<
     string,
@@ -133,6 +142,8 @@ export class ControlledFrontendRunner {
       providerId: options.providerId,
       model: options.model,
       reasoningEffort: options.reasoningEffort,
+      permissionMode: options.permissionMode,
+      sandbox: options.sandbox,
     });
     const emit = (type: string, payload: Record<string, unknown>) =>
       onEvent({ type, payload, rawLine: JSON.stringify({ type, ...payload }) });
@@ -399,6 +410,9 @@ export async function createFrontendSessionHarness(
         ConfigurationTemplatesController,
         AuthController,
         AccountsController,
+        ProfileSaveController,
+        ProfilePrivacyController,
+        ProfilePickerController,
         AuthorizationController,
         ProjectsController,
         TasksController,
@@ -420,6 +434,10 @@ export async function createFrontendSessionHarness(
         PersonalModelPreferencesService,
         ModelCatalogService,
         BrowserSessionService,
+        ProfileSaveService,
+        ProfilePrivacyService,
+        ProfilePickerService,
+        ManualStatusService,
         {
           provide: DepartmentsService,
           useValue: new DepartmentsService(prisma as PrismaService, paths),

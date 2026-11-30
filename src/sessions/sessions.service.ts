@@ -30,8 +30,15 @@ import {
   turnResponse,
   acceptanceResponse,
 } from "./session-projections";
-import { CreateSessionDto, type SessionTurnMode } from "./dto";
-import { ModelCatalogService } from "./model-catalog.service";
+import {
+  CreateSessionDto,
+  type RequestFollowUpDto,
+  type SessionTurnMode,
+} from "./dto";
+import {
+  ModelCatalogService,
+  type ResolvedModelSelection,
+} from "./model-catalog.service";
 import { personalSessionSelection } from "./personal-model-preferences.service";
 import { PutPersonalModelPreferencesDto } from "./personal-model-preferences.dto";
 import { KeyedCreateSessionDto } from "./session-creation.dto";
@@ -54,6 +61,21 @@ import { sessionDetailPage } from "./session-detail";
 import { AuthenticatedUser } from "../auth/auth.types";
 import { SessionListQueryDto } from "./session-list.dto";
 import { listSessions } from "./session-list";
+import { permissionSandbox, storedPermissionMode } from "./session-permissions";
+import { modelDisplayName, sessionModelChanges } from "./session-model-history";
+
+type TurnSelection = Pick<
+  RequestFollowUpDto,
+  "providerId" | "model" | "reasoningEffort" | "permissionMode"
+>;
+
+function sessionModelFields(selection: ResolvedModelSelection) {
+  return {
+    ...selection,
+    model: selection.effectiveModel,
+    catalogSnapshot: selection.catalogSnapshot as Prisma.InputJsonValue,
+  };
+}
 
 @Injectable()
 export class SessionsService implements OnModuleInit, OnModuleDestroy {
@@ -313,6 +335,9 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       taskId: dto.taskId.toLowerCase(),
       prompt: dto.prompt,
       sandbox: dto.sandbox,
+      ...(dto.permissionMode === undefined
+        ? {}
+        : { permissionMode: dto.permissionMode }),
       ...(dto.projectId === undefined
         ? {}
         : { projectId: dto.projectId.toLowerCase() }),
@@ -453,6 +478,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           return { session: prior, turn: null, created: false };
         }
       }
+      const sandbox = permissionSandbox(dto.permissionMode, dto.sandbox);
       const selection =
         explicitSelection ??
         ([dto.providerId, dto.model, dto.reasoningEffort].some(
@@ -471,7 +497,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           dto.taskId,
           dto.projectId,
           dto.cwd,
-          dto.sandbox,
+          sandbox,
         ),
       );
       const sessionId = randomUUID(),
@@ -501,14 +527,9 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           creatorId: actorId,
           cwd,
           selectedProjectId: dto.projectId ?? null,
-          sandbox: dto.sandbox,
-          model: selection.effectiveModel,
-          providerId: selection.providerId,
-          requestedModel: selection.requestedModel,
-          effectiveModel: selection.effectiveModel,
-          requestedReasoningEffort: selection.requestedReasoningEffort,
-          effectiveReasoningEffort: selection.effectiveReasoningEffort,
-          catalogSnapshot: selection.catalogSnapshot as Prisma.InputJsonValue,
+          sandbox,
+          permissionMode: dto.permissionMode,
+          ...sessionModelFields(selection),
           status:
             start && !creation ? SessionStatus.RUNNING : SessionStatus.QUEUED,
           startedAt: start && !creation ? now : null,
@@ -721,19 +742,20 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         );
       await tx.proboxAiSession.update({
         where: { id: sessionId },
-        data: {
-          providerId: next.providerId,
-          model: next.effectiveModel,
-          requestedModel: next.requestedModel,
-          effectiveModel: next.effectiveModel,
-          requestedReasoningEffort: next.requestedReasoningEffort,
-          effectiveReasoningEffort: next.effectiveReasoningEffort,
-          catalogSnapshot: next.catalogSnapshot as Prisma.InputJsonValue,
-        },
+        data: sessionModelFields(next),
       });
       await appendSessionEvent(tx, sessionId, null, "session.model-selection", {
-        previous,
-        effective,
+        previous: {
+          ...previous,
+          displayName: modelDisplayName(
+            session.catalogSnapshot,
+            previous.model,
+          ),
+        },
+        effective: {
+          ...effective,
+          displayName: modelDisplayName(next.catalogSnapshot, effective.model),
+        },
         actorId,
       });
       return effective;
@@ -746,6 +768,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     prompt: string,
     requestId: string,
     mode?: SessionTurnMode,
+    selection?: TurnSelection,
   ) {
     const accepted = await this.acceptTurn(
       sessionId,
@@ -754,6 +777,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       requestId,
       undefined,
       mode,
+      selection,
     );
     if (accepted.created) this.launchAccepted(sessionId, accepted.turn.id);
     return acceptanceResponse(accepted.turn);
@@ -804,6 +828,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     requestId: string,
     telegram?: { chatId: bigint; initial: boolean },
     mode?: SessionTurnMode,
+    selection: TurnSelection = {},
   ) {
     if (
       !actorId ||
@@ -817,9 +842,30 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     validateGoalObjective(mode, prompt);
     requestId = requestId.toLowerCase();
     const customMode = mode === "plan" || mode === "goal";
-    const inputHash = createHash("sha256")
-      .update(customMode ? JSON.stringify({ mode, prompt }) : prompt)
-      .digest("hex");
+    const { providerId, model, reasoningEffort, permissionMode } = selection;
+    const hasSelection =
+      providerId !== undefined ||
+      model !== undefined ||
+      reasoningEffort !== undefined;
+    const hash = createHash("sha256");
+    if (hasSelection || permissionMode !== undefined) {
+      // Legacy keys hash UTF-8 text. This prefix cannot occur in a UTF-8 prompt.
+      hash
+        .update(Buffer.from([0xff]))
+        .update(
+          JSON.stringify([
+            mode ?? "default",
+            prompt,
+            providerId,
+            model,
+            reasoningEffort,
+            ...(permissionMode === undefined ? [] : [permissionMode]),
+          ]),
+        );
+    } else {
+      hash.update(customMode ? JSON.stringify({ mode, prompt }) : prompt);
+    }
+    const inputHash = hash.digest("hex");
     return this.transaction(async (tx) => {
       await this.lockRun(tx, sessionId);
       const now = await this.databaseNow(tx);
@@ -881,7 +927,10 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           if (
             (prior.inputHash
               ? prior.inputHash !== inputHash
-              : prior.prompt !== prompt || customMode) ||
+              : prior.prompt !== prompt ||
+                customMode ||
+                hasSelection ||
+                permissionMode !== undefined) ||
             prior.requestedById !== actorId
           )
             throw new ConflictException(
@@ -896,10 +945,25 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         session.cwd,
         session.selectedProjectId ?? undefined,
       );
-      this.modelCatalog.resolve(
-        session.providerId,
-        session.effectiveModel ?? session.model ?? undefined,
-        session.effectiveReasoningEffort ?? undefined,
+      const previous = {
+        providerId: session.providerId,
+        model: session.effectiveModel ?? session.model,
+        reasoningEffort: session.effectiveReasoningEffort,
+      };
+      const providerChanged =
+        providerId !== undefined && providerId !== previous.providerId;
+      const reuseModel = model === undefined && !providerChanged;
+      const nextPermission =
+        permissionMode ?? storedPermissionMode(session.permissionMode);
+      const sandbox = nextPermission
+        ? permissionSandbox(nextPermission)
+        : session.sandbox;
+      const next = this.modelCatalog.resolve(
+        reuseModel ? previous.providerId : providerId,
+        reuseModel ? (previous.model ?? undefined) : model,
+        reasoningEffort ??
+          (reuseModel ? (previous.reasoningEffort ?? undefined) : undefined),
+        previous.providerId,
       );
       if (session.stopConfirmation === "STOP_UNCONFIRMED")
         throw new ConflictException(
@@ -914,13 +978,20 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       if (
         !["QUEUED", "COMPLETED", "FAILED", "PAUSED", "INTERRUPTED"].includes(
           session.status,
-        )
+        ) ||
+        (session.status === "QUEUED" &&
+          (await tx.proboxAiTurn.findFirst({
+            where: { sessionId, status: { in: ["QUEUED", "RUNNING"] } },
+            select: { id: true },
+          })))
       )
         throw new ConflictException("A session can have one active turn");
       await tx.proboxAiSession.update({
         where: { id: sessionId },
         data: {
           status: SessionStatus.RUNNING,
+          ...(hasSelection ? sessionModelFields(next) : {}),
+          ...(permissionMode ? { permissionMode, sandbox } : {}),
           endedAt: null,
           startedAt: session.startedAt ?? now,
           runOwner: this.owner,
@@ -934,6 +1005,39 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         },
       });
       const turnId = randomUUID();
+      if (
+        hasSelection &&
+        (previous.providerId !== next.providerId ||
+          previous.model !== next.effectiveModel ||
+          previous.reasoningEffort !== next.effectiveReasoningEffort)
+      ) {
+        await appendSessionEvent(
+          tx,
+          sessionId,
+          null,
+          "session.model-selection",
+          {
+            acceptedTurnId: turnId,
+            previous: {
+              ...previous,
+              displayName: modelDisplayName(
+                session.catalogSnapshot,
+                previous.model,
+              ),
+            },
+            effective: {
+              providerId: next.providerId,
+              model: next.effectiveModel,
+              displayName: modelDisplayName(
+                next.catalogSnapshot,
+                next.effectiveModel,
+              ),
+              reasoningEffort: next.effectiveReasoningEffort,
+            },
+            actorId,
+          },
+        );
+      }
       const turn = await tx.proboxAiTurn.create({
         data: {
           id: turnId,
@@ -1109,11 +1213,20 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             "read-only" | "workspace-write" | "danger-full-access",
           prompt: executionPrompt,
           archiveToDatabase: !!session.creationRequestId,
+          permissionMode: storedPermissionMode(session.permissionMode),
           model: session.effectiveModel ?? session.model ?? undefined,
           ...(mode ? { mode } : {}),
           providerId: session.providerId,
           reasoningEffort: session.effectiveReasoningEffort ?? undefined,
           threadId: session.codexThreadId ?? undefined,
+          pluginProfile: session.pluginProfile ?? undefined,
+          pluginActor:
+            session.selectedProjectId && turn.requestedById
+              ? {
+                  projectId: session.selectedProjectId,
+                  userId: turn.requestedById,
+                }
+              : undefined,
           imageEditorActor:
             session.selectedProjectId && turn.requestedById
               ? {
@@ -1582,6 +1695,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       authoritative: true,
       sessionStatus: s.status,
       turnStatus: t?.status ?? null,
+      ...(s.permissionMode ? { permissionMode: s.permissionMode } : {}),
       stopConfirmation: s.stopConfirmation,
       recoveryReason: s.recoveryReason,
     });
@@ -1814,6 +1928,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           );
           return {
             ...sessionResponse(session),
+            modelChanges: await sessionModelChanges(tx, sessionId),
             turns: (
               await tx.proboxAiTurn.findMany({
                 where: { sessionId },

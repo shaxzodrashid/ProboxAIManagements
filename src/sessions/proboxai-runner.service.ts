@@ -1,4 +1,11 @@
-import { Injectable, OnModuleDestroy } from "@nestjs/common";
+import { Injectable, OnModuleDestroy, Optional } from "@nestjs/common";
+import { ProjectPlugins } from "../plugins/project-plugins.service";
+import {
+  configArgs,
+  workerDirectory,
+  workerInputPath,
+} from "../plugins/plugin-worker";
+import type { PluginActor } from "../plugins/plugin-types";
 import {
   ChildProcessWithoutNullStreams,
   execFile,
@@ -25,6 +32,10 @@ import sharp from "sharp";
 const execFileAsync = promisify(execFile);
 
 import type { SessionTurnMode } from "./dto";
+import {
+  permissionSandbox,
+  type SessionPermissionMode,
+} from "./session-permissions";
 
 export interface RunnerOptions {
   archiveToDatabase?: boolean;
@@ -38,8 +49,11 @@ export interface RunnerOptions {
   providerId: string;
   reasoningEffort?: string;
   mode?: SessionTurnMode;
+  permissionMode?: SessionPermissionMode;
   threadId?: string;
   imageEditorActor?: ImageEditorPilotActor;
+  pluginActor?: PluginActor;
+  pluginProfile?: string;
 }
 export interface RunnerEvent {
   type: string;
@@ -68,7 +82,10 @@ export class ProboxAiRunner implements OnModuleDestroy {
     );
   }
 
-  constructor(private readonly paths: WorkspacePathPolicy) {}
+  constructor(
+    private readonly paths: WorkspacePathPolicy,
+    @Optional() private readonly plugins?: ProjectPlugins,
+  ) {}
 
   async start(
     options: RunnerOptions,
@@ -82,7 +99,11 @@ export class ProboxAiRunner implements OnModuleDestroy {
     );
     this.assertSafeCwd(options.cwd);
     const bin = process.env.PROBOXAI_BIN ?? "proboxai";
-    const sandbox = options.mode === "plan" ? "read-only" : options.sandbox;
+    const selectedSandbox = permissionSandbox(
+      options.permissionMode,
+      options.sandbox,
+    );
+    const sandbox = options.mode === "plan" ? "read-only" : selectedSandbox;
     const isolated = process.env.PROBOXAI_ISOLATED_RUNNER === "true";
     if (sandbox === "danger-full-access" && !isolated)
       throw new Error("Full access requires an independently isolated runner");
@@ -133,15 +154,70 @@ export class ProboxAiRunner implements OnModuleDestroy {
           options.prompt
         : options.prompt;
     const processGroup = process.platform !== "win32";
-    const child = spawn(bin, args, {
+    const actor = options.pluginActor;
+    if (options.pluginProfile && (!actor || !this.plugins))
+      throw new Error("Plugin execution profile unavailable");
+    const profile =
+      actor && this.plugins
+        ? await this.plugins.session(
+            actor,
+            options.sessionId,
+            options.threadId,
+            options.pluginProfile,
+          )
+        : null;
+    if (profile && options.beforeSpawn && !(await options.beforeSpawn()))
+      return -1;
+    if (this.processes.has(options.sessionId))
+      throw new Error("Session runner is already tracked");
+    const env = this.safeEnvironment();
+    const command =
+      profile && actor
+        ? this.plugins!.worker.command(
+            actor,
+            [...args, ...configArgs(profile.settings.config)],
+            {
+              cwd: options.cwd,
+              writable: sandbox !== "read-only",
+              mounts: [
+                catalogFilePath(),
+                ...(imageEditor && process.env.PROBOXAI_IMAGE_EDITOR_PILOT_STAGE
+                  ? [process.env.PROBOXAI_IMAGE_EDITOR_PILOT_STAGE]
+                  : []),
+              ],
+              env: {
+                ...Object.fromEntries(
+                  Object.entries(env).filter(([key]) =>
+                    [
+                      "CODEX_PROVIDER_CATALOG",
+                      "OPENAI_API_KEY",
+                      "ANTHROPIC_API_KEY",
+                      "GEMINI_API_KEY",
+                      "AWS_REGION",
+                      "AWS_DEFAULT_REGION",
+                      "AWS_ACCESS_KEY_ID",
+                      "AWS_SECRET_ACCESS_KEY",
+                      "AWS_SESSION_TOKEN",
+                    ].includes(key),
+                  ),
+                ),
+                ...profile.settings.env,
+                CODEX_PROVIDER_CATALOG: workerInputPath(catalogFilePath()),
+              },
+            },
+          )
+        : undefined;
+    const child = spawn(command?.bin ?? bin, command?.args ?? args, {
       stdio: "pipe",
       shell: false,
       detached: processGroup,
-      env: this.safeEnvironment(),
+      env: command?.env ?? env,
       windowsHide: true,
       cwd: options.cwd,
     });
     const terminate = () => {
+      if (command?.container)
+        this.plugins!.worker.stopContainer(command.container);
       if (!processGroup || !child.pid) return child.kill();
       try {
         return process.kill(-child.pid, "SIGKILL");
@@ -169,7 +245,12 @@ export class ProboxAiRunner implements OnModuleDestroy {
     });
     const connection = new AppServerSession(
       child,
-      { ...options, prompt, sandbox },
+      {
+        ...options,
+        prompt,
+        sandbox,
+        cwd: command ? workerDirectory(options.cwd) : options.cwd,
+      },
       async (event) => {
         if (archivePath)
           await appendFile(
@@ -179,16 +260,40 @@ export class ProboxAiRunner implements OnModuleDestroy {
           );
         await onEvent(event);
       },
-      (item) => this.prepareItem(item, options.cwd),
+      (item) => {
+        if (
+          command &&
+          process.platform === "win32" &&
+          typeof item.path === "string" &&
+          item.path.startsWith("/workspace/")
+        ) {
+          return this.prepareItem(
+            {
+              ...item,
+              path: resolve(options.cwd, item.path.slice("/workspace/".length)),
+            },
+            options.cwd,
+          );
+        }
+        return this.prepareItem(item, options.cwd);
+      },
       {
         isolatedRunner: isolated,
         workspaceMcpServer: imageEditor ? "image-editor" : undefined,
+        pluginServers: profile?.installs.flatMap((p) =>
+          p.inventory.dependencies.map((d) =>
+            d.kind === "hosted" ? "codex_apps" : d.name,
+          ),
+        ),
       },
       terminate,
     );
     this.connections.set(options.sessionId, connection);
     const consume = connection.run();
-    const stderr = this.consumeStderr(child, archivePath, onEvent);
+    if (profile) child.stderr.resume();
+    const stderr = profile
+      ? Promise.resolve()
+      : this.consumeStderr(child, archivePath, onEvent);
     const exit = new Promise<number>((resolveExit, reject) => {
       child.once("error", reject);
       child.once("close", (code) => resolveExit(code ?? -1));

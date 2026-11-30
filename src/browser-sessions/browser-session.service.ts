@@ -70,8 +70,20 @@ export class BrowserSessionService {
           (typeof origin !== "string" || !allowed.includes(origin)))
     )
       throw new ForbiddenException("Browser request origin rejected");
-    if (unsafe && !req.is("application/json"))
-      throw new ForbiddenException("JSON required");
+    if (unsafe) {
+      const avatarUpload =
+        req.method === "POST" &&
+        req.originalUrl?.split("?")[0] ===
+          "/api/v1/browser/api/users/me/avatar-uploads";
+      if (
+        avatarUpload
+          ? !req.is("multipart/form-data")
+          : !req.is("application/json")
+      )
+        throw new ForbiddenException(
+          avatarUpload ? "Multipart image required" : "JSON required",
+        );
+    }
   }
 
   private cookie(req: Request) {

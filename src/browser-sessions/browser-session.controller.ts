@@ -21,6 +21,7 @@ import {
   ApiNoContentResponse,
 } from "@nestjs/swagger";
 import type { Request, Response } from "express";
+import { Readable } from "node:stream";
 import { LoginDto } from "../auth/auth.dto";
 import {
   ReauthenticateDto,
@@ -132,6 +133,16 @@ const catalogItem =
   /^admin\/model-catalog\/providers\/(?:openai|anthropic|deepmind|amazon-bedrock(?:-runtime)?)\/models\/[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
 
 export function browserProxyAllowed(method: string, path: string) {
+  const plugins = `projects/${id}/plugins`;
+  const dependency = "[A-Za-z0-9_.~-]{1,256}";
+  const routes: Record<string, string> = {
+    GET: `${plugins}(?:/catalog(?:/[a-zA-Z0-9_.-]+(?:@|%40)[a-zA-Z0-9_.-]+)?|/${id}/capabilities|/attempts/${id})?`,
+    PUT: `${plugins}(?:/${id}/approvals)?`,
+    POST: `${plugins}/(?:account/login|attempts/${id}/complete|${id}/connections/${dependency})`,
+    DELETE: `${plugins}/${id}(?:/connections/${dependency})?`,
+  };
+  if (routes[method] && new RegExp(`^${routes[method]}$`).test(path))
+    return true;
   if (liveSessionRoutes[method]?.test(path)) return true;
   if (
     method === "PUT" &&
@@ -172,6 +183,14 @@ export function browserProxyAllowed(method: string, path: string) {
   if (path === "users/me/model-preferences")
     return method === "GET" || method === "PUT";
   if (path === "users/me/profile/changes") return method === "PUT";
+  if (path === "users/me/audience-picker") return method === "GET";
+  if (path === "users/me/avatar-uploads") return method === "POST";
+  if (new RegExp(`^users/me/avatar-uploads/operations/${id}$`).test(path))
+    return method === "GET";
+  if (new RegExp(`^users/me/avatar-uploads/${id}$`).test(path))
+    return method === "DELETE";
+  if (new RegExp(`^users/me/contacts/${id}(?:/alias)?$`).test(path))
+    return method === "PUT" || method === "DELETE";
   if (new RegExp(`^projects/${id}/article-drafts$`).test(path))
     return method === "GET" || method === "POST";
   if (new RegExp(`^projects/${id}/article-drafts/${id}$`).test(path))
@@ -372,11 +391,16 @@ export class BrowserSessionController {
       req.method !== "GET",
       res,
     );
+    const avatarUpload = path === "users/me/avatar-uploads";
     const stop = new AbortController();
     res.on("close", () => stop.abort());
     const deadline = setTimeout(
       () => stop.abort(),
-      streaming ? Math.max(1, identity.deadline - Date.now()) : 30_000,
+      streaming
+        ? Math.max(1, identity.deadline - Date.now())
+        : new RegExp(`^projects/${id}/plugins(?:/|$)`).test(path)
+          ? Math.max(1, Math.min(180_000, identity.deadline - Date.now()))
+          : 30_000,
     );
     let checking = false;
     const fence = streaming
@@ -409,7 +433,8 @@ export class BrowserSessionController {
         Accept: streaming
           ? "text/event-stream"
           : path.startsWith("profiles/") ||
-              path.startsWith("users/me/avatar-uploads/")
+              (path.startsWith("users/me/avatar-uploads/") &&
+                path.endsWith("/content"))
             ? "image/png"
             : "application/json",
       };
@@ -418,7 +443,10 @@ export class BrowserSessionController {
         if (typeof value === "string" && value.length < 1024)
           headers[key] = value;
       }
-      if (req.method !== "GET") headers["Content-Type"] = "application/json";
+      if (req.method !== "GET")
+        headers["Content-Type"] = avatarUpload
+          ? req.headers["content-type"]!
+          : "application/json";
       const query = req.originalUrl.includes("?")
         ? req.originalUrl.slice(req.originalUrl.indexOf("?"))
         : "";
@@ -430,9 +458,14 @@ export class BrowserSessionController {
           headers,
           redirect: "error",
           signal: stop.signal,
-          ...(req.method !== "GET"
-            ? { body: JSON.stringify(req.body ?? {}) }
-            : {}),
+          ...(avatarUpload
+            ? {
+                body: Readable.toWeb(req) as ReadableStream<Uint8Array>,
+                duplex: "half",
+              }
+            : req.method !== "GET"
+              ? { body: JSON.stringify(req.body ?? {}) }
+              : {}),
         },
       );
       res.status(upstream.status);

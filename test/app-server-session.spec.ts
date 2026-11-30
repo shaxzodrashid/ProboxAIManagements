@@ -44,6 +44,45 @@ const options = {
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 describe("managed app-server streaming", () => {
+  it.each([
+    ["ask-for-approval", "workspace-write", "on-request", "user"],
+    ["approve-for-me", "workspace-write", "on-request", "auto_review"],
+    ["full-access", "danger-full-access", "never", "user"],
+  ] as const)(
+    "sends the %s preset on thread resume and turn start",
+    async (permissionMode, sandbox, approvalPolicy, approvalsReviewer) => {
+      const f = fixture();
+      const run = new AppServerSession(
+        f.child as never,
+        { ...options, permissionMode, sandbox, threadId: "thread" },
+        async () => {},
+        async (item) => item,
+        { isolatedRunner: true },
+      ).run();
+      while (!f.requests.some((request) => request.method === "turn/start"))
+        await tick();
+      expect(
+        f.requests.find((request) => request.method === "thread/resume")
+          ?.params,
+      ).toMatchObject({
+        sandbox,
+        approvalPolicy,
+        approvalsReviewer,
+        ...(permissionMode === "approve-for-me"
+          ? { config: { "features.guardian_approval": true } }
+          : {}),
+      });
+      expect(
+        f.requests.find((request) => request.method === "turn/start")?.params,
+      ).toMatchObject({ approvalPolicy, approvalsReviewer });
+      f.notify("turn/started", { threadId: "thread", turn: { id: "turn" } });
+      f.notify("turn/completed", {
+        threadId: "thread",
+        turn: { id: "turn", status: "completed" },
+      });
+      await expect(run).resolves.toBe(0);
+    },
+  );
   it("delivers output before command completion, then replays complete file/MCP/image events", async () => {
     const f = fixture(),
       events: RunnerEvent[] = [];

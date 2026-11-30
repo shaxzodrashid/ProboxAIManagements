@@ -19,15 +19,25 @@ import {
   Matches,
 } from "class-validator";
 import { ProfileAudienceField } from "@prisma/client";
-import { ProfileAudienceResponseDto } from "./profile-privacy.dto";
+import {
+  profileAudienceFieldDescription,
+  ProfileAudienceResponseDto,
+} from "./profile-privacy.dto";
 import { CustomStatusResponseDto } from "./custom-status";
 import { ProfileAvatarResponseDto } from "./profile-avatar-domain";
 
 export class AudiencePickerQueryDto {
+  @ApiPropertyOptional({
+    enum: ["true"],
+    description:
+      "Return only your current Contacts, including contacts in other workspaces. Omits workspace rows.",
+  })
+  @IsOptional()
+  @Matches(/^true$/)
+  contactsOnly?: string;
   @ApiProperty({
     enum: ProfileAudienceField,
-    description:
-      "STATUS selects custom text/emoji audience, never privacy for universally shared manual availability. Other field pickers retain their audience semantics.",
+    description: profileAudienceFieldDescription,
   })
   @IsEnum(ProfileAudienceField)
   field!: ProfileAudienceField;
@@ -154,9 +164,23 @@ export class PickerWorkspaceResponseDto {
       "Whether saved explicit account grants include any currently available child; independent of query/page.",
   })
   hasExplicitChildren!: boolean;
+  @ApiProperty({
+    type: String,
+    isArray: true,
+    format: "uuid",
+    description:
+      "Saved explicitly selected accounts that currently belong to this workspace and are OPEN, independent of query and paging.",
+  })
+  explicitChildAccountIds!: string[];
 }
 @ApiExtraModels(PickerAccountResponseDto, PickerWorkspaceResponseDto)
 export class AudiencePickerResponseDto {
+  @ApiPropertyOptional({
+    minimum: 0,
+    description:
+      "Total available contacts matching the search, on a contacts-only page.",
+  })
+  contactCount?: number;
   @ApiProperty({
     type: "array",
     items: {
