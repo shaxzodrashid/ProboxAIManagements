@@ -25,6 +25,8 @@ Use the server or hosted app ID from `inventory.dependencies`. Read a dependency
 
 For direct or mixed OAuth, open the returned authorization URL in the user's browser. Codex handles client registration, PKCE, issuer validation, token exchange and refresh. The provider redirects to the exact HTTPS callback, including the server-specific suffix when present. The public callback returns a one-time receipt to that browser. Submit it to the authenticated completion endpoint as the original user. Polling the operation cannot reveal the receipt. The backend keeps the verifier-owning process alive for up to five minutes. Route start, callback, status and completion to the same service instance. Restarting the service expires pending attempts; start a new attempt. Exclude callback queries and credential request bodies from proxy and tracing logs.
 
+The browser sends its exact `browserOrigin` when starting a connection. A native OAuth attempt accepts only origins configured for browser sessions. On an HTML callback the API redirects to that origin at `/settings/installation/plugins/callback`. Its URL fragment carries the project, attempt, status and one-time receipt. The app clears the fragment before completing the attempt. JSON clients can continue consuming the original callback response. Hosted consent returns to the provider; the member checks capabilities again in ProboxAI. The capability response joins hosted tool metadata to the current member's `enabled` and `callable` runtime flags.
+
 ## Approvals and activation
 
 The installation list includes `dependencyStatus` for the calling member. It
@@ -55,7 +57,11 @@ scheduled tasks in the inventory are package declarations.
 
 An empty rule set restores the prompt default. A server-wide deny disables that server. Individual denies remove tools from discovery; a native server may still impose its own authorization requirements. MCP prompts use the existing live-session interaction endpoints. Project policy and connection changes apply when the next Codex process starts. A running turn keeps its policy snapshot. Use session interruption when an in-flight operation must stop.
 
+Interactive editors submit the rules they originally read as `expectedRules` alongside the replacement `rules`. The API compares them under the project lock and returns HTTP 409 with `PLUGIN_POLICY_CHANGED` if another manager saved first. Install confirmation can similarly send `expectedVersion` with its selector. A changed package returns HTTP 409 with `PLUGIN_PACKAGE_CHANGED`.
+
 The executing turn's requester selects the credential profile. A previously bound thread resumes only for that identity. Existing service-home threads opt in by importing their own saved rollout into the private profile. The complete package stays under Codex control, including native capability loading and hook trust. Desktop-only integrations and package-specific executables require a compatible worker. A schedule declaration in the inventory does not schedule a backend job. Codex tool names must resolve unambiguously across project packages.
+
+Session detail and history expose `pluginProfileMismatch` to the authorized viewer. A new assigned manager can read the retained history. A new turn against another member's existing profile returns HTTP 403 with `PLUGIN_PROFILE_MISMATCH` before a turn is created. The manager can start a new session with their own connections.
 
 ## Worker setup
 
@@ -68,3 +74,18 @@ docker build -f deploy/plugin-worker.Dockerfile -t probox-plugin-worker /path/to
 Set `PROBOXAI_PLUGIN_CALLBACK_URL` to the public backend URL ending in `/api/v1/plugins/oauth/callback`. Providers with pre-registered clients must accept the resulting redirect URI. Set `PROBOXAI_PLUGIN_CREDENTIAL_KEY` to a dedicated, persistent 32-byte key encoded as unpadded base64url. Back up this key and protect native Docker volumes using encrypted host storage. Docker must be available to the backend. Keep daemon access outside session workspaces. Each runtime receives only its own profile volume, its working directory and the selected read-only inputs. No host Docker socket or service home is mounted.
 
 Run the `project-plugins` suite for API and credential binding checks. The conditional `project-plugins-real.integration` suite requires `PROBOXAI_PLUGIN_TEST_BIN` and `PROBOXAI_PLUGIN_TEST_DATABASE`. Point the latter at a disposable migrated loopback PostgreSQL database owned by `plugin_fixture`. It creates test identities and uses a local synthetic provider. Production acceptance should cover the deployed Linux image, one eligible hosted connector and a live vendor's TLS callback.
+
+### Stage the curated marketplace on app2
+
+Start with the immutable base image ID printed by the operator worker smoke test. The following commands run in the app2 root console from a trusted copy of the release. Staging imports that single image into the service user's rootless daemon, builds the catalog layer, and tests listing and installing Notion in a disposable profile.
+
+```sh
+bash deploy/app2-stage-plugin-worker.sh --stage-catalog "$tested_base_image"
+bash deploy/curated-catalog/configure-app2.sh "$staged_catalog_image"
+```
+
+Use the `PROBOXAI_PLUGIN_IMAGE` value printed after `WORKER_STAGE=passed` for the second command. It prepares the existing private environment file and retains the credential key. Activate it through the normal deployment of backend 0.4.5 or later. `PROBOXAI_PLUGIN_DOCKER_HOST` selects the daemon for plugin processes and cleanup. On cgroup v1, staging applies a shared kernel ceiling of 512 tasks to the service user's systemd user manager, including its rootless daemon and containers. The API runs in a separate system unit. Staging verifies the actual kernel ceiling from the container before reporting success. On cgroup v2 the worker uses the container PID controller.
+
+The image contains both official catalog manifests at a pinned revision. Codex selects the eligible catalog for each private profile. Fresh profiles can install direct MCP packages before linking a hosted account. Existing native catalog checkouts are preserved. The ChatGPT device sign-in unlocks eligible hosted connectors. [Pinned OpenAI plugin catalog](https://github.com/openai/plugins/tree/981b02c0c44058b595f3b4180002c3ae3c806d40)
+
+For live acceptance, open the project Marketplace, install Notion, select its direct MCP connection and open the provider. After consent, the callback tab completes the one-time receipt as the same ProboxAI user. Check that the original tab shows callable Notion tools and that another project member is still prompted for their own connection.

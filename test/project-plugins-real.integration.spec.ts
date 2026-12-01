@@ -256,6 +256,16 @@ integration(
       "https://127.0.0.1:" + (tls.address() as AddressInfo).port;
     const previousKey = process.env.PROBOXAI_PLUGIN_CREDENTIAL_KEY,
       previousCallback = process.env.PROBOXAI_PLUGIN_CALLBACK_URL;
+    const browserOrigin = "https://plugin-ui.example";
+    const browserConfig = {
+      BROWSER_SESSIONS_ENABLED: "true",
+      BROWSER_SESSION_KEY: randomBytes(32).toString("base64url"),
+      BROWSER_SESSION_ORIGINS: browserOrigin,
+    };
+    const previousBrowserConfig = new Map(
+      Object.keys(browserConfig).map((k) => [k, process.env[k]]),
+    );
+    Object.assign(process.env, browserConfig);
     process.env.PROBOXAI_PLUGIN_CREDENTIAL_KEY =
       randomBytes(32).toString("base64url");
     process.env.PROBOXAI_PLUGIN_CALLBACK_URL =
@@ -493,6 +503,16 @@ integration(
             .expect(200)
         ).body.id,
       ).toBe(row.id);
+      expect(
+        (
+          await req("put", "", alice)
+            .send({
+              selector: row.selector,
+              expectedVersion: "stale-fixture-version",
+            })
+            .expect(409)
+        ).body.code,
+      ).toBe("PLUGIN_PACKAGE_CHANGED");
       expect((await req("get", "", bob).expect(200)).body[0].id).toBe(row.id);
       const other = "/api/v1/projects/" + projectB.id + "/plugins";
       expect(
@@ -544,7 +564,7 @@ integration(
       ).toEqual(["read_bob", "second_tool"]);
       const login = (
         await req("post", dep + "oauth_docs", alice)
-          .send({})
+          .send({ browserOrigin })
           .expect(201)
       ).body;
       const auth = new URL(login.authorizationUrl);
@@ -554,8 +574,30 @@ integration(
       cb.searchParams.set("code", "fixture-code");
       cb.searchParams.set("state", auth.searchParams.get("state")!);
       cb.searchParams.set("iss", origin + "/");
-      const callback = (await api.get(cb.pathname + cb.search).expect(200))
-        .body;
+      const callbackPage = await api
+        .get(cb.pathname + cb.search)
+        .set("Accept", "text/html")
+        .expect(303)
+        .expect("Referrer-Policy", "no-referrer");
+      const returnUrl = new URL(callbackPage.headers.location);
+      expect(returnUrl.origin + returnUrl.pathname).toBe(
+        browserOrigin + "/settings/installation/plugins/callback",
+      );
+      expect(returnUrl.search).toBe("");
+      const callback = Object.fromEntries(
+        new URLSearchParams(returnUrl.hash.slice(1)),
+      );
+      expect(callback).toMatchObject({
+        status: "callback_received",
+        attemptId: login.attemptId,
+        projectId: project.id,
+      });
+      expect(Object.keys(callback).sort()).toEqual([
+        "attemptId",
+        "projectId",
+        "receipt",
+        "status",
+      ]);
       await api.get(cb.pathname + cb.search).expect(410);
       const complete = "/attempts/" + login.attemptId + "/complete";
       await req("post", complete, bob)
@@ -575,12 +617,20 @@ integration(
       ).toBeUndefined();
       await req("put", "/" + row.id + "/approvals", alice)
         .send({
+          expectedRules: [],
           rules: [
             { server: "private_docs", tool: "second_tool", mode: "deny" },
             { server: "private_docs", tool: "read_bob", mode: "approve" },
           ],
         })
         .expect(200);
+      expect(
+        (
+          await req("put", "/" + row.id + "/approvals", bob)
+            .send({ expectedRules: [], rules: [] })
+            .expect(409)
+        ).body.code,
+      ).toBe("PLUGIN_POLICY_CHANGED");
       const task = await db.task.create({
         data: {
           workspaceId: workspace.id,
@@ -694,6 +744,10 @@ integration(
       if (previousCallback)
         process.env.PROBOXAI_PLUGIN_CALLBACK_URL = previousCallback;
       else delete process.env.PROBOXAI_PLUGIN_CALLBACK_URL;
+      for (const [k, v] of previousBrowserConfig) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
       await rm(root, {
         recursive: true,
         force: true,

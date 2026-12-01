@@ -10,6 +10,9 @@ import {
 } from "../src/plugins/plugin-types";
 import { PluginWorker } from "../src/plugins/plugin-worker";
 import { PluginConnections } from "../src/plugins/plugin-connections";
+import { ProjectPlugins } from "../src/plugins/project-plugins.service";
+import { PluginPackages } from "../src/plugins/plugin-packages";
+import { PrismaService } from "../src/prisma/prisma.service";
 import {
   dependencyPolicy,
   dependencySetup,
@@ -63,6 +66,49 @@ describe("project plugin grants", () => {
       else process.env[key] = value;
     }
   });
+  it("confirms a curated manifest version while pinning the installed catalog revision", async () => {
+    const worker = new PluginWorker();
+    const packages = new PluginPackages(worker);
+    const selector = "notion@openai-api-curated";
+    jest.spyOn(packages, "detail").mockResolvedValue({
+      item: {
+        pluginId: selector,
+        name: "notion",
+        marketplaceName: "openai-api-curated",
+        version: "0.1.7",
+        installed: false,
+        enabled: false,
+        installPolicy: "AVAILABLE",
+        authPolicy: "ON_INSTALL",
+        source: { source: "local" },
+      },
+      plugin: {},
+    });
+    jest.spyOn(worker, "json").mockResolvedValue({
+      pluginId: selector,
+      installedPath: "/profile/package",
+      version: "981b02c0",
+    });
+    const inspect = jest.spyOn(packages, "inspect").mockResolvedValue({
+      digest: "package-digest",
+      deps: [],
+      manifestVersion: "0.1.7",
+    });
+    await expect(packages.install(a, selector, "0.1.7")).resolves.toMatchObject(
+      {
+        version: "981b02c0",
+        inventory: { digest: "package-digest", manifestVersion: "0.1.7" },
+      },
+    );
+    inspect.mockResolvedValue({
+      digest: "changed",
+      deps: [],
+      manifestVersion: "0.1.8",
+    });
+    await expect(packages.install(a, selector, "0.1.7")).rejects.toMatchObject({
+      response: { code: "PLUGIN_PACKAGE_CHANGED" },
+    });
+  });
   it("authenticates the project, owner, installation and dependency as encryption context", () => {
     const encrypted = seal(a, p.id, "docs", { value: "personal" });
     expect(unseal(a, p.id, "docs", encrypted)).toEqual({ value: "personal" });
@@ -70,6 +116,149 @@ describe("project plugin grants", () => {
       expect(() => unseal(actor, p.id, "docs", encrypted)).toThrow();
     expect(() => unseal(a, "reinstalled", "docs", encrypted)).toThrow();
     expect(() => unseal(a, p.id, "different", encrypted)).toThrow();
+  });
+  it("keeps the authenticated catalog available when optional package metadata is unavailable", async () => {
+    const db = {
+      user: {
+        findFirst: async () => ({
+          workspaceId: "team",
+          roleAssignments: [
+            { role: { permissions: [{ permissionKey: "projects.read" }] } },
+          ],
+        }),
+      },
+      project: {
+        findFirst: async () => ({ id: a.projectId, status: "READY" }),
+      },
+      projectPlugin: { findMany: async () => [p] },
+    };
+    const item = {
+      pluginId: p.selector,
+      name: "sample",
+      marketplaceName: "test",
+      version: "1",
+      installPolicy: "AVAILABLE",
+      authPolicy: "ON_USE",
+    };
+    const packages = {
+      items: jest.fn().mockResolvedValue([item]),
+      marketplaces: jest
+        .fn()
+        .mockRejectedValue(new Error("optional metadata unavailable")),
+    };
+    const plugins = new ProjectPlugins(
+      db as unknown as PrismaService,
+      new PluginWorker(),
+      packages as unknown as PluginPackages,
+      new PluginConnections(new PluginWorker()),
+    );
+    await expect(plugins.catalog(a)).resolves.toEqual([
+      expect.objectContaining({
+        installationId: p.id,
+        selector: p.selector,
+        description: null,
+      }),
+    ]);
+    packages.items.mockRejectedValueOnce(new Error("catalog unavailable"));
+    await expect(plugins.catalog(a)).rejects.toThrow("catalog unavailable");
+  });
+  it("checks hosted tool callability against the requesting member's runtime", async () => {
+    const hosted: Install = {
+      ...p,
+      approvals: [],
+      inventory: {
+        ...p.inventory,
+        dependencies: [{ name: "hosted", kind: "hosted" }],
+      },
+    };
+    const tx = {
+      user: {
+        findFirst: async () => ({
+          workspaceId: "workspace",
+          roleAssignments: [
+            { role: { permissions: [{ permissionKey: "projects.read" }] } },
+          ],
+        }),
+      },
+      project: {
+        findFirst: async () => ({ id: a.projectId, status: "READY" }),
+      },
+      $queryRaw: async () => [],
+      projectPlugin: {
+        findMany: async () => [hosted],
+        findFirst: async () => hosted,
+      },
+      projectPluginMaterialization: {
+        findMany: async () => [
+          { installationId: hosted.id, packagePath: "package" },
+        ],
+      },
+      projectPluginCredential: { findMany: async () => [] },
+    };
+    const db = {
+      ...tx,
+      $transaction: (body: (value: typeof tx) => Promise<unknown>) => body(tx),
+    };
+    const packages = {
+      items: async () => [
+        { pluginId: p.selector, installed: true, version: p.version },
+      ],
+      inspect: async () => ({ digest: p.inventory.digest }),
+    };
+    const worker = {
+      call: async (actor: typeof a, method: string) => {
+        if (method === "app/installed")
+          return {
+            apps: [
+              {
+                id: "hosted",
+                enabled: true,
+                callable: actor.userId === a.userId,
+              },
+            ],
+          };
+        if (method === "app/read")
+          return {
+            apps: [
+              {
+                id: "hosted",
+                name: "Vendor",
+                toolSummaries: [{ name: "lookup", isEnabled: true }],
+              },
+            ],
+            missingAppIds: [],
+          };
+        throw Error("Unexpected operation");
+      },
+    };
+    const plugins = new ProjectPlugins(
+      db as unknown as PrismaService,
+      worker as unknown as PluginWorker,
+      packages as unknown as PluginPackages,
+      new PluginConnections(new PluginWorker()),
+    );
+    await expect(plugins.capabilities(a, hosted.id)).resolves.toMatchObject({
+      hosted: { apps: [{ id: "hosted", enabled: true, callable: true }] },
+    });
+    await expect(plugins.capabilities(b, hosted.id)).resolves.toMatchObject({
+      hosted: { apps: [{ id: "hosted", enabled: true, callable: false }] },
+    });
+  });
+  it("uses the operator's plugin daemon without passing its socket to the worker", () => {
+    const socket = "unix:///run/user/1100/docker.sock";
+    const previous = process.env.PROBOXAI_PLUGIN_DOCKER_HOST;
+    try {
+      process.env.PROBOXAI_PLUGIN_DOCKER_HOST = socket;
+      const command = new PluginWorker().command(a, ["app-server"]);
+      expect(command.env.DOCKER_HOST).toBe(socket);
+      expect(command.env.DOCKER_CONTEXT).toBeUndefined();
+      expect(command.args.join(" ")).not.toContain("docker.sock");
+      expect(command.args).not.toContain("DOCKER_HOST");
+    } finally {
+      if (previous === undefined)
+        delete process.env.PROBOXAI_PLUGIN_DOCKER_HOST;
+      else process.env.PROBOXAI_PLUGIN_DOCKER_HOST = previous;
+    }
   });
   it("makes a separate native credential volume per owner and per project", () => {
     const worker = new PluginWorker();
@@ -187,66 +376,121 @@ describe("project plugin grants", () => {
       "worker_unconfigured",
     );
   });
-  it("binds OAuth to the callback path, initiating principal, installation and one-time receipt", async () => {
-    const callback = process.env.PROBOXAI_PLUGIN_CALLBACK_URL! + "/vendor";
-    const url = new URL("https://vendor.example/authorize");
-    url.searchParams.set("state", "opaque-state");
-    url.searchParams.set("redirect_uri", callback);
-    const stdin = new PassThrough(),
-      stdout = new PassThrough(),
-      stderr = new PassThrough();
-    const proc = Object.assign(new EventEmitter(), {
-      stdin,
-      stdout,
-      stderr,
-      kill: jest.fn(),
-    });
-    const native = new PluginConnections({
-      launch: () => {
-        setImmediate(() => stdout.write(url.href + "\n"));
-        return proc;
-      },
-    } as unknown as PluginWorker);
-    try {
-      const login = await native.oauth(a, p.id, "docs", {
-        config: [],
-        env: {},
+  it.each([false, true])(
+    "binds OAuth to the callback path, initiating principal, installation and one-time receipt (browser %s)",
+    async (browser) => {
+      const callback = process.env.PROBOXAI_PLUGIN_CALLBACK_URL! + "/vendor";
+      const url = new URL("https://vendor.example/authorize");
+      url.searchParams.set("state", "opaque-state");
+      url.searchParams.set("redirect_uri", callback);
+      const stdin = new PassThrough(),
+        stdout = new PassThrough(),
+        stderr = new PassThrough();
+      const proc = Object.assign(new EventEmitter(), {
+        stdin,
+        stdout,
+        stderr,
+        kill: jest.fn(),
       });
-      expect(() => native.get(b, login.attemptId)).toThrow();
-      expect(() => native.get(other, login.attemptId)).toThrow();
-      expect(() =>
-        native.receive("wrong", { state: "opaque-state", code: "fixture" }),
-      ).toThrow();
-      const result = native.receive("vendor", {
-        state: "opaque-state",
-        code: "fixture",
-        iss: "https://vendor.example",
-      });
-      expect(() =>
-        native.receive("vendor", { state: "opaque-state", code: "fixture" }),
-      ).toThrow();
-      await expect(
-        native.finish(b, login.attemptId, result.receipt!),
-      ).rejects.toThrow();
-      await expect(
-        native.finish(a, login.attemptId, "incorrect"),
-      ).rejects.toThrow();
-      const read = new Promise<string>((ok) =>
-        stdin.once("data", (v) => ok(v.toString())),
-      );
-      const finished = native.finish(a, login.attemptId, result.receipt!);
-      const relayed = new URL((await read).trim());
-      expect(relayed.searchParams.get("iss")).toBe("https://vendor.example");
-      expect(relayed.searchParams.get("code")).toBe("fixture");
-      proc.emit("close", 0);
-      await expect(finished).resolves.toMatchObject({ pluginId: p.id });
-      await expect(
-        native.finish(a, login.attemptId, result.receipt!),
-      ).rejects.toThrow();
-    } finally {
-      native.onModuleDestroy();
-    }
-  });
+      const native = new PluginConnections({
+        launch: () => {
+          setImmediate(() => stdout.write(url.href + "\n"));
+          return proc;
+        },
+      } as unknown as PluginWorker);
+      try {
+        const browserConfig = {
+          BROWSER_SESSIONS_ENABLED: "true",
+          BROWSER_SESSION_ORIGINS: "https://front.example",
+          BROWSER_SESSION_KEY: randomBytes(32).toString("base64url"),
+        };
+        const restore = new Map(
+          Object.keys(browserConfig).map((k) => [k, process.env[k]]),
+        );
+        Object.assign(process.env, browserConfig);
+        let login;
+        try {
+          await expect(
+            native.oauth(
+              a,
+              p.id,
+              "docs",
+              { config: [], env: {} },
+              undefined,
+              "https://unknown.example",
+            ),
+          ).rejects.toThrow("Unrecognized connection return origin");
+          login = await native.oauth(
+            a,
+            p.id,
+            "docs",
+            {
+              config: [],
+              env: {},
+            },
+            undefined,
+            browser ? "https://front.example" : undefined,
+          );
+        } finally {
+          for (const [k, v] of restore)
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
+        }
+        expect(() => native.get(b, login.attemptId)).toThrow();
+        expect(() => native.get(other, login.attemptId)).toThrow();
+        expect(() =>
+          native.receive("wrong", { state: "opaque-state", code: "fixture" }),
+        ).toThrow();
+        const result = native.receive(
+          "vendor",
+          {
+            state: "opaque-state",
+            code: "fixture",
+            iss: "https://vendor.example",
+          },
+          browser,
+        );
+        if (browser) {
+          const destination = new URL(result.returnTo!);
+          expect(destination.origin + destination.pathname).toBe(
+            "https://front.example/settings/installation/plugins/callback",
+          );
+          expect(destination.search).toBe("");
+          expect(
+            Object.fromEntries(new URLSearchParams(destination.hash.slice(1))),
+          ).toEqual({
+            attemptId: login.attemptId,
+            projectId: a.projectId,
+            status: "callback_received",
+            receipt: result.receipt,
+          });
+        } else expect(result.returnTo).toBeUndefined();
+        expect(() =>
+          native.receive("vendor", { state: "opaque-state", code: "fixture" }),
+        ).toThrow();
+        await expect(
+          native.finish(b, login.attemptId, result.receipt!),
+        ).rejects.toThrow();
+        await expect(
+          native.finish(a, login.attemptId, "incorrect"),
+        ).rejects.toThrow();
+        const read = new Promise<string>((ok) =>
+          stdin.once("data", (v) => ok(v.toString())),
+        );
+        const finished = native.finish(a, login.attemptId, result.receipt!);
+        const relayed = new URL((await read).trim());
+        expect(relayed.searchParams.get("iss")).toBe("https://vendor.example");
+        expect(relayed.searchParams.get("code")).toBe("fixture");
+        proc.emit("close", 0);
+        await expect(finished).resolves.toMatchObject({ pluginId: p.id });
+        await expect(
+          native.finish(a, login.attemptId, result.receipt!),
+        ).rejects.toThrow();
+      } finally {
+        native.onModuleDestroy();
+      }
+    },
+  );
   it("admits only the documented project plugin routes to the browser gateway", () => {
     const id = "12345678-1234-4abc-8123-1234567890ab",
       root = "projects/" + id + "/plugins";

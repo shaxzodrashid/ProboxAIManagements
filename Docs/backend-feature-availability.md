@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.4.4**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.4.5**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -53,6 +53,7 @@ Available since refers to the first tracked Git release containing this bounded 
 | Project plugin installations, personal connections and tool policies                  | 0.4.3           | supported  | [Contract](../Docs/project-plugins.md)                         |
 | Permitted active-workspace project member discovery                                   | 0.2.0-dev.1     | supported  | [Contract](../Docs/project-member-picker-contracts.md)         |
 | Current persisted project authority at mutation admission                             | 0.3.0           | supported  | [Contract](../Docs/project-mutation-authority-contracts.md)    |
+| Project plugin marketplace and member OAuth return through the browser gateway        | 0.4.5           | supported  | [Contract](../Docs/project-plugins.md)                         |
 | Member-scoped session index for explicit project-board tasks                          | 0.3.0-dev.1     | supported  | [Contract](../Docs/project-session-query-contracts.md)         |
 | Task identity in project session queries                                              | 0.3.0-dev.4     | supported  | [Contract](../Docs/project-session-task-identity-contracts.md) |
 | REST follow-up dispatch recovery and session read availability                        | 0.3.0           | supported  | [Contract](../Docs/rest-followup-recovery-contracts.md)        |
@@ -87,6 +88,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.4.5**: `refs/tags/v0.4.5`, production, not-deployed.
 - **0.4.4**: `refs/tags/v0.4.4`, production, not-deployed.
 - **0.4.3**: `refs/tags/v0.4.3`, production, not-deployed.
 - **0.4.2**: `refs/tags/v0.4.2`, production, not-deployed.

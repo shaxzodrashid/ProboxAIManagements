@@ -1,6 +1,6 @@
+import { operationError } from "../openapi/operation-errors";
 import {
   BadRequestException,
-  ConflictException,
   GoneException,
   Injectable,
   NotFoundException,
@@ -11,6 +11,7 @@ import { randomBytes, randomUUID, createHash } from "node:crypto";
 import { createInterface } from "node:readline";
 import { PluginWorker, configArgs, workerUnavailable } from "./plugin-worker";
 import { PluginActor, RuntimeSettings, profileId } from "./plugin-types";
+import { browserSessionConfig } from "../browser-sessions/browser-session.config";
 
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 export interface Attempt {
@@ -25,6 +26,7 @@ export interface Attempt {
   close: () => void;
   state?: string;
   redirect?: string;
+  browserOrigin?: string;
   receipt?: string;
   callback?: string;
   deliver?: (url: string) => void;
@@ -54,7 +56,12 @@ export class PluginConnections implements OnModuleDestroy {
           ["pending", "connecting", "callback_received"].includes(a.status),
       )
     )
-      throw new ConflictException("A connection is already pending");
+      throw operationError(
+        409,
+        "PLUGIN_ATTEMPT_PENDING",
+        "A connection is already pending",
+        "connectPlugin",
+      );
     if (this.attempts.size >= 1000)
       throw new ServiceUnavailableException("Too many pending connections");
     const a: Attempt = {
@@ -142,11 +149,27 @@ export class PluginConnections implements OnModuleDestroy {
     dependency: string,
     settings: RuntimeSettings,
     registration?: "dcr" | "cimd",
+    browserOrigin?: string,
   ) {
+    if (browserOrigin !== undefined) {
+      const config = browserSessionConfig(process.env);
+      if (!config.enabled || !config.origins?.includes(browserOrigin))
+        throw new BadRequestException("Unrecognized connection return origin");
+    }
     const base = process.env.PROBOXAI_PLUGIN_CALLBACK_URL;
     if (!base)
-      throw new ServiceUnavailableException(
+      throw operationError(
+        503,
+        "PLUGIN_CALLBACK_UNAVAILABLE",
         "Configure the public plugin callback URL",
+        "connectPlugin",
+      );
+    if (!URL.canParse(base))
+      throw operationError(
+        503,
+        "PLUGIN_CALLBACK_UNAVAILABLE",
+        "Invalid plugin callback configuration",
+        "connectPlugin",
       );
     const expected = new URL(base);
     if (
@@ -157,8 +180,11 @@ export class PluginConnections implements OnModuleDestroy {
       expected.password ||
       !expected.pathname.endsWith("/plugins/oauth/callback")
     )
-      throw new ServiceUnavailableException(
+      throw operationError(
+        503,
+        "PLUGIN_CALLBACK_UNAVAILABLE",
         "Invalid plugin callback configuration",
+        "connectPlugin",
       );
     const child = this.worker.launch(
       actor,
@@ -178,6 +204,7 @@ export class PluginConnections implements OnModuleDestroy {
     let a: Attempt;
     try {
       a = this.create(actor, pluginId, dependency, () => child.kill());
+      a.browserOrigin = browserOrigin;
     } catch (e) {
       child.kill();
       throw e;
@@ -236,8 +263,11 @@ export class PluginConnections implements OnModuleDestroy {
             ))
         )
       )
-        throw new ConflictException(
+        throw operationError(
+          409,
+          "PLUGIN_CALLBACK_UNAVAILABLE",
           "Provider requires a different registered callback",
+          "connectPlugin",
         );
       a.state = hash(state);
       a.redirect = location.href;
@@ -256,7 +286,11 @@ export class PluginConnections implements OnModuleDestroy {
       clearTimeout(timer);
     }
   }
-  receive(callbackId: string | undefined, query: Record<string, unknown>) {
+  receive(
+    callbackId: string | undefined,
+    query: Record<string, unknown>,
+    browser = false,
+  ) {
     if (
       Object.keys(query).some(
         (k) =>
@@ -294,18 +328,35 @@ export class PluginConnections implements OnModuleDestroy {
     for (const [k, v] of Object.entries(query))
       callback.searchParams.set(k, v as string);
     a.state = undefined;
+    let receipt: string | undefined;
     if (query.error) {
       a.status = "failed";
       a.close();
-      return { attemptId: a.id, status: a.status };
+    } else {
+      receipt = randomBytes(32).toString("base64url");
+      a.receipt = hash(receipt);
+      a.callback = callback.href;
+      a.status = "callback_received";
     }
-    const receipt = randomBytes(32).toString("base64url");
-    a.receipt = hash(receipt);
-    a.callback = callback.href;
-    a.status = "callback_received";
     // The receiving browser must authenticate as the initiating ProboxAI user.
     // Polling the attempt never reveals this one-time receipt or the provider code.
-    return { attemptId: a.id, status: a.status, receipt };
+    const result = {
+      attemptId: a.id,
+      status: a.status,
+      ...(receipt && { receipt }),
+    };
+    if (browser && a.browserOrigin) {
+      const location = new URL(
+        "/settings/installation/plugins/callback",
+        a.browserOrigin,
+      );
+      location.hash = new URLSearchParams({
+        projectId: a.projectId,
+        ...result,
+      }).toString();
+      return { ...result, returnTo: location.href };
+    }
+    return { ...result, returnTo: undefined };
   }
   async finish(actor: PluginActor, id: string, receipt: string) {
     const a = this.get(actor, id);
@@ -322,7 +373,12 @@ export class PluginConnections implements OnModuleDestroy {
     a.callback = undefined;
     if (!(await a.finished)) {
       a.status = "failed";
-      throw new ConflictException("OAuth exchange failed");
+      throw operationError(
+        409,
+        "PLUGIN_OAUTH_FAILED",
+        "OAuth exchange failed",
+        "completePlugin",
+      );
     }
     return a;
   }

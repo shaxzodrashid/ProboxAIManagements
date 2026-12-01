@@ -10,8 +10,11 @@ import {
   Post,
   Put,
   Query,
+  Req,
+  Res,
   UseGuards,
 } from "@nestjs/common";
+import type { Request, Response } from "express";
 import {
   ApiOperation,
   ApiProperty,
@@ -44,8 +47,21 @@ class InstallPluginDto {
   @IsString()
   @Matches(selectorPattern)
   selector!: string;
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @Length(1, 256)
+  expectedVersion?: string;
 }
 class ConnectPluginDto {
+  @ApiPropertyOptional({
+    description:
+      "Exact configured browser origin for returning from native OAuth.",
+  })
+  @IsOptional()
+  @IsString()
+  @Length(1, 2048)
+  browserOrigin?: string;
   @ApiPropertyOptional({
     type: "object",
     additionalProperties: { type: "string" },
@@ -80,6 +96,16 @@ class ApprovalsDto {
   @ValidateNested({ each: true })
   @Type(() => ApprovalRuleDto)
   rules!: ApprovalRuleDto[];
+  @ApiPropertyOptional({
+    type: [ApprovalRuleDto],
+    description: "Rules originally read by the editor.",
+  })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(1024)
+  @ValidateNested({ each: true })
+  @Type(() => ApprovalRuleDto)
+  expectedRules?: ApprovalRuleDto[];
 }
 const actor = (projectId: string, user: AuthenticatedUser) => ({
   projectId,
@@ -125,7 +151,7 @@ export class ProjectPluginsController {
     @CurrentUser() u: AuthenticatedUser,
     @Body() body: InstallPluginDto,
   ) {
-    return this.plugins.add(actor(p, u), body.selector);
+    return this.plugins.add(actor(p, u), body.selector, body.expectedVersion);
   }
   @Delete(":installationId")
   @HttpCode(204)
@@ -154,7 +180,12 @@ export class ProjectPluginsController {
     @Param("installationId", ParseUUIDPipe) id: string,
     @Body() body: ApprovalsDto,
   ) {
-    return this.plugins.policies(actor(p, u), id, body.rules);
+    return this.plugins.policies(
+      actor(p, u),
+      id,
+      body.rules,
+      body.expectedRules,
+    );
   }
   @Post("account/login")
   @Header("Cache-Control", "no-store")
@@ -173,7 +204,13 @@ export class ProjectPluginsController {
     @Param("dependency") d: string,
     @Body() body: ConnectPluginDto,
   ) {
-    return this.plugins.connect(actor(p, u), id, d, body.credentials);
+    return this.plugins.connect(
+      actor(p, u),
+      id,
+      d,
+      body.credentials,
+      body.browserOrigin,
+    );
   }
   @Delete(":installationId/connections/:dependency")
   @Header("Cache-Control", "no-store")
@@ -209,6 +246,23 @@ export class ProjectPluginsController {
 @ApiTags("Project plugins")
 export class PluginCallbackController {
   constructor(private readonly flows: PluginConnections) {}
+  private receive(
+    suffix: string | undefined,
+    query: Record<string, unknown>,
+    req: Request,
+    res: Response,
+  ) {
+    const { returnTo, ...result } = this.flows.receive(
+      suffix,
+      query,
+      req.accepts(["json", "html"]) === "html",
+    );
+    if (returnTo) {
+      res.status(303).setHeader("Location", returnTo);
+      return;
+    }
+    return result;
+  }
   @Get("callback/:callbackId")
   @Header("Cache-Control", "no-store")
   @Header("Referrer-Policy", "no-referrer")
@@ -219,13 +273,19 @@ export class PluginCallbackController {
   serverCallback(
     @Param("callbackId") suffix: string,
     @Query() query: Record<string, unknown>,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
   ) {
-    return this.flows.receive(suffix, query);
+    return this.receive(suffix, query, req, res);
   }
   @Get("callback")
   @Header("Cache-Control", "no-store")
   @Header("Referrer-Policy", "no-referrer")
-  callback(@Query() query: Record<string, unknown>) {
-    return this.flows.receive(undefined, query);
+  callback(
+    @Query() query: Record<string, unknown>,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    return this.receive(undefined, query, req, res);
   }
 }

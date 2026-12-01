@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.4.5",
+      "gitRef": "refs/tags/v0.4.5",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.4.4",
       "gitRef": "refs/tags/v0.4.4",
       "channel": "production",
@@ -710,6 +716,13 @@
       "since": "0.4.4",
       "state": "supported",
       "contract": "Docs/session-app-server.md"
+    },
+    {
+      "id": "project-plugin-browser-oauth",
+      "title": "Project plugin marketplace and member OAuth return through the browser gateway",
+      "since": "0.4.5",
+      "state": "supported",
+      "contract": "Docs/project-plugins.md"
     }
   ]
 }

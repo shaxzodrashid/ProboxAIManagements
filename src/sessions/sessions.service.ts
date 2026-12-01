@@ -1,3 +1,4 @@
+import { pluginProfileMismatch } from "../plugins/plugin-types";
 import {
   BadRequestException,
   ConflictException,
@@ -583,7 +584,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     else if (!creation && accepted.turn)
       this.launchAccepted(accepted.session.id, accepted.turn.id);
     return {
-      ...sessionResponse(accepted.session),
+      ...sessionResponse(accepted.session, actorId),
       initialTurn: accepted.turn ? turnResponse(accepted.turn) : null,
       creationReceipt: creation ? this.creationReceipt(accepted.session) : null,
     };
@@ -961,6 +962,20 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             );
           return { turn: prior, created: false };
         }
+      }
+      if (
+        pluginProfileMismatch(
+          session.pluginProfile,
+          session.selectedProjectId,
+          actorId,
+        )
+      ) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          error: "Forbidden",
+          code: "PLUGIN_PROFILE_MISMATCH",
+          message: "Session belongs to another plugin profile",
+        });
       }
       await this.assertNotArchivedExecution(
         tx,
@@ -1980,7 +1995,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             tx,
           );
           return {
-            ...sessionResponse(session),
+            ...sessionResponse(session, actorId),
             modelChanges: await sessionModelChanges(tx, sessionId),
             turns: (
               await tx.proboxAiTurn.findMany({
@@ -2192,7 +2207,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
                 highWaterSequence,
               });
             return {
-              session: sessionResponse(session),
+              session: sessionResponse(session, actorId),
               events: events.map(
                 includeArchive ? archiveMetadataEventResponse : eventResponse,
               ),
@@ -2304,7 +2319,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
               highWaterSequence,
             });
           return {
-            session: sessionResponse(session),
+            session: sessionResponse(session, actorId),
             events: events.map(eventResponse),
             direction: "backward" as const,
             before: pageBefore,

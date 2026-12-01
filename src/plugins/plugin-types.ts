@@ -36,6 +36,7 @@ export interface Dependency {
 }
 export interface Inventory {
   digest: string;
+  manifestVersion?: string;
   description: string | null;
   skills: object[];
   hooks: object[];
@@ -65,6 +66,15 @@ export function profileId(actor: PluginActor) {
   return createHash("sha256")
     .update(JSON.stringify([actor.projectId, actor.userId]))
     .digest("hex");
+}
+export function pluginProfileMismatch(
+  binding: string | null | undefined,
+  projectId: string | null,
+  userId: string,
+) {
+  return (
+    !!binding && (!projectId || binding !== profileId({ projectId, userId }))
+  );
 }
 function encryptionKey() {
   const value = process.env.PROBOXAI_PLUGIN_CREDENTIAL_KEY ?? "";

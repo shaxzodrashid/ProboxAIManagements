@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { ModelCatalogService } from "../src/sessions/model-catalog.service";
 import { SessionsService } from "../src/sessions/sessions.service";
+import { profileId } from "../src/plugins/plugin-types";
 
 function setup(selectedProjectId?: string) {
   const session = {
@@ -133,6 +134,44 @@ function setup(selectedProjectId?: string) {
 }
 
 describe("Session continuity and terminal state", () => {
+  it("reports private plugin binding compatibility to the viewer and rejects an incompatible follow-up before admission", async () => {
+    const { service, session, prisma } = setup("project");
+    prisma.user.findUnique.mockResolvedValue({
+      workspaceId: "workspace",
+      status: "OPEN",
+      roleAssignments: [
+        {
+          role: {
+            permissions: [
+              { permissionKey: "sessions.read" },
+              { permissionKey: "sessions.manage" },
+            ],
+          },
+        },
+      ],
+    });
+    prisma.proboxAiTurn.findMany = jest.fn().mockResolvedValue([]);
+    prisma.sessionEvent.findMany = jest.fn().mockResolvedValue([]);
+    const detail = () => service.get("actor", "session");
+    expect((await detail()).pluginProfileMismatch).toBe(false);
+    Object.assign(session, {
+      pluginProfile: profileId({ projectId: "project", userId: "actor" }),
+    });
+    expect((await detail()).pluginProfileMismatch).toBe(false);
+    Object.assign(session, {
+      pluginProfile: profileId({
+        projectId: "project",
+        userId: "previous-manager",
+      }),
+    });
+    const foreign = await detail();
+    expect(foreign.pluginProfileMismatch).toBe(true);
+    expect(foreign).not.toHaveProperty("pluginProfile");
+    await expect(
+      service.acceptFollowUp("actor", "session", "Continue", randomUUID()),
+    ).rejects.toMatchObject({ response: { code: "PLUGIN_PROFILE_MISMATCH" } });
+    expect(prisma.proboxAiTurn.create).not.toHaveBeenCalled();
+  });
   it("restores individual usage from the terminal aggregate when earlier agent events are outside the read window", async () => {
     const { service, prisma } = setup();
     prisma.user.findUnique.mockResolvedValue({

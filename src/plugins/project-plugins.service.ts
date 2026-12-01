@@ -1,20 +1,21 @@
+import { operationError } from "../openapi/operation-errors";
 import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
-  ServiceUnavailableException,
 } from "@nestjs/common";
 import { Prisma, ProjectPlugin } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import { PluginConnections } from "./plugin-connections";
-import { PluginPackages } from "./plugin-packages";
+import { catalogPresentation, PluginPackages } from "./plugin-packages";
 import { PluginWorker } from "./plugin-worker";
 import {
   credentialValues,
   Install,
   PluginActor,
+  pluginProfileMismatch,
   profileId,
   seal,
   ToolPolicy,
@@ -99,10 +100,21 @@ export class ProjectPlugins {
   }
   async catalog(a: PluginActor) {
     await this.access(this.db, a, false);
-    const [rows, items] = await Promise.all([
-      this.db.projectPlugin.findMany({ where: { projectId: a.projectId } }),
+    const [rows, items, marketplaces] = await Promise.all([
+      this.db.projectPlugin.findMany({
+        where: { projectId: a.projectId },
+        select: { selector: true, id: true },
+      }),
       this.packages.items(a),
+      // Older workers can list installable selectors without interface metadata.
+      this.packages.marketplaces(a).catch(() => []),
     ]);
+    const installations = new Map(rows.map((row) => [row.selector, row.id]));
+    const summaries = new Map(
+      marketplaces.flatMap((market) =>
+        market.plugins.map((plugin) => [plugin.id, plugin] as const),
+      ),
+    );
     return items.map((i) => ({
       selector: i.pluginId,
       name: i.name,
@@ -110,7 +122,8 @@ export class ProjectPlugins {
       version: i.version,
       authPolicy: i.authPolicy,
       installPolicy: i.installPolicy,
-      installationId: rows.find((r) => r.selector === i.pluginId)?.id ?? null,
+      ...catalogPresentation(summaries.get(i.pluginId)),
+      installationId: installations.get(i.pluginId) ?? null,
     }));
   }
   async list(a: PluginActor) {
@@ -156,11 +169,13 @@ export class ProjectPlugins {
       name: item.name,
       marketplace: item.marketplaceName,
       version: item.version,
-      description: plugin.description,
+      ...catalogPresentation(plugin.summary),
+      description:
+        plugin.description ??
+        plugin.summary?.interface?.shortDescription ??
+        null,
       authPolicy: item.authPolicy,
       installPolicy: item.installPolicy,
-      availability: plugin.summary?.availability,
-      disabledReason: plugin.summary?.disabledReason,
       skills: (plugin.skills ?? []).map((s: Record<string, unknown>) => ({
         name: s.name,
         description: s.description,
@@ -172,14 +187,26 @@ export class ProjectPlugins {
       scheduledTasks: plugin.scheduledTasks ?? [],
     };
   }
-  async add(a: PluginActor, selector: string) {
+  async add(a: PluginActor, selector: string, expectedVersion?: string) {
     return this.locked(a, true, async (tx) => {
       const existing = await tx.projectPlugin.findUnique({
         where: { projectId_selector: { projectId: a.projectId, selector } },
       });
+      if (
+        existing &&
+        expectedVersion &&
+        existing.version !== expectedVersion &&
+        installView(existing).inventory.manifestVersion !== expectedVersion
+      )
+        throw operationError(
+          409,
+          "PLUGIN_PACKAGE_CHANGED",
+          "Another version is already installed",
+          "installPlugin",
+        );
       if (existing) return existing;
       await this.retire(tx, a);
-      const pkg = await this.packages.install(a, selector);
+      const pkg = await this.packages.install(a, selector, expectedVersion);
       const rows = await tx.projectPlugin.findMany({
         where: { projectId: a.projectId },
       });
@@ -193,7 +220,12 @@ export class ProjectPlugins {
       for (const d of pkg.inventory.dependencies) {
         if (d.kind === "hosted") continue;
         if (seen.has(d.name))
-          throw new ConflictException("Duplicate plugin dependency name");
+          throw operationError(
+            409,
+            "PLUGIN_DUPLICATE_DEPENDENCY",
+            "Duplicate plugin dependency name",
+            "installPlugin",
+          );
         seen.add(d.name);
       }
       const row = await tx.projectPlugin.create({
@@ -318,8 +350,11 @@ export class ProjectPlugins {
       ),
     );
     if (connecting && !active.some((p) => p.id === connecting.pluginId))
-      throw new ConflictException(
+      throw operationError(
+        409,
+        "PLUGIN_ACCOUNT_UNAVAILABLE",
         "This Codex account cannot access the project package",
+        "preparePlugin",
       );
     for (const p of active) {
       const previous = materialized.find((m) => m.installationId === p.id);
@@ -334,8 +369,11 @@ export class ProjectPlugins {
           (await this.packages.inspect(a, previous.packagePath)).digest !==
           p.inventory.digest
         )
-          throw new ConflictException(
+          throw operationError(
+            409,
+            "PLUGIN_PACKAGE_CHANGED",
             "Installed bundle changed. Review and reinstall the project plugin.",
+            "preparePlugin",
           );
         continue;
       }
@@ -344,8 +382,11 @@ export class ProjectPlugins {
         pkg.version !== p.version ||
         pkg.inventory.digest !== p.inventory.digest
       )
-        throw new ConflictException(
+        throw operationError(
+          409,
+          "PLUGIN_PACKAGE_CHANGED",
           "Marketplace package changed. Review and reinstall the project plugin.",
+          "preparePlugin",
         );
       await this.mark(tx, a, p, pkg);
     }
@@ -393,13 +434,17 @@ export class ProjectPlugins {
     id: string,
     name: string,
     input: Record<string, unknown> = {},
+    browserOrigin?: string,
   ) {
     return this.locked(a, false, async (tx) => {
       const p = await this.require(tx, a, id);
       const d = this.dependency(p, name);
       if (d.kind === "unsupported")
-        throw new ConflictException(
+        throw operationError(
+          409,
+          "PLUGIN_UNSUPPORTED_AUTH",
           "Unsupported plugin authentication declaration",
+          "connectPlugin",
         );
       const { settings } = await this.prepared(tx, a, { pluginId: id, name });
       if (d.kind === "none")
@@ -417,7 +462,12 @@ export class ProjectPlugins {
             d.installUrl,
           )
         )
-          throw new ConflictException("Hosted connector setup is unavailable");
+          throw operationError(
+            409,
+            "PLUGIN_HOSTED_SETUP_UNAVAILABLE",
+            "Hosted connector setup is unavailable",
+            "connectPlugin",
+          );
         return {
           kind: "hosted",
           status: "requires_consent",
@@ -437,7 +487,14 @@ export class ProjectPlugins {
           if (d.kind === "discover" && current.authStatus === "unsupported")
             return { kind: "none", status: "no_credentials_required" };
         }
-        return this.connections.oauth(a, id, name, settings, d.registration);
+        return this.connections.oauth(
+          a,
+          id,
+          name,
+          settings,
+          d.registration,
+          browserOrigin,
+        );
       }
       const values = credentialValues(d, input);
       const sealed = seal(a, id, name, values);
@@ -450,8 +507,11 @@ export class ProjectPlugins {
         (!Object.keys(state.tools ?? {}).length &&
           state.runtimeStatus !== "connected")
       )
-        throw new ConflictException(
+        throw operationError(
+          409,
+          "PLUGIN_CREDENTIALS_REJECTED",
           "The server did not confirm these credentials",
+          "connectPlugin",
         );
       return { kind: d.kind, status: "connected" };
     });
@@ -508,9 +568,30 @@ export class ProjectPlugins {
       return { status: "disconnected" };
     });
   }
-  async policies(a: PluginActor, id: string, rules: ToolPolicy[]) {
+  async policies(
+    a: PluginActor,
+    id: string,
+    rules: ToolPolicy[],
+    expectedRules?: ToolPolicy[],
+  ) {
     return this.locked(a, true, async (tx) => {
       const p = await this.require(tx, a, id);
+      if (expectedRules) {
+        const keys = (list: ToolPolicy[]) =>
+          list
+            .map((r) => JSON.stringify([r.server, r.tool ?? null, r.mode]))
+            .sort();
+        if (
+          JSON.stringify(keys(expectedRules)) !==
+          JSON.stringify(keys(p.approvals))
+        )
+          throw operationError(
+            409,
+            "PLUGIN_POLICY_CHANGED",
+            "Project tool rules changed. Review the current rules before saving.",
+            "updatePluginPolicy",
+          );
+      }
       const seen = new Set<string>();
       for (const r of rules) {
         this.dependency(p, r.server);
@@ -560,7 +641,7 @@ export class ProjectPlugins {
           name: d.name,
           authStatus: s?.authStatus ?? null,
           status: s?.runtimeStatus ?? null,
-          tools: s?.tools ?? {},
+          tools: s?.toolsError ? {} : (s?.tools ?? {}),
           resources: s?.resources ?? [],
           resourceTemplates: s?.resourceTemplates ?? [],
         });
@@ -571,9 +652,17 @@ export class ProjectPlugins {
       const hosted = ids.length
         ? { apps: [] as object[], missingAppIds: [] as string[] }
         : null;
+      // app/read describes tools even before consent. Join it to the actor's
+      // effective runtime snapshot so a declaration cannot imply callability.
+      const runtime = hosted
+        ? await this.worker.call<{
+            apps: Array<{ id: string; enabled: boolean; callable: boolean }>;
+          }>(a, "app/installed", { forceRefresh: true }, settings)
+        : null;
+      const runtimeApps = new Map(runtime?.apps.map((app) => [app.id, app]));
       for (let offset = 0; hosted && offset < ids.length; offset += 100) {
         const page = await this.worker.call<{
-          apps: object[];
+          apps: Array<{ id: string }>;
           missingAppIds: string[];
         }>(
           a,
@@ -581,7 +670,14 @@ export class ProjectPlugins {
           { appIds: ids.slice(offset, offset + 100), includeTools: true },
           settings,
         );
-        hosted.apps.push(...page.apps);
+        for (const app of page.apps) {
+          const state = runtimeApps.get(app.id);
+          hosted.apps.push({
+            ...app,
+            enabled: state?.enabled === true,
+            callable: state?.enabled === true && state.callable === true,
+          });
+        }
         hosted.missingAppIds.push(...page.missingAppIds);
       }
       return {
@@ -599,7 +695,7 @@ export class ProjectPlugins {
     threadId: string | undefined,
     previous: string | undefined,
   ) {
-    if (previous && previous !== profileId(a))
+    if (pluginProfileMismatch(previous, a.projectId, a.userId))
       throw new ForbiddenException("Session belongs to another plugin profile");
     if (
       !previous &&
@@ -609,8 +705,11 @@ export class ProjectPlugins {
     )
       return null;
     if (!this.worker.enabled)
-      throw new ServiceUnavailableException(
+      throw operationError(
+        503,
+        "PLUGIN_WORKER_UNAVAILABLE",
         "Configured project plugins require an available worker",
+        "startSession",
       );
     return this.locked(a, false, async (tx) => {
       const p = await this.prepared(tx, a);

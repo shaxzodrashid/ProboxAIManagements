@@ -1,5 +1,13 @@
 # Backend changelog
 
+## 0.4.5 — project plugin marketplace and browser OAuth
+
+- Managers can confirm a package version and detect concurrent tool policy changes. Project readers can browse plugin descriptions and check their own connections.
+- Direct OAuth returns the member to the configured frontend with a single-use receipt. Hosted connector readiness uses the member’s callable tools.
+- Operators can stage a pinned OpenAI catalog and install a real package using a rootless worker on app2. The API can select a Docker endpoint just for plugin workers.
+
+This release uses the existing project plugin schema. See [Project plugins](Docs/project-plugins.md) for worker activation.
+
 ## 0.4.4 — session inspector and runner permissions
 
 - The session inspector shows the root checklist, saved goal, latest turn's

@@ -1,3 +1,4 @@
+import { operationError } from "../openapi/operation-errors";
 import {
   ConflictException,
   Injectable,
@@ -158,7 +159,12 @@ function inspectPackage(rootInput: string) {
       resource: declared?.resource,
     };
   });
-  return { digest: digest.digest("hex"), deps };
+  const version = (portable ? modern : manifest).version;
+  return {
+    digest: digest.digest("hex"),
+    deps,
+    manifestVersion: typeof version === "string" ? version : undefined,
+  };
 }
 export interface CatalogItem {
   pluginId: string;
@@ -174,8 +180,28 @@ export interface CatalogItem {
 type Market = {
   name: string;
   path?: string;
-  plugins: Array<{ id: string; name: string; remotePluginId?: string }>;
+  plugins: Array<{
+    id: string;
+    name: string;
+    remotePluginId?: string;
+    availability?: string;
+    disabledReason?: string | null;
+    interface?: {
+      displayName?: string | null;
+      shortDescription?: string | null;
+      category?: string | null;
+    } | null;
+  }>;
 };
+export function catalogPresentation(summary?: Market["plugins"][number]) {
+  return {
+    displayName: summary?.interface?.displayName ?? null,
+    description: summary?.interface?.shortDescription ?? null,
+    category: summary?.interface?.category ?? null,
+    availability: summary?.availability ?? null,
+    disabledReason: summary?.disabledReason ?? null,
+  };
+}
 @Injectable()
 export class PluginPackages {
   constructor(private worker: PluginWorker) {}
@@ -188,17 +214,26 @@ export class PluginPackages {
       selectorPattern.test(p.pluginId),
     );
   }
-  async detail(actor: PluginActor, selector: string) {
-    if (!selectorPattern.test(selector))
-      throw new NotFoundException("Unknown plugin");
-    const item = (await this.items(actor)).find((p) => p.pluginId === selector);
-    if (!item)
-      throw new NotFoundException("Plugin unavailable to this account");
+  async marketplaces(actor: PluginActor) {
     const { marketplaces } = await this.worker.call<{ marketplaces: Market[] }>(
       actor,
       "plugin/list",
       {},
     );
+    return marketplaces;
+  }
+  async detail(actor: PluginActor, selector: string) {
+    if (!selectorPattern.test(selector))
+      throw new NotFoundException("Unknown plugin");
+    const item = (await this.items(actor)).find((p) => p.pluginId === selector);
+    if (!item)
+      throw operationError(
+        404,
+        "PLUGIN_ACCOUNT_UNAVAILABLE",
+        "Plugin unavailable to this account",
+        "readPlugin",
+      );
+    const marketplaces = await this.marketplaces(actor);
     const market = marketplaces.find((m) => m.name === item.marketplaceName);
     const summary = market?.plugins.find((p) => p.id === selector);
     if (!market || !summary)
@@ -216,12 +251,43 @@ export class PluginPackages {
     );
     return { item, plugin };
   }
-  async install(actor: PluginActor, selector: string) {
+  async install(
+    actor: PluginActor,
+    selector: string,
+    expectedVersion?: string,
+  ) {
     const { item, plugin } = await this.detail(actor, selector);
+    // These native catalogs advertise a manifest version before installation,
+    // then identify the cached package by the catalog's Git revision.
+    const curated =
+      item.source.source === "local" &&
+      ["openai-curated", "openai-api-curated"].includes(item.marketplaceName);
+    if (
+      expectedVersion &&
+      item.version &&
+      expectedVersion !== item.version &&
+      !(curated && item.installed)
+    )
+      throw operationError(
+        409,
+        "PLUGIN_PACKAGE_CHANGED",
+        "The reviewed package version changed",
+        "installPlugin",
+      );
     if (item.installPolicy === "NOT_AVAILABLE")
-      throw new ConflictException("Installation disabled by marketplace");
+      throw operationError(
+        409,
+        "PLUGIN_INSTALL_DISABLED",
+        "Installation disabled by marketplace",
+        "installPlugin",
+      );
     if (plugin.summary?.availability === "DISABLED_BY_ADMIN")
-      throw new ConflictException("Plugin disabled by administrator");
+      throw operationError(
+        409,
+        "PLUGIN_ADMIN_DISABLED",
+        "Plugin disabled by administrator",
+        "installPlugin",
+      );
     const added = await this.worker.json<{
       pluginId: string;
       installedPath: string;
@@ -230,6 +296,18 @@ export class PluginPackages {
     if (added.pluginId !== selector)
       throw new ConflictException("Unexpected installed package");
     const checked = await this.inspect(actor, added.installedPath);
+    const manifestVersion = curated ? checked.manifestVersion : undefined;
+    if (
+      expectedVersion &&
+      expectedVersion !== added.version &&
+      expectedVersion !== manifestVersion
+    )
+      throw operationError(
+        409,
+        "PLUGIN_PACKAGE_CHANGED",
+        "The reviewed package version changed",
+        "installPlugin",
+      );
     const dependencies = checked.deps;
     for (const name of plugin.mcpServers ?? [])
       if (!dependencies.some((d) => d.name === name))
@@ -283,11 +361,15 @@ export class PluginPackages {
       enabled: s.enabled,
     }));
     if (new Set(dependencies.map((d) => d.name)).size !== dependencies.length)
-      throw new ConflictException(
+      throw operationError(
+        409,
+        "PLUGIN_DUPLICATE_DEPENDENCY",
         "Package declares ambiguous connection identifiers",
+        "installPlugin",
       );
     const inventory: Inventory = {
       digest: checked.digest,
+      ...(manifestVersion && { manifestVersion }),
       description: plugin.description ?? null,
       skills,
       hooks: plugin.hooks ?? [],
@@ -308,7 +390,11 @@ export class PluginPackages {
     };
   }
   inspect(actor: PluginActor, installedPath: string) {
-    return this.worker.json<{ digest: string; deps: Dependency[] }>(
+    return this.worker.json<{
+      digest: string;
+      deps: Dependency[];
+      manifestVersion?: string;
+    }>(
       actor,
       [
         "-e",

@@ -264,6 +264,11 @@ export class RequestFollowUpDto extends CreateTurnDto {
 }
 
 export class SessionResponseDto {
+  @ApiProperty({
+    description:
+      "The session is bound to a different member's project plugin profile. Its history remains readable to an authorized viewer.",
+  })
+  pluginProfileMismatch!: boolean;
   @ApiProperty({ nullable: true, type: String, format: "uuid" }) projectId!:
     string | null;
   @ApiProperty({ format: "uuid" }) id!: string;

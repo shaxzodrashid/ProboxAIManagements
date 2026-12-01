@@ -1,13 +1,19 @@
 import { ProboxAiSession, ProboxAiTurn } from "@prisma/client";
+import { pluginProfileMismatch } from "../plugins/plugin-types";
 import { historyText } from "./session-history";
 import { availablePermissionModes } from "./session-permissions";
 
-export function sessionResponse(s: ProboxAiSession) {
+export function sessionResponse(s: ProboxAiSession, viewerId: string) {
   return {
     id: s.id,
     workspaceId: s.workspaceId,
     taskId: s.taskId,
     projectId: s.selectedProjectId,
+    pluginProfileMismatch: pluginProfileMismatch(
+      s.pluginProfile,
+      s.selectedProjectId,
+      viewerId,
+    ),
     creatorId: s.creatorId,
     status: s.status,
     recoveryReason: s.recoveryReason,

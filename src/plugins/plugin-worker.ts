@@ -1,4 +1,5 @@
-import { Injectable, ServiceUnavailableException } from "@nestjs/common";
+import { operationError } from "../openapi/operation-errors";
+import { Injectable } from "@nestjs/common";
 import { spawn, ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
@@ -6,7 +7,12 @@ import { createInterface } from "node:readline";
 import { PluginActor, profileId, RuntimeSettings } from "./plugin-types";
 
 export const workerUnavailable = () =>
-  new ServiceUnavailableException("Codex plugin worker unavailable");
+  operationError(
+    503,
+    "PLUGIN_WORKER_UNAVAILABLE",
+    "Codex plugin worker unavailable",
+    "runPluginWorker",
+  );
 export function workerDirectory(host: string) {
   return process.platform === "win32" ? "/workspace" : host;
 }
@@ -31,6 +37,14 @@ export interface ProcessCommand {
 const maximumOutput = 16 * 1024 * 1024;
 @Injectable()
 export class PluginWorker {
+  private dockerEnvironment(): NodeJS.ProcessEnv {
+    const env = { ...process.env };
+    if (env.PROBOXAI_PLUGIN_DOCKER_HOST) {
+      env.DOCKER_HOST = env.PROBOXAI_PLUGIN_DOCKER_HOST;
+      delete env.DOCKER_CONTEXT;
+    }
+    return env;
+  }
   get enabled() {
     return Boolean(process.env.PROBOXAI_PLUGIN_IMAGE);
   }
@@ -65,7 +79,7 @@ export class PluginWorker {
       "--workdir",
       options.cwd ? workerDirectory(options.cwd) : "/tmp",
     ];
-    const env: NodeJS.ProcessEnv = { ...process.env };
+    const env = this.dockerEnvironment();
     // Docker forwards only named variables. Their values stay out of argv.
     for (const [key, val] of Object.entries(options.env ?? {}))
       if (val !== undefined) {
@@ -117,6 +131,7 @@ export class PluginWorker {
   }
   stopContainer(name: string) {
     const cleanup = spawn("docker", ["rm", "-f", name], {
+      env: this.dockerEnvironment(),
       stdio: "ignore",
       windowsHide: true,
     });

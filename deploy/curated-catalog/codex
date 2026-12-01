@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+cache=${CODEX_HOME:?}/.tmp
+catalog=/opt/proboxai/curated-plugins
+mkdir -p "$cache"
+# Parallel list and metadata requests may initialize the same private volume.
+if [ ! -e "$cache/plugins" ] && [ ! -L "$cache/plugins" ]; then
+    ln -sT "$catalog" "$cache/plugins" 2>/dev/null || [ -e "$cache/plugins" ]
+fi
+if [ "$(readlink "$cache/plugins" || true)" = "$catalog" ] &&
+   [ "$(readlink "$cache/plugins.sha" || true)" != "$catalog.sha" ]; then
+    ln -sfT "$catalog.sha" "$cache/plugins.sha"
+fi
+exec /usr/local/bin/probox-codex-native "$@"
