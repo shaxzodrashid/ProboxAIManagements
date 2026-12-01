@@ -52,6 +52,10 @@ import type { Interaction } from "./app-server-session";
 import { LiveGoalDto, LiveReplyDto, SteerTurnDto } from "./live-session.dto";
 import { SessionsService } from "./sessions.service";
 import {
+  BackgroundTerminalListDto,
+  SessionInspectorDto,
+} from "./session-inspector.dto";
+import {
   PutPersonalModelPreferencesDto,
   EffectivePersonalModelDto,
 } from "./personal-model-preferences.dto";
@@ -426,6 +430,51 @@ export class SessionsController {
     return this.sessions.answer(user.id, id, turnId, interactionId, dto);
   }
 
+  @Get(":id/inspector")
+  @Header("Cache-Control", "no-store")
+  @RequirePermissions(Permissions.SESSIONS_READ)
+  @ApiOperation({
+    summary:
+      "Read the root checklist, last captured Git summary, run mode and root goal for the session inspector",
+  })
+  @ApiOkResponse({ type: SessionInspectorDto })
+  @ApiAuthenticationErrors()
+  @ApiResourceErrors()
+  inspector(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param("id", ParseUUIDPipe) id: string,
+  ) {
+    return this.sessions.inspector(user.id, id);
+  }
+
+  @Get(":id/turns/:turnId/background-terminals")
+  @Header("Cache-Control", "no-store")
+  @RequirePermissions(Permissions.SESSIONS_READ)
+  @ApiOperation({
+    summary: "Read background commands reported by the active root thread",
+  })
+  @ApiOkResponse({ type: BackgroundTerminalListDto })
+  @ApiConflictResponse({
+    type: ApiErrorResponseDto,
+    description: "The root thread or runner lease is unavailable.",
+  })
+  @ApiAuthenticationErrors()
+  @ApiResourceErrors()
+  backgroundTerminals(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param("id", ParseUUIDPipe) id: string,
+    @Param("turnId", ParseUUIDPipe) turnId: string,
+  ) {
+    return this.sessions.live(
+      user.id,
+      id,
+      turnId,
+      (connection) => connection.backgroundTerminals(),
+      undefined,
+      true,
+    );
+  }
+
   @Get(":id/turns/:turnId/agents")
   @Header("Cache-Control", "no-store")
   @RequirePermissions(Permissions.SESSIONS_READ)
@@ -552,6 +601,7 @@ export class SessionsController {
         model: dto.model,
         reasoningEffort: dto.reasoningEffort,
         permissionMode: dto.permissionMode,
+        expectedSandbox: dto.expectedSandbox,
       },
     );
   }

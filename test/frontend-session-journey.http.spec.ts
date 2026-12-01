@@ -259,6 +259,64 @@ describe("controlled handoff target restrictions", () => {
         ["openai", "gpt-6-sol", "medium"],
       ]);
     }, 20000);
+    it("reads the latest root checklist, goal and verified Git capture independently of transcript paging", async () => {
+      h.runner.holdOutput(true);
+      const { id } = await create();
+      try {
+        await untilFixture(async () =>
+          h.runner.starts.some((s) => s.sessionId === id),
+        );
+        const emit = (type: string, payload: Record<string, unknown>) =>
+          h.runner.emitForTest(id, type, payload);
+        const steps = [{ step: "Verify invite", status: "inProgress" }];
+        await emit("plan.updated", { plan: steps });
+        await emit("plan.updated", {
+          agentId: "child",
+          plan: [{ step: "Child plan", status: "completed" }],
+        });
+        await emit("plan.proposed", { text: "Prose" });
+        await emit("goal.updated", {
+          goal: { objective: "Ship invite", status: "active" },
+        });
+        const diff =
+          "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1,2 @@\n-old\n+new\n+++actual content\n";
+        await emit("workspace.diff", {
+          stage: "final",
+          redactionPolicy: "BEST_EFFORT_V1",
+          diff,
+        });
+        expect(await call("GET", `/sessions/${id}/inspector`)).toMatchObject({
+          sessionId: id,
+          planMode: false,
+          goalObjective: "Ship invite",
+          checklist: steps,
+          git: {
+            fileCount: 1,
+            added: 2,
+            deleted: 1,
+            files: [{ path: "a.ts", added: 2, deleted: 1 }],
+          },
+        });
+        await emit("plan.updated", { plan: [] });
+        await emit("goal.updated", { goal: null });
+        await emit("workspace.diff_failed", { message: "no capture" });
+        expect(await call("GET", `/sessions/${id}/inspector`)).toMatchObject({
+          git: null,
+          checklist: [],
+          goalObjective: null,
+        });
+      } finally {
+        h.runner.holdOutput(false);
+      }
+      const detail = await completed(id);
+      await call(
+        "GET",
+        `/sessions/${id}/turns/${detail.turns[0].id}/background-terminals`,
+        undefined,
+        409,
+      );
+    });
+
     it("records confirmed models and applies the permission preset from each accepted request", async () => {
       const originalIsolation = process.env.PROBOXAI_ISOLATED_RUNNER;
       try {
@@ -282,11 +340,23 @@ describe("controlled handoff target restrictions", () => {
           { ...initial, sandbox: "danger-full-access" },
           400,
         );
+        await call(
+          "POST",
+          "/sessions",
+          {
+            taskId: initial.taskId,
+            projectId: initial.projectId,
+            prompt: initial.prompt,
+            sandbox: "danger-full-access",
+          },
+          409,
+        );
         const { id } = await call("POST", "/sessions", initial, 201);
         const original = await completed(id);
         expect(original).toMatchObject({
           permissionMode: "ask-for-approval",
           sandbox: "workspace-write",
+          availablePermissionModes: ["ask-for-approval"],
           modelChanges: [],
         });
         const path = `/sessions/${id}/turns`;
@@ -305,8 +375,25 @@ describe("controlled handoff target restrictions", () => {
         );
         expect((await call("GET", `/sessions/${id}`)).modelChanges).toEqual([]);
         process.env.PROBOXAI_ISOLATED_RUNNER = "true";
-        const accepted = await call("POST", path, followUp, 202);
-        const replay = await call("POST", path, followUp, 202);
+        await call(
+          "POST",
+          path,
+          { ...followUp, expectedSandbox: "read-only" },
+          409,
+        );
+        const accepted = await call(
+          "POST",
+          path,
+          { ...followUp, expectedSandbox: "workspace-write" },
+          202,
+        );
+        const replay = await call(
+          "POST",
+          path,
+          { ...followUp, expectedSandbox: "workspace-write" },
+          202,
+        );
+        await call("POST", path, followUp, 409);
         expect(replay.turnId).toBe(accepted.turnId);
         await call(
           "POST",

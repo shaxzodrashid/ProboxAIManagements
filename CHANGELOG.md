@@ -1,5 +1,23 @@
 # Backend changelog
 
+## 0.4.4 — session inspector and runner permissions
+
+- The session inspector shows the root checklist, saved goal, latest turn's
+  Plan Mode status and last captured Git summary. The summary counts unstaged
+  tracked changes under the session directory and lists up to 100 files.
+- Turn-scoped agent details can show the agent’s most recent message or current
+  checklist step and fill in identity details discovered after startup. On a
+  compatible runner, the active root turn can list up to 50 redacted background
+  command labels through the browser gateway.
+- Project execution context and session details report the runner’s available
+  permission presets. Follow-ups can include the previously observed sandbox
+  to reject a conflicting change before execution. Shared runners also reject
+  full access requested through the legacy sandbox field.
+
+Version 0.4.4 uses the 0.4.3 schema and dependencies. Deploy the matching web
+client to expose the inspector and updated composer. See the
+[rollout and acceptance checks](Docs/release-0.4.4-rollout.md).
+
 ## 0.4.3 — project plugins, profile editing and session controls
 
 - Install versioned Codex marketplace packages per project, connect individual

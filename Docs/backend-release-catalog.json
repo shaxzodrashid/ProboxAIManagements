@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.4.4",
+      "gitRef": "refs/tags/v0.4.4",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.4.3",
       "gitRef": "refs/tags/v0.4.3",
       "channel": "production",
@@ -681,6 +687,27 @@
       "id": "session-followup-model-history",
       "title": "Atomic follow-up model selection and accepted model change history",
       "since": "0.4.3",
+      "state": "supported",
+      "contract": "Docs/session-app-server.md"
+    },
+    {
+      "id": "session-inspector",
+      "title": "Session inspector for the root checklist, goal, Plan Mode and captured Git summary",
+      "since": "0.4.4",
+      "state": "supported",
+      "contract": "Docs/session-app-server.md"
+    },
+    {
+      "id": "session-turn-background-terminals",
+      "title": "Redacted background command labels for an active root turn",
+      "since": "0.4.4",
+      "state": "supported",
+      "contract": "Docs/session-app-server.md"
+    },
+    {
+      "id": "session-permission-mode-discovery",
+      "title": "Runner permission preset discovery and follow-up sandbox preconditions",
+      "since": "0.4.4",
       "state": "supported",
       "contract": "Docs/session-app-server.md"
     }

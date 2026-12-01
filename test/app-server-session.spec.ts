@@ -3,7 +3,7 @@ import { PassThrough } from "node:stream";
 import { AppServerSession } from "../src/sessions/app-server-session";
 import type { RunnerEvent } from "../src/sessions/proboxai-runner.service";
 
-function fixture() {
+function fixture(responses: Record<string, unknown> = {}) {
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(),
     stdout: new PassThrough(),
@@ -20,9 +20,11 @@ function fixture() {
     queueMicrotask(() =>
       send({
         id: message.id,
-        result: message.method.startsWith("thread/")
-          ? { thread: { id: "thread" } }
-          : {},
+        result:
+          responses[message.method] ??
+          (message.method.startsWith("thread/")
+            ? { thread: { id: "thread" } }
+            : {}),
       }),
     );
   });
@@ -44,6 +46,47 @@ const options = {
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 describe("managed app-server streaming", () => {
+  it("lists only the active root thread's background commands with credentials redacted", async () => {
+    const f = fixture({
+      "thread/backgroundTerminals/list": {
+        data: [
+          {
+            itemId: "cmd1",
+            command: "pnpm test --token password=fixture-secret",
+            osPid: 123,
+            cwd: "/private",
+          },
+        ],
+        nextCursor: null,
+      },
+    });
+    const session = new AppServerSession(
+      f.child as never,
+      options,
+      async () => {},
+      async (item) => item,
+    );
+    await expect(session.backgroundTerminals()).rejects.toThrow();
+    const running = session.run();
+    while (!f.requests.some((r) => r.method === "turn/start")) await tick();
+    f.notify("turn/started", { threadId: "thread", turn: { id: "turn" } });
+    await tick();
+    expect(await session.backgroundTerminals()).toEqual({
+      terminals: [
+        { id: "cmd1", command: "pnpm test --token password=[REDACTED]" },
+      ],
+      hasMore: false,
+    });
+    expect(
+      f.requests.find((r) => r.method === "thread/backgroundTerminals/list")
+        ?.params,
+    ).toEqual({ threadId: "thread", limit: 50 });
+    f.notify("turn/completed", {
+      threadId: "thread",
+      turn: { id: "turn", status: "completed" },
+    });
+    await expect(running).resolves.toBe(0);
+  });
   it.each([
     ["ask-for-approval", "workspace-write", "on-request", "user"],
     ["approve-for-me", "workspace-write", "on-request", "auto_review"],

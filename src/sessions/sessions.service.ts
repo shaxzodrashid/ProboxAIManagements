@@ -58,15 +58,25 @@ import * as path from "node:path";
 import { WorkspacePathPolicy } from "../storage/workspace-path-policy.service";
 import { readDependency } from "../prisma/read-dependency";
 import { sessionDetailPage } from "./session-detail";
+import { readInspector } from "./session-inspector";
 import { AuthenticatedUser } from "../auth/auth.types";
 import { SessionListQueryDto } from "./session-list.dto";
 import { listSessions } from "./session-list";
-import { permissionSandbox, storedPermissionMode } from "./session-permissions";
+import {
+  availablePermissionModes,
+  permissionSandbox,
+  storedPermissionMode,
+  type SessionSandbox,
+} from "./session-permissions";
 import { modelDisplayName, sessionModelChanges } from "./session-model-history";
 
 type TurnSelection = Pick<
   RequestFollowUpDto,
-  "providerId" | "model" | "reasoningEffort" | "permissionMode"
+  | "providerId"
+  | "model"
+  | "reasoningEffort"
+  | "permissionMode"
+  | "expectedSandbox"
 >;
 
 function sessionModelFields(selection: ResolvedModelSelection) {
@@ -246,6 +256,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         ...result,
         capabilities: {
           canStartSession: !!taskId && result.valid,
+          availablePermissionModes: availablePermissionModes(),
           requiresAssignedTask: !taskId,
         },
       };
@@ -842,13 +853,23 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     validateGoalObjective(mode, prompt);
     requestId = requestId.toLowerCase();
     const customMode = mode === "plan" || mode === "goal";
-    const { providerId, model, reasoningEffort, permissionMode } = selection;
+    const {
+      providerId,
+      model,
+      reasoningEffort,
+      permissionMode,
+      expectedSandbox,
+    } = selection;
     const hasSelection =
       providerId !== undefined ||
       model !== undefined ||
       reasoningEffort !== undefined;
     const hash = createHash("sha256");
-    if (hasSelection || permissionMode !== undefined) {
+    if (
+      hasSelection ||
+      permissionMode !== undefined ||
+      expectedSandbox !== undefined
+    ) {
       // Legacy keys hash UTF-8 text. This prefix cannot occur in a UTF-8 prompt.
       hash
         .update(Buffer.from([0xff]))
@@ -860,6 +881,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             model,
             reasoningEffort,
             ...(permissionMode === undefined ? [] : [permissionMode]),
+            ...(expectedSandbox === undefined ? [] : [{ expectedSandbox }]),
           ]),
         );
     } else {
@@ -930,7 +952,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
               : prior.prompt !== prompt ||
                 customMode ||
                 hasSelection ||
-                permissionMode !== undefined) ||
+                permissionMode !== undefined ||
+                expectedSandbox !== undefined) ||
             prior.requestedById !== actorId
           )
             throw new ConflictException(
@@ -953,11 +976,15 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       const providerChanged =
         providerId !== undefined && providerId !== previous.providerId;
       const reuseModel = model === undefined && !providerChanged;
+      if (expectedSandbox !== undefined && session.sandbox !== expectedSandbox)
+        throw new ConflictException(
+          "Session sandbox changed before this turn was accepted",
+        );
       const nextPermission =
         permissionMode ?? storedPermissionMode(session.permissionMode);
       const sandbox = nextPermission
         ? permissionSandbox(nextPermission)
-        : session.sandbox;
+        : permissionSandbox(undefined, session.sandbox as SessionSandbox);
       const next = this.modelCatalog.resolve(
         reuseModel ? previous.providerId : providerId,
         reuseModel ? (previous.model ?? undefined) : model,
@@ -1323,6 +1350,18 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     await this.stateEvent(tx, session.id, turnId);
   }
 
+  async inspector(actorId: string, sessionId: string) {
+    return readDependency("readSessionInspector", () =>
+      this.prisma.$transaction(
+        async (tx) => {
+          await this.assertManager(actorId, sessionId, "sessions.read", tx);
+          return readInspector(tx, sessionId);
+        },
+        { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+      ),
+    );
+  }
+
   async goalSnapshot(actorId: string, sessionId: string) {
     return readDependency("readSessionGoal", async () => {
       await this.assertManager(actorId, sessionId);
@@ -1359,6 +1398,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
               "agent.activity",
               "agent.turn.started",
               "agent.turn.completed",
+              "agent.message.completed",
+              "plan.updated",
               "usage.updated",
               "turn.completed",
               "turn.failed",
@@ -1405,7 +1446,19 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           agentId: id,
           parentAgentId: payload.parentAgentId,
         };
-        Object.assign(agent, payload);
+        if (event.type === "agent.message.completed") {
+          const message = record(payload.item).text;
+          if (typeof message === "string" && message.trim())
+            agent.activity = historyText(message).slice(0, 200);
+        } else if (event.type === "plan.updated") {
+          const step =
+            Array.isArray(payload.plan) &&
+            payload.plan.map(record).find((s) => s.status === "inProgress");
+          if (step && typeof step.step === "string")
+            agent.activity = historyText(step.step).slice(0, 200);
+        } else {
+          Object.assign(agent, payload);
+        }
         if (event.type === "agent.turn.started") agent.status = "running";
         if (event.type === "agent.activity" && payload.kind === "completed")
           agent.status = "completed";

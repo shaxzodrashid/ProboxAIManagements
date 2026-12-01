@@ -1,5 +1,6 @@
 import { ProboxAiSession, ProboxAiTurn } from "@prisma/client";
 import { historyText } from "./session-history";
+import { availablePermissionModes } from "./session-permissions";
 
 export function sessionResponse(s: ProboxAiSession) {
   return {
@@ -17,6 +18,7 @@ export function sessionResponse(s: ProboxAiSession) {
     cwd: s.cwd,
     sandbox: s.sandbox,
     permissionMode: s.permissionMode ?? null,
+    availablePermissionModes: availablePermissionModes(),
     model: s.model,
     providerId: s.providerId,
     requestedModel: s.requestedModel,

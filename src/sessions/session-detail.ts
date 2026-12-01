@@ -43,7 +43,14 @@ function bounded(value: unknown, maximum: number) {
   // Omit oversized identifiers/commands/paths rather than displaying partial instructions.
   return safe !== null && safe.length <= maximum ? safe : null;
 }
-function verifiedArchive(event: SessionEvent, stored: Record<string, unknown>) {
+type ArchivedDetail = Pick<
+  SessionEvent,
+  "type" | "archivePayload" | "archiveHash" | "archivePolicyVersion"
+>;
+function verifiedArchive(
+  event: ArchivedDetail,
+  stored: Record<string, unknown>,
+) {
   try {
     // Old archives retain arbitrary JSON. Bound verification work and fail closed
     // on malformed/deep objects rather than recursively returning their fields.
@@ -59,7 +66,7 @@ function verifiedArchive(event: SessionEvent, stored: Record<string, unknown>) {
 /** Allowlisted schemas from codex exec_events.rs and our captureFinalDiff adapter.
  * No recursive passthrough, local archive-file reads, decryption or provider calls.
  */
-export function sessionDetailProjection(event: SessionEvent) {
+export function sessionDetailProjection(event: ArchivedDetail) {
   const stored = record(event.archivePayload);
   const base = {
     projectionVersion: 1,

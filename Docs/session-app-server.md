@@ -59,6 +59,14 @@ An active run's agent view shows root and individual agent counters. The termina
 view includes the aggregate. Cached input and reasoning tokens are subsets of
 the provider's input and output counters.
 
+## Session inspector
+
+The project execution context and the session detail expose `availablePermissionModes` for the configured runner. The composer sends a preset with an initial or follow-up request. It can create a read-only session with `sandbox: "read-only"` and inherit read-only access on a later turn. It sends `expectedSandbox` on follow-ups so a concurrent change returns 409 before execution. Replaying the same accepted request still returns its original receipt.
+
+`GET /sessions/:id/inspector` reads the latest root checklist, persisted goal objective, latest turn mode and last captured Git summary in one authorized database snapshot. Git counts cover unstaged tracked changes under the session folder when the runner captured its final diff. Missing, failed, binary or incomplete captures produce a null summary. The response lists up to 100 files.
+
+`GET /sessions/:id/turns/:turnId/agents` supplies turn-scoped agents. `GET /sessions/:id/turns/:turnId/background-terminals` returns up to 50 redacted command labels reported by the active root thread. An unavailable lease or unsupported runner returns 409. Both reads use the browser gateway and the assigned manager’s current session-read permission.
+
 ## Runtime boundary
 
 Run under the dedicated service account. Keep Codex credentials and persisted

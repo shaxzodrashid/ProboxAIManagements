@@ -90,7 +90,7 @@ const writes = new RegExp(
 const sessionTurn = `sessions/${id}/turns/${id}`;
 const liveSessionRoutes: Record<string, RegExp> = {
   GET: new RegExp(
-    `^(?:sessions/${id}/goal|${sessionTurn}/(?:interactions|goal|agents))$`,
+    `^(?:sessions/${id}/(?:goal|inspector)|${sessionTurn}/(?:interactions|goal|agents|background-terminals))$`,
   ),
   POST: new RegExp(`^${sessionTurn}/(?:steer|interactions/${id})$`),
   PUT: new RegExp(`^(?:sessions/${id}/next-turn-model|${sessionTurn}/goal)$`),

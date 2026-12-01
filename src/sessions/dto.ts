@@ -194,6 +194,8 @@ export class DirectoryPreflightResponseDto {
 export class ExecutionCapabilitiesDto {
   @ApiProperty() canStartSession!: boolean;
   @ApiProperty() requiresAssignedTask!: boolean;
+  @ApiProperty({ enum: [...PERMISSION_MODES], isArray: true })
+  availablePermissionModes!: SessionPermissionMode[];
 }
 export class ProjectExecutionResponseDto extends DirectoryPreflightResponseDto {
   @ApiProperty({ type: ExecutionCapabilitiesDto })
@@ -212,6 +214,15 @@ export class CreateTurnDto extends SessionPermissionInputDto {
 }
 
 export class RequestFollowUpDto extends CreateTurnDto {
+  @ApiPropertyOptional({
+    enum: ["read-only", "workspace-write", "danger-full-access"],
+    description:
+      "Reject if the previously observed sandbox changed before admission.",
+  })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsIn(["read-only", "workspace-write", "danger-full-access"])
+  expectedSandbox?: SessionSandbox;
+
   @ApiPropertyOptional({
     description:
       "Provider of the selected model. A unique catalog model can be sent without its provider.",
@@ -302,6 +313,8 @@ export class SessionResponseDto {
   @ApiProperty({ example: "openai" }) providerId!: string;
   @ApiProperty({ type: String, nullable: true, enum: [...PERMISSION_MODES] })
   permissionMode!: SessionPermissionMode | null;
+  @ApiProperty({ enum: [...PERMISSION_MODES], isArray: true })
+  availablePermissionModes!: SessionPermissionMode[];
   @ApiProperty({ nullable: true, example: "gpt-5.6-terra" })
   requestedModel!: string | null;
   @ApiProperty({ nullable: true, example: "gpt-5.6-terra" })

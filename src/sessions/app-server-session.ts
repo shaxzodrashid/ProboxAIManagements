@@ -404,6 +404,39 @@ export class AppServerSession {
     return true;
   }
 
+  async backgroundTerminals() {
+    if (
+      !this.root ||
+      !this.active.has(this.root) ||
+      this.closing ||
+      this.requestedStop
+    )
+      throw new Error("Active Codex turn unavailable");
+    const result = await this.request("thread/backgroundTerminals/list", {
+      threadId: this.root,
+      limit: 50,
+    });
+    if (!Array.isArray(result.data))
+      throw new Error("Invalid background terminal list");
+    return {
+      terminals: result.data.slice(0, 50).flatMap((entry: unknown) => {
+        const terminal = record(entry);
+        if (
+          typeof terminal.itemId !== "string" ||
+          !/^[\w-]{1,128}$/.test(terminal.itemId) ||
+          typeof terminal.command !== "string" ||
+          !terminal.command.trim() ||
+          terminal.command.length > 8192
+        )
+          return [];
+        const command = toolDisclosure({ command: terminal.command }).label;
+        return command ? [{ id: terminal.itemId, command }] : [];
+      }),
+      hasMore:
+        typeof result.nextCursor === "string" && result.nextCursor.length > 0,
+    };
+  }
+
   getInteractions() {
     return [...this.interactions.values()].map((entry) => entry.public);
   }
@@ -761,10 +794,22 @@ export class AppServerSession {
       typeof id !== "string" ||
       !/^[a-zA-Z0-9_-]{1,128}$/.test(id) ||
       id === this.root ||
-      this.agents.has(id) ||
-      this.agents.size >= 100
+      (!this.agents.has(id) && this.agents.size >= 100)
     )
       return;
+    if (this.agents.has(id)) {
+      // Thread discovery can follow a collaboration event that knew only the ID.
+      if (
+        this.agents.get(id) === parent &&
+        Object.values(details).some(Boolean)
+      )
+        await this.emit("agent.activity", {
+          agentId: id,
+          parentAgentId: parent,
+          ...details,
+        });
+      return;
+    }
     this.agents.set(id, parent);
     await this.emit("agent.started", {
       agentId: id,
