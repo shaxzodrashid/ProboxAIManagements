@@ -1,5 +1,12 @@
 # Backend changelog
 
+## 0.4.6 — Image Editor in the project Marketplace
+
+- Project managers can install Image Editor in each project independently. Its managed tools edit and export files in the selected session workspace under the project's approval and filesystem permissions.
+- The Linux worker includes the pinned editor runtime and skills. The app2 staging check installs the package in a fresh profile and exports a PNG before the worker is activated.
+
+This release uses the 0.4.5 database schema. See the [app2 deployment commands](Docs/release-0.4.6-rollout.md).
+
 ## 0.4.5 — project plugin marketplace and browser OAuth
 
 - Managers can confirm a package version and detect concurrent tool policy changes. Project readers can browse plugin descriptions and check their own connections.

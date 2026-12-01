@@ -138,6 +138,54 @@ describe("ProboxAiRunner start", () => {
     );
   });
 
+  it.each(["read-only", "workspace-write"] as const)(
+    "uses the project's installed editor and its mount permissions in %s sessions",
+    async (sandbox) => {
+      const cwd = "/opt/apps/editor-test";
+      const actor = { projectId: "editor-project", userId: "member" };
+      const paths = {
+        assertAllowedPath: jest.fn(),
+        executionDirectory: async () => ({ valid: true, normalizedPath: cwd }),
+      };
+      const command = jest.fn(() => {
+        throw new Error("Reached worker launch");
+      });
+      const plugins = {
+        session: async () => ({
+          installs: [{ selector: "image-editor@image-editor-local" }],
+          settings: { config: [], env: {} },
+        }),
+        worker: { command },
+      };
+      const runner = new ProboxAiRunner(paths as never, plugins as never);
+      await expect(
+        runner.start(
+          {
+            sessionId: "editor-session",
+            archiveToDatabase: true,
+            cwd,
+            sandbox,
+            prompt: "Inspect the project",
+            providerId: "openai",
+            pluginActor: actor,
+            imageEditorActor: actor,
+          },
+          jest.fn(),
+        ),
+      ).rejects.toThrow("Reached worker launch");
+      expect(editorOverrideMock).not.toHaveBeenCalled();
+      expect(command).toHaveBeenCalledWith(
+        actor,
+        expect.any(Array),
+        expect.objectContaining({
+          cwd,
+          writable: sandbox === "workspace-write",
+          imageEditorWorkspace: true,
+        }),
+      );
+    },
+  );
+
   it.each([
     { threadId: undefined, editor: false, goal: false },
     { threadId: "thread-123", editor: false, goal: false },

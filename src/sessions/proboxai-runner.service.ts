@@ -135,7 +135,6 @@ export class ProboxAiRunner implements OnModuleDestroy {
     const archivePath = options.archiveToDatabase
       ? undefined
       : await this.archivePath(options.sessionId);
-    const imageEditor = await imageEditorPilotOverride({ ...options, sandbox });
     if (options.beforeSpawn && !(await options.beforeSpawn())) return -1;
     const directory = await this.paths.executionDirectory(
       options.cwd,
@@ -145,14 +144,6 @@ export class ProboxAiRunner implements OnModuleDestroy {
       throw new Error("Runner working directory is unavailable");
     if (this.processes.has(options.sessionId))
       throw new Error("Session runner is already tracked");
-    if (imageEditor) args.push("-c", imageEditor);
-    // Native goals persist the user's objective verbatim after trimming.
-    const prompt =
-      imageEditor && options.mode !== "goal"
-        ? "ProboxAI Image Editor is available through MCP. Register /workspace with " +
-          "workspace_register and use project-relative paths for inputs and exports.\n\n" +
-          options.prompt
-        : options.prompt;
     const processGroup = process.platform !== "win32";
     const actor = options.pluginActor;
     if (options.pluginProfile && (!actor || !this.plugins))
@@ -166,7 +157,26 @@ export class ProboxAiRunner implements OnModuleDestroy {
             options.pluginProfile,
           )
         : null;
-    if (profile && options.beforeSpawn && !(await options.beforeSpawn()))
+    const projectEditor = profile?.installs.some(
+      (p) => p.selector === "image-editor@image-editor-local",
+    );
+    // A project installation owns the server and its approval rules during pilot rollout.
+    const pilotEditor = projectEditor
+      ? undefined
+      : await imageEditorPilotOverride({ ...options, sandbox });
+    if (pilotEditor) args.push("-c", pilotEditor);
+    // Native goals persist the user's objective verbatim after trimming.
+    const prompt =
+      (projectEditor || pilotEditor) && options.mode !== "goal"
+        ? "Register /workspace with workspace_register when using Image Editor " +
+          "and use project-relative paths for inputs and exports.\n\n" +
+          options.prompt
+        : options.prompt;
+    if (
+      (profile || pilotEditor) &&
+      options.beforeSpawn &&
+      !(await options.beforeSpawn())
+    )
       return -1;
     if (this.processes.has(options.sessionId))
       throw new Error("Session runner is already tracked");
@@ -179,9 +189,10 @@ export class ProboxAiRunner implements OnModuleDestroy {
             {
               cwd: options.cwd,
               writable: sandbox !== "read-only",
+              imageEditorWorkspace: projectEditor,
               mounts: [
                 catalogFilePath(),
-                ...(imageEditor && process.env.PROBOXAI_IMAGE_EDITOR_PILOT_STAGE
+                ...(pilotEditor && process.env.PROBOXAI_IMAGE_EDITOR_PILOT_STAGE
                   ? [process.env.PROBOXAI_IMAGE_EDITOR_PILOT_STAGE]
                   : []),
               ],
@@ -279,7 +290,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
       },
       {
         isolatedRunner: isolated,
-        workspaceMcpServer: imageEditor ? "image-editor" : undefined,
+        workspaceMcpServer: pilotEditor ? "image-editor" : undefined,
         pluginServers: profile?.installs.flatMap((p) =>
           p.inventory.dependencies.map((d) =>
             d.kind === "hosted" ? "codex_apps" : d.name,

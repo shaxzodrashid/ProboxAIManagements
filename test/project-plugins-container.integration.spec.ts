@@ -27,11 +27,17 @@ const image = process.env.PROBOXAI_PLUGIN_TEST_IMAGE;
         alice,
         [
           "-c",
-          'test -f catalog.json && cat "$1"',
+          'test -f catalog.json && test -f /workspace/catalog.json && test ! -w /workspace/catalog.json && cat "$1"',
           "sh",
           workerInputPath(input),
         ],
-        { entrypoint: "sh", cwd, mounts: [input], writable: false },
+        {
+          entrypoint: "sh",
+          cwd,
+          mounts: [input],
+          writable: false,
+          imageEditorWorkspace: true,
+        },
       );
       expect(mounted).toBe("fixture-model-catalog");
       await probe(

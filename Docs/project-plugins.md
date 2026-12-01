@@ -2,6 +2,12 @@
 
 A project installs a complete Codex marketplace package. Membership and `projects.read` permit browsing and connecting. Installing, removing and editing tool policies also require `projects.update`. The existing `projects.manage-all` permission grants project scope inside the user's workspace. An installation pins the selected package version and content digest. Each user's Codex login, MCP OAuth store and native thread history live in a private runtime volume for that user and project. Fixed credentials are encrypted in PostgreSQL with the project, user, installation and dependency bound to the ciphertext.
 
+## Install Image Editor in a project
+
+Open **Settings → Installation → Plugins**, select the project, open **Marketplace → Image Editor** and confirm **Install plugin**. The shared catalog lists `image-editor@image-editor-local` for each project. Installing or removing it changes only the selected project. Members can open **Installed → Image Editor → Check capabilities** and use it on their next turn.
+
+The hosted package includes the editor skills and the managed editing runtime. A writable session can register `/workspace`, edit layers and export PNG, JPEG and PSD files in its own working directory. The current hosted edition supports deterministic editing. The project tool policy controls approvals. When migrating an existing pilot to project installations, retire the previous `PROBOXAI_IMAGE_EDITOR_PILOT_ENABLED` setting so selecting and removing packages in Settings controls access.
+
 ## API
 
 Prefix the following paths with `/api/v1/projects/{projectId}/plugins`. Authenticate with the existing bearer API or use the same-origin `/api/v1/browser/api` gateway and its CSRF token.
@@ -65,15 +71,22 @@ Session detail and history expose `pluginProfileMismatch` to the authorized view
 
 ## Worker setup
 
-Apply the Prisma migration and set `PROBOXAI_PLUGIN_IMAGE` to a trusted Linux image with Node and the managed Codex CLI on PATH. Build the supplied Dockerfile with a context containing the verified static Linux binary named `codex`. Pin the resulting image by digest. Include system-level Codex configuration, approved marketplace sources and dependencies needed by your packages in that image. Use the same managed model configuration as your existing runner. The backend mounts the managed model catalog read-only on session runs. Provision a non-root image user with write access to the project's mounted working directory.
+Apply the project plugin migration. Build the worker from a context containing the verified static Linux binary named `codex` and the pinned Image Editor source archive. The build verifies the archive checksum, installs the locked Python runtime and registers the read-only marketplace in the worker's system Codex configuration. Each fresh or existing member profile can discover the package. The backend mounts the managed model catalog read-only on session runs. Provision the non-root worker user with access to the project's mounted working directory. [Pinned Image Editor source](https://github.com/shaxzodrashid/ImageEditorPlugin/tree/24d401800be0060d913349cfcc85e9cab101106e)
 
 ```sh
-docker build -f deploy/plugin-worker.Dockerfile -t probox-plugin-worker /path/to/verified-codex-build-context
+context=/path/to/verified-codex-build-context
+git -c core.autocrlf=false -c tar.umask=0002 -C /srv/proboxai/image-editor-src archive \
+  --format=tar --output="$context/image-editor.tar" 24d401800be0060d913349cfcc85e9cab101106e
+docker build -f deploy/plugin-worker.Dockerfile -t probox-plugin-worker "$context"
 ```
+
+On app2, `deploy/app2-stage-plugin-worker.sh` assembles this context from the service binary and the operator's Image Editor checkout. To stage before an API rollout, set `PROBOXAI_PLUGIN_WORKER_REVISION` to the full, locally fetched backend release commit containing the editor recipe. Otherwise the script uses the active release. Run `bash deploy/app2-stage-plugin-worker.sh --system-docker-smoke`. Check for `IMAGE_EDITOR_MARKETPLACE=passed`, which requires a fresh profile to discover the editor, install it, load its tools and skills, and export a PNG.
+
+Use that run's `TESTED_IMAGE` as the base for the app2 curated catalog steps below. Activate the resulting image and rootless socket with the matching API release. Verify `GET /api/v1/projects/{projectId}/plugins/catalog` as a signed-in member. A fresh project should list the selector with `installationId: null`.
 
 Set `PROBOXAI_PLUGIN_CALLBACK_URL` to the public backend URL ending in `/api/v1/plugins/oauth/callback`. Providers with pre-registered clients must accept the resulting redirect URI. Set `PROBOXAI_PLUGIN_CREDENTIAL_KEY` to a dedicated, persistent 32-byte key encoded as unpadded base64url. Back up this key and protect native Docker volumes using encrypted host storage. Docker must be available to the backend. Keep daemon access outside session workspaces. Each runtime receives only its own profile volume, its working directory and the selected read-only inputs. No host Docker socket or service home is mounted.
 
-Run the `project-plugins` suite for API and credential binding checks. The conditional `project-plugins-real.integration` suite requires `PROBOXAI_PLUGIN_TEST_BIN` and `PROBOXAI_PLUGIN_TEST_DATABASE`. Point the latter at a disposable migrated loopback PostgreSQL database owned by `plugin_fixture`. It creates test identities and uses a local synthetic provider. Production acceptance should cover the deployed Linux image, one eligible hosted connector and a live vendor's TLS callback.
+Run `image-editor-marketplace.integration` with `PROBOXAI_PLUGIN_TEST_IMAGE` set to the built worker and `PROBOXAI_PLUGIN_TEST_DATABASE` pointing to a disposable migrated loopback PostgreSQL database owned by `plugin_fixture`. The test installs Image Editor in two projects, verifies callable tools and removes it from one project. The `project-plugins` suite covers API and credential binding. The separate `project-plugins-real.integration` suite uses `PROBOXAI_PLUGIN_TEST_BIN`, the test database and a synthetic provider. Production acceptance should cover the deployed Linux image, one eligible hosted connector and a live vendor's TLS callback.
 
 ### Stage the curated marketplace on app2
 
