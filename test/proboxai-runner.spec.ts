@@ -1,9 +1,14 @@
 import { execFile, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { readFileSync, statSync } from "node:fs";
+import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os = require("node:os");
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
+import {
+  type LaunchOptions,
+  workerInputPath,
+} from "../src/plugins/plugin-worker";
 import { imageEditorPilotOverride } from "../src/sessions/image-editor-pilot";
 import { ProboxAiRunner } from "../src/sessions/proboxai-runner.service";
 
@@ -41,7 +46,7 @@ describe("ProboxAiRunner managed-session environment", () => {
       HOME: "/test/home",
       USERPROFILE: "C:\\test\\home",
       PROBOXAI_RUNNER_TOKEN: "runner-test-token",
-      CODEX_PROVIDER_CATALOG: join(tmpdir(), "models.json"),
+      CODEX_PROVIDER_CATALOG: join(os.tmpdir(), "models.json"),
       PROBOXAI_CODEX_BIN: "/test/custom-codex",
       ANTHROPIC_API_KEY: "anthropic-test-key",
       GEMINI_API_KEY: "gemini-test-key",
@@ -62,7 +67,7 @@ describe("ProboxAiRunner managed-session environment", () => {
       HOME: "/test/home",
       USERPROFILE: "C:\\test\\home",
       PROBOXAI_RUNNER_TOKEN: "runner-test-token",
-      CODEX_PROVIDER_CATALOG: join(tmpdir(), "models.json"),
+      CODEX_PROVIDER_CATALOG: join(os.tmpdir(), "models.json"),
       PROBOXAI_CODEX_BIN: "/test/custom-codex",
       ANTHROPIC_API_KEY: "anthropic-test-key",
       GEMINI_API_KEY: "gemini-test-key",
@@ -115,7 +120,9 @@ describe("ProboxAiRunner start", () => {
   beforeEach(async () => {
     jest.clearAllMocks();
     editorOverrideMock.mockReset();
-    const archiveDirectory = await mkdtemp(join(tmpdir(), "proboxai-runner-"));
+    const archiveDirectory = await mkdtemp(
+      join(os.tmpdir(), "proboxai-runner-"),
+    );
     archiveDirectories.push(archiveDirectory);
     process.env.PROBOXAI_ARCHIVE_DIR = archiveDirectory;
     execFileMock.mockImplementation(((...args: unknown[]) => {
@@ -129,6 +136,8 @@ describe("ProboxAiRunner start", () => {
     }) as unknown as typeof execFile);
   });
 
+  afterEach(() => jest.restoreAllMocks());
+
   afterAll(async () => {
     if (previousArchiveDirectory === undefined)
       delete process.env.PROBOXAI_ARCHIVE_DIR;
@@ -141,15 +150,39 @@ describe("ProboxAiRunner start", () => {
   it.each(["read-only", "workspace-write"] as const)(
     "uses the project's installed editor and its mount permissions in %s sessions",
     async (sandbox) => {
+      const home = process.env.PROBOXAI_ARCHIVE_DIR!;
+      const catalog = join(home, "provider-models.json");
+      const catalogContents = '{"schemaVersion":1,"models":[]}';
+      await writeFile(catalog, catalogContents, { mode: 0o600 });
+      jest.spyOn(os, "homedir").mockReturnValue(home);
+      jest.replaceProperty(process, "env", {
+        ...process.env,
+        CODEX_PROVIDER_CATALOG: catalog,
+      });
       const cwd = "/opt/apps/editor-test";
       const actor = { projectId: "editor-project", userId: "member" };
       const paths = {
         assertAllowedPath: jest.fn(),
         executionDirectory: async () => ({ valid: true, normalizedPath: cwd }),
       };
-      const command = jest.fn(() => {
-        throw new Error("Reached worker launch");
-      });
+      let staged: string | undefined;
+      const command = jest.fn(
+        (_actor: unknown, _args: string[], settings: LaunchOptions) => {
+          staged = settings.mounts?.[0];
+          expect(staged).toBeDefined();
+          expect(staged).not.toBe(catalog);
+          expect(readFileSync(staged!, "utf8")).toBe(catalogContents);
+          expect(settings.env?.CODEX_PROVIDER_CATALOG).toBe(
+            workerInputPath(staged!),
+          );
+          if (process.platform !== "win32") {
+            expect(statSync(staged!).mode & 0o777).toBe(0o644);
+            expect(statSync(dirname(staged!)).mode & 0o777).toBe(0o700);
+            expect(statSync(catalog).mode & 0o777).toBe(0o600);
+          }
+          throw new Error("Reached worker launch");
+        },
+      );
       const plugins = {
         session: async () => ({
           installs: [{ selector: "image-editor@image-editor-local" }],
@@ -173,6 +206,10 @@ describe("ProboxAiRunner start", () => {
           jest.fn(),
         ),
       ).rejects.toThrow("Reached worker launch");
+      await expect(access(dirname(staged!))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      expect(readFileSync(catalog, "utf8")).toBe(catalogContents);
       expect(editorOverrideMock).not.toHaveBeenCalled();
       expect(command).toHaveBeenCalledWith(
         actor,

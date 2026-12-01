@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { PluginActor } from "./plugin-types";
 import { PluginWorker, workerInputPath } from "./plugin-worker";
+import { stageWorkerInput } from "./worker-input";
 
 function copyRollout(source: string, destination: string) {
   const fs: typeof import("node:fs") = require("node:fs");
@@ -11,13 +12,14 @@ function copyRollout(source: string, destination: string) {
   const target = path.join(process.env.CODEX_HOME!, destination);
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const temporary = target + "." + require("node:crypto").randomUUID();
-  fs.copyFileSync(source, temporary);
   try {
+    fs.copyFileSync(source, temporary);
+    fs.chmodSync(temporary, 0o600);
     fs.linkSync(temporary, target);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   } finally {
-    fs.unlinkSync(temporary);
+    fs.rmSync(temporary, { force: true });
   }
 }
 
@@ -62,16 +64,21 @@ export async function importPluginThread(
     if (dirname(file) !== folder || !file.startsWith(root + sep))
       throw new ConflictException("Invalid rollout location");
     const dest = ["sessions", ...parts, basename(file)].join("/");
-    await worker.text(
-      actor,
-      [
-        "-e",
-        "(" + copyRollout.toString() + ")(process.argv[1],process.argv[2])",
-        workerInputPath(file),
-        dest,
-      ],
-      { entrypoint: "node", mounts: [file] },
-    );
+    const input = await stageWorkerInput(file);
+    try {
+      await worker.text(
+        actor,
+        [
+          "-e",
+          "(" + copyRollout.toString() + ")(process.argv[1],process.argv[2])",
+          workerInputPath(input.path),
+          dest,
+        ],
+        { entrypoint: "node", mounts: [input.path] },
+      );
+    } finally {
+      await input.dispose();
+    }
     return;
   }
   throw new ConflictException(

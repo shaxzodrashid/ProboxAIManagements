@@ -4,7 +4,9 @@ import {
   configArgs,
   workerDirectory,
   workerInputPath,
+  type ProcessCommand,
 } from "../plugins/plugin-worker";
+import { stageWorkerInput } from "../plugins/worker-input";
 import type { PluginActor } from "../plugins/plugin-types";
 import {
   ChildProcessWithoutNullStreams,
@@ -172,60 +174,65 @@ export class ProboxAiRunner implements OnModuleDestroy {
           "and use project-relative paths for inputs and exports.\n\n" +
           options.prompt
         : options.prompt;
-    if (
-      (profile || pilotEditor) &&
-      options.beforeSpawn &&
-      !(await options.beforeSpawn())
-    )
-      return -1;
-    if (this.processes.has(options.sessionId))
-      throw new Error("Session runner is already tracked");
     const env = this.safeEnvironment();
-    const command =
-      profile && actor
-        ? this.plugins!.worker.command(
-            actor,
-            [...args, ...configArgs(profile.settings.config)],
-            {
-              cwd: options.cwd,
-              writable: sandbox !== "read-only",
-              imageEditorWorkspace: projectEditor,
-              mounts: [
-                catalogFilePath(),
-                ...(pilotEditor && process.env.PROBOXAI_IMAGE_EDITOR_PILOT_STAGE
-                  ? [process.env.PROBOXAI_IMAGE_EDITOR_PILOT_STAGE]
-                  : []),
-              ],
-              env: {
-                ...Object.fromEntries(
-                  Object.entries(env).filter(([key]) =>
-                    [
-                      "CODEX_PROVIDER_CATALOG",
-                      "OPENAI_API_KEY",
-                      "ANTHROPIC_API_KEY",
-                      "GEMINI_API_KEY",
-                      "AWS_REGION",
-                      "AWS_DEFAULT_REGION",
-                      "AWS_ACCESS_KEY_ID",
-                      "AWS_SECRET_ACCESS_KEY",
-                      "AWS_SESSION_TOKEN",
-                    ].includes(key),
-                  ),
+    const catalog = profile ? await stageWorkerInput(catalogFilePath()) : null;
+    let command: ProcessCommand | undefined;
+    let child: ChildProcessWithoutNullStreams | undefined;
+    try {
+      if (
+        (profile || pilotEditor) &&
+        options.beforeSpawn &&
+        !(await options.beforeSpawn())
+      )
+        return -1;
+      if (this.processes.has(options.sessionId))
+        throw new Error("Session runner is already tracked");
+      if (catalog && profile && actor) {
+        command = this.plugins!.worker.command(
+          actor,
+          [...args, ...configArgs(profile.settings.config)],
+          {
+            cwd: options.cwd,
+            writable: sandbox !== "read-only",
+            imageEditorWorkspace: projectEditor,
+            mounts: [
+              catalog.path,
+              ...(pilotEditor && process.env.PROBOXAI_IMAGE_EDITOR_PILOT_STAGE
+                ? [process.env.PROBOXAI_IMAGE_EDITOR_PILOT_STAGE]
+                : []),
+            ],
+            env: {
+              ...Object.fromEntries(
+                Object.entries(env).filter(([key]) =>
+                  [
+                    "OPENAI_API_KEY",
+                    "ANTHROPIC_API_KEY",
+                    "GEMINI_API_KEY",
+                    "AWS_REGION",
+                    "AWS_DEFAULT_REGION",
+                    "AWS_ACCESS_KEY_ID",
+                    "AWS_SECRET_ACCESS_KEY",
+                    "AWS_SESSION_TOKEN",
+                  ].includes(key),
                 ),
-                ...profile.settings.env,
-                CODEX_PROVIDER_CATALOG: workerInputPath(catalogFilePath()),
-              },
+              ),
+              ...profile.settings.env,
+              CODEX_PROVIDER_CATALOG: workerInputPath(catalog.path),
             },
-          )
-        : undefined;
-    const child = spawn(command?.bin ?? bin, command?.args ?? args, {
-      stdio: "pipe",
-      shell: false,
-      detached: processGroup,
-      env: command?.env ?? env,
-      windowsHide: true,
-      cwd: options.cwd,
-    });
+          },
+        );
+      }
+      child = spawn(command?.bin ?? bin, command?.args ?? args, {
+        stdio: "pipe",
+        shell: false,
+        detached: processGroup,
+        env: command?.env ?? env,
+        windowsHide: true,
+        cwd: options.cwd,
+      });
+    } finally {
+      if (!child) await catalog?.dispose();
+    }
     const terminate = () => {
       if (command?.container)
         this.plugins!.worker.stopContainer(command.container);
@@ -307,7 +314,11 @@ export class ProboxAiRunner implements OnModuleDestroy {
       : this.consumeStderr(child, archivePath, onEvent);
     const exit = new Promise<number>((resolveExit, reject) => {
       child.once("error", reject);
-      child.once("close", (code) => resolveExit(code ?? -1));
+      child.once("close", (code) => {
+        void Promise.resolve(catalog?.dispose()).then(() =>
+          resolveExit(code ?? -1),
+        );
+      });
     });
     try {
       const [processCode, turnCode] = await Promise.all([

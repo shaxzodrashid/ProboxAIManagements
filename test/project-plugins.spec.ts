@@ -2,13 +2,28 @@ import { randomBytes } from "node:crypto";
 import { PassThrough } from "node:stream";
 import { EventEmitter } from "node:events";
 import {
+  access,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import os = require("node:os");
+import { dirname, join } from "node:path";
+import {
   credentialValues,
   seal,
   unseal,
   profileId,
   Install,
 } from "../src/plugins/plugin-types";
-import { PluginWorker } from "../src/plugins/plugin-worker";
+import {
+  type LaunchOptions,
+  PluginWorker,
+  workerInputPath,
+} from "../src/plugins/plugin-worker";
+import { importPluginThread } from "../src/plugins/plugin-history";
 import { PluginConnections } from "../src/plugins/plugin-connections";
 import { ProjectPlugins } from "../src/plugins/project-plugins.service";
 import { PluginPackages } from "../src/plugins/plugin-packages";
@@ -45,6 +60,66 @@ const p: Install = {
     ],
   },
 };
+
+describe("legacy thread import", () => {
+  it.each([false, true])(
+    "cleans up the staged rollout when worker failure is %s",
+    async (failed) => {
+      const home = await mkdtemp(join(os.tmpdir(), "probox-import-"));
+      const homedir = jest.spyOn(os, "homedir").mockReturnValue(home);
+      const env = jest.replaceProperty(process, "env", {
+        ...process.env,
+        CODEX_HOME: join(home, ".codex"),
+      });
+      const thread = "01890f3a-89f0-71e2-8a0b-0123456789ab";
+      const date = new Date(
+        parseInt(thread.replaceAll("-", "").slice(0, 12), 16),
+      )
+        .toISOString()
+        .slice(0, 10)
+        .split("-");
+      const destination = [
+        "sessions",
+        ...date,
+        `rollout-fixture-${thread}.jsonl`,
+      ].join("/");
+      const rollout = join(process.env.CODEX_HOME!, destination);
+      const contents = '{"type":"session_meta"}\n';
+      let staged: string | undefined;
+      try {
+        await mkdir(dirname(rollout), { recursive: true });
+        await writeFile(rollout, contents, { mode: 0o600 });
+        const worker = new PluginWorker();
+        jest
+          .spyOn(worker, "text")
+          .mockImplementation(async (actor, args, options?: LaunchOptions) => {
+            expect(actor).toEqual(a);
+            staged = options?.mounts?.[0];
+            expect(staged).toBeDefined();
+            expect(staged).not.toBe(rollout);
+            expect(args[2]).toBe(workerInputPath(staged!));
+            expect(args[3]).toBe(destination);
+            expect(await readFile(staged!, "utf8")).toBe(contents);
+            if (failed) throw new Error("Worker import failed");
+            return "";
+          });
+        const imported = importPluginThread(worker, a, thread);
+        if (failed)
+          await expect(imported).rejects.toThrow("Worker import failed");
+        else await expect(imported).resolves.toBeUndefined();
+        await expect(access(dirname(staged!))).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+        expect(await readFile(rollout, "utf8")).toBe(contents);
+      } finally {
+        env.restore();
+        homedir.mockRestore();
+        await rm(home, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
 describe("project plugin grants", () => {
   const prevKey = process.env.PROBOXAI_PLUGIN_CREDENTIAL_KEY,
     prevImage = process.env.PROBOXAI_PLUGIN_IMAGE,

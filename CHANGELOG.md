@@ -1,5 +1,16 @@
 # Backend changelog
 
+## 0.4.7 — rootless plugin worker file access
+
+- Plugin-enabled sessions read a temporary copy of the managed model catalog
+  mounted read-only in the worker.
+- Legacy Codex thread import stages the source rollout and creates a private
+  `0600` copy in the target project profile. The backend cleans up
+  the temporary input after use.
+
+This release uses the v0.4.6 worker image and database schema. See the
+[app2 rollout](Docs/release-0.4.7-rollout.md).
+
 ## 0.4.6 — Image Editor in the project Marketplace
 
 - Project managers can install Image Editor in each project independently. Its managed tools edit and export files in the selected session workspace under the project's approval and filesystem permissions.
