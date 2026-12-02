@@ -85,7 +85,7 @@ export async function imageEditorPilotOverride(options: {
     "/workspace",
   ];
   return (
-    'mcp_servers.image-editor={enabled=true, required=true, startup_readiness="connection", ' +
+    'mcp_servers.image-editor={enabled=true, startup_readiness="connection", ' +
     'command="/usr/bin/bwrap", startup_timeout_sec=30, tool_timeout_sec=130, ' +
     `cwd=${JSON.stringify(options.cwd)}, args=${JSON.stringify(mount)}}`
   );

@@ -8,6 +8,8 @@ Open **Settings → Installation → Plugins**, select the project, open **Marke
 
 The hosted package includes the editor skills and the managed editing runtime. A writable session can register `/workspace`, edit layers and export PNG, JPEG and PSD files in its own working directory. The current hosted edition supports deterministic editing. The project tool policy controls approvals. When migrating an existing pilot to project installations, retire the previous `PROBOXAI_IMAGE_EDITOR_PILOT_ENABLED` setting so selecting and removing packages in Settings controls access.
 
+Select Image Editor from the `$` menu in the prompt, or explicitly ask the session to use Image Editor. The session checks tool readiness in its own Codex thread before starting that turn. If the editor fails to start, the turn shows an Image Editor error. Other turns can continue while that server is unavailable.
+
 ## API
 
 Prefix the following paths with `/api/v1/projects/{projectId}/plugins`. Authenticate with the existing bearer API or use the same-origin `/api/v1/browser/api` gateway and its CSRF token.

@@ -66,6 +66,8 @@ integration.each([
   "chat continuity",
   "native goal",
   "MCP approval",
+  "Image Editor startup failure",
+  "unrelated turn with a failing Image Editor",
   "sandbox ceiling",
   "attachments",
 ] as const)(
@@ -79,6 +81,9 @@ integration.each([
     const bodies: string[] = [];
     const paths: string[] = [];
     const toolCalls: unknown[] = [];
+    const editorDown =
+      scenario === "Image Editor startup failure" ||
+      scenario === "unrelated turn with a failing Image Editor";
     let held: ServerResponse | undefined;
     let interruptRequest: (() => void) | undefined;
     let prompted = false;
@@ -90,7 +95,10 @@ integration.each([
     });
     const server = createServer(async (request, res) => {
       paths.push(request.url ?? "");
-      if (request.url === "/mcp" && scenario === "MCP approval") {
+      if (
+        request.url === "/mcp" &&
+        (scenario === "MCP approval" || editorDown)
+      ) {
         if (request.method !== "POST") {
           res.writeHead(405).end();
           return;
@@ -101,6 +109,14 @@ integration.each([
         if (rpc.id === undefined) {
           res.writeHead(202).end();
           return;
+        }
+        if (rpc.method === "initialize") {
+          if (editorDown) {
+            res.writeHead(503).end("Fixture MCP startup failed");
+            return;
+          }
+          // This server becomes ready after the ordinary optional startup grace.
+          await new Promise((resolve) => setTimeout(resolve, 1600));
         }
         const tool = {
           name: "workspace_register",
@@ -290,6 +306,7 @@ integration.each([
       'model = "gpt-5.4"',
       `openai_base_url = "http://127.0.0.1:${port}/v1"`,
       'cli_auth_credentials_store = "file"',
+      "mcp_optional_startup_grace_ms = 1000",
       "[features]",
       "enable_request_compression = false",
       "[model_providers.fixture]",
@@ -459,18 +476,64 @@ integration.each([
         });
         return;
       }
-      if (scenario === "MCP approval") {
+      if (scenario === "MCP approval" || editorDown) {
         // Stand in for the Linux pilot mount with a local, inert MCP server.
         const pilot = jest
           .spyOn(imageEditorPilot, "imageEditorPilotOverride")
           .mockResolvedValue(
-            `mcp_servers.image-editor={url="http://127.0.0.1:${port}/mcp",required=true}`,
+            `mcp_servers.image-editor={url="http://127.0.0.1:${port}/mcp"}`,
           );
         try {
+          if (editorDown) {
+            const editorRequested = scenario === "Image Editor startup failure";
+            const run = runner.start(
+              {
+                ...options,
+                sandbox: "workspace-write",
+                prompt: editorRequested ? "Use Image Editor." : options.prompt,
+              },
+              collect,
+            );
+            if (editorRequested) {
+              await expect(Promise.race([timeout, run])).resolves.toBe(1);
+              expect(events).toContainEqual({
+                type: "runner.error",
+                payload: { code: "IMAGE_EDITOR_STARTUP_FAILED" },
+                rawLine: "",
+              });
+              expect(bodies).toHaveLength(0);
+              expect(events.map((event) => event.type)).not.toContain(
+                "thread.started",
+              );
+              expect(
+                runner.stopObservation(options.sessionId, options.turnId),
+              ).toBe("LOCAL_EXIT_OBSERVED");
+              const followUp = runner.start(
+                {
+                  ...options,
+                  sandbox: "workspace-write",
+                  turnId: randomUUID(),
+                },
+                collect,
+              );
+              await expect(Promise.race([timeout, followUp])).resolves.toBe(0);
+            } else await expect(Promise.race([timeout, run])).resolves.toBe(0);
+            expect(bodies).toHaveLength(1);
+            expect(events.map((event) => event.type)).toContain(
+              "turn.completed",
+            );
+            expect(paths).toContain("/mcp");
+            expect(toolCalls).toHaveLength(0);
+            return;
+          }
           const decisions = ["accept", "decline"] as const;
           let prompts = 0;
           const run = runner.start(
-            { ...options, sandbox: "workspace-write" },
+            {
+              ...options,
+              sandbox: "workspace-write",
+              prompt: "Use Image Editor to register the workspace.",
+            },
             async (event) => {
               await collect(event);
               if (event.type !== "interaction.requested") return;

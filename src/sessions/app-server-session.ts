@@ -5,6 +5,12 @@ import { isWithin } from "../storage/workspace-path-policy.service";
 import { StringDecoder } from "node:string_decoder";
 import { backendReleaseVersion } from "../release-version";
 import type { RunnerEvent, RunnerOptions } from "./proboxai-runner.service";
+import {
+  imageEditorSelector,
+  imageEditorServer,
+  requestsImageEditor,
+  type ImageEditorFailure,
+} from "./image-editor-readiness";
 import { historyText } from "./session-history";
 import { toolDisclosure } from "./tool-disclosure";
 import {
@@ -22,6 +28,7 @@ function turnInput(
   prompt: string,
   cwd: string,
   attachments?: CodexAttachments,
+  selectsImageEditor = false,
 ) {
   return [
     {
@@ -29,6 +36,15 @@ function turnInput(
       text: attachmentPrompt(prompt, attachments?.paths),
       textElements: [],
     },
+    ...(selectsImageEditor
+      ? [
+          {
+            type: "mention",
+            name: imageEditorServer,
+            path: `plugin://${imageEditorSelector}`,
+          },
+        ]
+      : []),
     ...(attachments?.images ?? []).map((path) => ({
       type: "localImage",
       // A Windows host can run Codex in a Linux plugin worker.
@@ -194,6 +210,7 @@ export class AppServerSession {
   private deadline?: NodeJS.Timeout;
   private stopDeadline?: NodeJS.Timeout;
   private startedTurn = false;
+  private waitingForImageEditor = false;
   private readonly steering = new Map<
     string,
     { text: string; fingerprint?: string; receipt: Promise<Json> }
@@ -236,6 +253,7 @@ export class AppServerSession {
       mode,
       permissionMode,
       attachments,
+      imageEditor,
     } = this.options;
     const fullAccess = permissionMode === "full-access";
     // The approval presets can narrow an unrestricted sandbox. They cannot widen it.
@@ -310,6 +328,24 @@ export class AppServerSession {
           this.root = id;
         },
       );
+      if (imageEditor?.selected && !this.requestedStop) {
+        this.waitingForImageEditor = true;
+        try {
+          const failure = await this.imageEditorReadinessFailure();
+          if (failure && !this.requestedStop) {
+            this.code = 1;
+            await this.emit("runner.error", { code: failure });
+            this.finish();
+          }
+        } finally {
+          this.waitingForImageEditor = false;
+        }
+      }
+      if (this.code !== undefined) {
+        await this.pump;
+        return this.code;
+      }
+      // A rejected first turn may leave no native rollout to resume.
       await this.emit("thread.started", { thread_id: this.root });
       if (!this.requestedStop && mode === "goal") {
         // App Server schedules the idle turn when an active user goal is set.
@@ -329,7 +365,12 @@ export class AppServerSession {
           "turn/start",
           {
             threadId: this.root,
-            input: turnInput(this.options.prompt, cwd, attachments),
+            input: turnInput(
+              this.options.prompt,
+              cwd,
+              attachments,
+              imageEditor?.installed && imageEditor.selected,
+            ),
             ...(this.options.turnId
               ? { clientUserMessageId: this.options.turnId }
               : {}),
@@ -377,6 +418,42 @@ export class AppServerSession {
     }
   }
 
+  private async imageEditorReadinessFailure(): Promise<ImageEditorFailure | null> {
+    let result: Json;
+    try {
+      result = await this.request(
+        "mcpServerStatus/list",
+        {
+          threadId: this.root,
+          serverName: imageEditorServer,
+          detail: "toolsAndAuthOnly",
+        },
+        undefined,
+        // Close through the normal turn lifecycle if discovery times out.
+        false,
+      );
+    } catch (error) {
+      return error instanceof Error && /timed out/i.test(error.message)
+        ? "IMAGE_EDITOR_STARTUP_TIMED_OUT"
+        : "IMAGE_EDITOR_STARTUP_FAILED";
+    }
+    const server = Array.isArray(result.data)
+      ? result.data
+          .map(record)
+          .find((status) => status.name === imageEditorServer)
+      : undefined;
+    if (
+      typeof server?.toolsError === "string" &&
+      /timed out/i.test(server.toolsError)
+    )
+      return "IMAGE_EDITOR_STARTUP_TIMED_OUT";
+    if (server?.toolsError || server?.runtimeStatus === "failed")
+      return "IMAGE_EDITOR_STARTUP_FAILED";
+    if (!server || !Object.keys(record(server.tools)).length)
+      return "IMAGE_EDITOR_TOOLS_UNAVAILABLE";
+    return null;
+  }
+
   steer(
     text: string,
     requestId: string,
@@ -402,7 +479,12 @@ export class AppServerSession {
     const receipt = this.request("turn/steer", {
       threadId: this.root,
       expectedTurnId: turn,
-      input: turnInput(text, this.options.cwd, attachments),
+      input: turnInput(
+        text,
+        this.options.cwd,
+        attachments,
+        this.options.imageEditor?.installed && requestsImageEditor(text),
+      ),
       clientUserMessageId: requestId,
     }).then(async (result) => {
       await this.emit("input.steered", {
@@ -438,7 +520,10 @@ export class AppServerSession {
       10000,
     );
     this.stopDeadline.unref();
-    if (!this.sendInterrupt() && this.code !== undefined) {
+    if (
+      this.waitingForImageEditor ||
+      (!this.sendInterrupt() && this.code !== undefined)
+    ) {
       this.code = 1;
       this.finish();
     } else if (!this.startedTurn && !this.active.has(this.root)) {
@@ -593,6 +678,7 @@ export class AppServerSession {
     method: string,
     params: Json,
     beforeResolve?: (result: Json) => void,
+    abortOnTimeout = true,
   ) {
     return new Promise<Json>((resolve, reject) => {
       const id = ++this.nextId;
@@ -600,7 +686,7 @@ export class AppServerSession {
         this.pending.delete(id);
         const error = new Error(`Runner ${method} timed out`);
         reject(error);
-        this.abort(error);
+        if (abortOnTimeout) this.abort(error);
       }, 30000);
       timer.unref();
       this.pending.set(id, {

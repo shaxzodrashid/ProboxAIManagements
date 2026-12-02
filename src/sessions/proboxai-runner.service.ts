@@ -29,6 +29,10 @@ import {
   imageEditorPilotOverride,
   type ImageEditorPilotActor,
 } from "./image-editor-pilot";
+import {
+  imageEditorSelector,
+  requestsImageEditor,
+} from "./image-editor-readiness";
 import sharp from "sharp";
 import {
   nativeAttachmentImages,
@@ -62,6 +66,7 @@ export interface RunnerOptions {
   permissionMode?: SessionPermissionMode;
   threadId?: string;
   imageEditorActor?: ImageEditorPilotActor;
+  imageEditor?: { selected: boolean; installed: boolean };
   pluginActor?: PluginActor;
   pluginProfile?: string;
 }
@@ -171,9 +176,9 @@ export class ProboxAiRunner implements OnModuleDestroy {
             options.pluginProfile,
           )
         : null;
-    const projectEditor = profile?.installs.some(
-      (p) => p.selector === "image-editor@image-editor-local",
-    );
+    const projectEditor =
+      profile?.installs.some((p) => p.selector === imageEditorSelector) ??
+      false;
     // A project installation owns the server and its approval rules during pilot rollout.
     const pilotEditor = projectEditor
       ? undefined
@@ -279,6 +284,13 @@ export class ProboxAiRunner implements OnModuleDestroy {
         ...options,
         prompt,
         attachments,
+        imageEditor:
+          projectEditor || pilotEditor
+            ? {
+                selected: requestsImageEditor(options.prompt),
+                installed: projectEditor,
+              }
+            : undefined,
         sandbox,
         cwd: command ? workerDirectory(options.cwd) : options.cwd,
       },

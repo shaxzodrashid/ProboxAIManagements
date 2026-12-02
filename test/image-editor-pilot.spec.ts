@@ -64,11 +64,11 @@ it.each([
   },
 );
 
-it("requires the live managed tool and mounts only the validated workspace writable", async () => {
+it("starts the managed server optionally and mounts only the validated workspace writable", async () => {
   const override = await imageEditorPilotOverride(eligible);
   if (!override) throw new Error("Expected an Image Editor override");
   expect(override).toContain("mcp_servers.image-editor=");
-  expect(override).toContain("required=true");
+  expect(override).not.toContain("required=true");
   expect(override).toContain('startup_readiness="connection"');
   expect(override).toContain('command="/usr/bin/bwrap"');
   expect(override).toContain(`cwd=${JSON.stringify(eligible.cwd)}`);

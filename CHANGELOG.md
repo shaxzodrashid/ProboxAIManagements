@@ -1,5 +1,14 @@
 # Backend changelog
 
+## 0.4.9 — Image Editor readiness in AI Sessions
+
+- Turns that request Image Editor wait for its tools on the session's own
+  Codex thread. A startup failure produces a specific error for that turn.
+- Ordinary turns can complete while the editor server is unavailable.
+
+This release uses the current app2 plugin worker and the 0.4.8 database schema.
+See the [app2 rollout](Docs/release-0.4.9-rollout.md).
+
 ## 0.4.8 — session attachments, mentions and execution settings
 
 - Attach files when starting a session, sending a follow-up or steering a live

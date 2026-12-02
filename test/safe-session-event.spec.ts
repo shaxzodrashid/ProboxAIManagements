@@ -2,9 +2,25 @@ import {
   metadataRunnerEvent as safeRunnerEvent,
   eventResponse,
   record,
+  safeRunnerEvent as projectAppServerEvent,
 } from "../src/sessions/safe-session-event";
 
 describe("bounded persisted session projection", () => {
+  it("retains the Image Editor startup code and leaves out process diagnostics", () => {
+    expect(
+      projectAppServerEvent({
+        type: "runner.error",
+        payload: {
+          code: "IMAGE_EDITOR_STARTUP_FAILED",
+          message: "private process error",
+        },
+        rawLine: "private process data",
+      }),
+    ).toEqual({
+      type: "runner.error",
+      payload: { projectionVersion: 1, code: "IMAGE_EDITOR_STARTUP_FAILED" },
+    });
+  });
   const project = (type: string, payload: Record<string, unknown>) =>
     safeRunnerEvent({ type, payload, rawLine: "raw secret" });
   const command = (fields: Record<string, unknown>, type = "item.completed") =>

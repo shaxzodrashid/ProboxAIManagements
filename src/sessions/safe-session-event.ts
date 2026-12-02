@@ -1,6 +1,7 @@
 import { Prisma, SessionEvent } from "@prisma/client";
 import { toolDisclosure } from "./tool-disclosure";
 import { archiveHash, historyJson } from "./session-history";
+import { isImageEditorFailure } from "./image-editor-readiness";
 export const publicSessionEventSelect = {
   projectionVersion: true,
   id: true,
@@ -144,6 +145,11 @@ export const appServerEventTypes = new Set([
 /** Current user-authorized disclosure. Legacy metadata is still read under its original schema. */
 export function safeRunnerEvent(event: RunnerEvent) {
   const item = record(event.payload.item);
+  if (event.type === "runner.error" && isImageEditorFailure(event.payload.code))
+    return {
+      type: event.type,
+      payload: { projectionVersion: 1, code: event.payload.code },
+    };
   if (
     appServerEventTypes.has(event.type) ||
     (event.type === "turn.started" &&

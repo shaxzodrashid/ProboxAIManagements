@@ -2,8 +2,9 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { AppServerSession } from "../src/sessions/app-server-session";
 import type { RunnerEvent } from "../src/sessions/proboxai-runner.service";
+import { requestsImageEditor } from "../src/sessions/image-editor-readiness";
 
-function fixture(responses: Record<string, unknown> = {}) {
+function fixture(responses: Record<string, unknown> = {}, heldMethod?: string) {
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(),
     stdout: new PassThrough(),
@@ -16,7 +17,7 @@ function fixture(responses: Record<string, unknown> = {}) {
   child.stdin.on("data", (chunk: Buffer) => {
     const message = JSON.parse(chunk.toString()) as Record<string, any>;
     requests.push(message);
-    if (!message.id || !message.method) return;
+    if (!message.id || !message.method || message.method === heldMethod) return;
     queueMicrotask(() =>
       send({
         id: message.id,
@@ -44,6 +45,156 @@ const options = {
   providerId: "openai",
 };
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+describe("Image Editor turn readiness", () => {
+  it.each([
+    ["$image-editor@image-editor-local crop this picture", true],
+    ["Use [@Image Editor](plugin://image-editor@image-editor-local)", true],
+    ["Please edit this photo with Image Editor.", true],
+    ["Is Image Editor available? If so, call `system_preflight`.", true],
+    ["Call `image-editor.export_png`.", true],
+    ["Summarize this document about Image Editor.", false],
+    ["Tell me what this paragraph means.", false],
+  ] as const)("determines editor use for %j", (prompt, expected) => {
+    expect(requestsImageEditor(prompt)).toBe(expected);
+  });
+
+  it.each([undefined, "thread"])(
+    "waits on the current Codex thread (%s)",
+    async (threadId) => {
+      const f = fixture({}, "mcpServerStatus/list");
+      const run = new AppServerSession(
+        f.child as never,
+        {
+          ...options,
+          threadId,
+          imageEditor: { selected: true, installed: true },
+        },
+        async () => {},
+        async (item) => item,
+      );
+      const running = run.run();
+      while (
+        !f.requests.some((entry) => entry.method === "mcpServerStatus/list")
+      )
+        await tick();
+      const check = f.requests.find(
+        (entry) => entry.method === "mcpServerStatus/list",
+      )!;
+      expect(check.params).toEqual({
+        threadId: "thread",
+        serverName: "image-editor",
+        detail: "toolsAndAuthOnly",
+      });
+      expect(f.requests.some((entry) => entry.method === "turn/start")).toBe(
+        false,
+      );
+      f.send({
+        id: check.id,
+        result: {
+          data: [
+            {
+              name: "image-editor",
+              runtimeStatus: "connected",
+              tools: { system_preflight: {} },
+            },
+          ],
+        },
+      });
+      while (!f.requests.some((entry) => entry.method === "turn/start"))
+        await tick();
+      expect(
+        f.requests.find((entry) => entry.method === "turn/start")?.params.input,
+      ).toContainEqual({
+        type: "mention",
+        name: "image-editor",
+        path: "plugin://image-editor@image-editor-local",
+      });
+      f.notify("turn/started", { threadId: "thread", turn: { id: "turn" } });
+      f.notify("turn/completed", {
+        threadId: "thread",
+        turn: { id: "turn", status: "completed" },
+      });
+      await expect(running).resolves.toBe(0);
+    },
+  );
+
+  it("fails an editor request with a startup code before sending it to the model", async () => {
+    const events: RunnerEvent[] = [];
+    const f = fixture({
+      "mcpServerStatus/list": {
+        data: [{ name: "image-editor", toolsError: "fixture process failed" }],
+      },
+    });
+    const run = new AppServerSession(
+      f.child as never,
+      { ...options, imageEditor: { selected: true, installed: true } },
+      async (event) => {
+        events.push(event);
+      },
+      async (item) => item,
+    );
+    await expect(run.run()).resolves.toBe(1);
+    expect(events).toContainEqual({
+      type: "runner.error",
+      payload: { code: "IMAGE_EDITOR_STARTUP_FAILED" },
+      rawLine: "",
+    });
+    expect(events.map((event) => event.type)).not.toContain("thread.started");
+    expect(f.requests.some((entry) => entry.method === "turn/start")).toBe(
+      false,
+    );
+  });
+
+  it("does not wait for Image Editor on an unrelated request", async () => {
+    const f = fixture({}, "mcpServerStatus/list");
+    const run = new AppServerSession(
+      f.child as never,
+      { ...options, imageEditor: { selected: false, installed: true } },
+      async () => {},
+      async (item) => item,
+    );
+    const running = run.run();
+    while (!f.requests.some((entry) => entry.method === "turn/start"))
+      await tick();
+    f.notify("mcpServer/startupStatus/updated", {
+      threadId: "thread",
+      name: "image-editor",
+      status: "failed",
+    });
+    f.notify("turn/started", { threadId: "thread", turn: { id: "turn" } });
+    f.notify("turn/completed", {
+      threadId: "thread",
+      turn: { id: "turn", status: "completed" },
+    });
+    await expect(running).resolves.toBe(0);
+    expect(
+      f.requests.some((entry) => entry.method === "mcpServerStatus/list"),
+    ).toBe(false);
+  });
+
+  it("can interrupt a turn while Image Editor is connecting", async () => {
+    const f = fixture({}, "mcpServerStatus/list");
+    const events: RunnerEvent[] = [];
+    const run = new AppServerSession(
+      f.child as never,
+      { ...options, imageEditor: { selected: true, installed: true } },
+      async (event) => {
+        events.push(event);
+      },
+      async (item) => item,
+    );
+    const running = run.run();
+    while (!f.requests.some((entry) => entry.method === "mcpServerStatus/list"))
+      await tick();
+    expect(run.interrupt()).toBe(true);
+    await expect(running).resolves.toBe(1);
+    expect(events.map((event) => event.type)).toContain("turn.interrupted");
+    expect(f.requests.some((entry) => entry.method === "turn/start")).toBe(
+      false,
+    );
+  });
+});
 
 describe("managed app-server streaming", () => {
   it("lists only the active root thread's background commands with credentials redacted", async () => {

@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.4.9",
+      "gitRef": "refs/tags/v0.4.9",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.4.8",
       "gitRef": "refs/tags/v0.4.8",
       "channel": "production",
@@ -769,6 +775,13 @@
       "since": "0.4.8",
       "state": "supported",
       "contract": "Docs/session-app-server.md"
+    },
+    {
+      "id": "image-editor-session-readiness",
+      "title": "Image Editor tool readiness for turns that request it",
+      "since": "0.4.9",
+      "state": "supported",
+      "contract": "Docs/project-plugins.md"
     }
   ]
 }
