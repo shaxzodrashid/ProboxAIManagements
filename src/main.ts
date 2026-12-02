@@ -5,9 +5,13 @@ import { NestFactory } from "@nestjs/core";
 import { DocumentBuilder, SwaggerModule } from "@nestjs/swagger";
 import { AppModule } from "./app.module";
 import { backendReleaseVersion } from "./release-version";
+import type { Server } from "node:http";
+import { SESSION_ATTACHMENT_TIMEOUT_MS } from "./sessions/session-attachments";
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
+  (app.getHttpServer() as Server).requestTimeout =
+    SESSION_ATTACHMENT_TIMEOUT_MS;
   app.enableShutdownHooks(["SIGINT", "SIGTERM"]);
   app.setGlobalPrefix("api/v1");
   app.use(helmet());

@@ -1,18 +1,33 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, mkdir, writeFile, rm, realpath } from "node:fs/promises";
+import {
+  access,
+  mkdtemp,
+  mkdir,
+  writeFile,
+  rm,
+  realpath,
+} from "node:fs/promises";
 import { createServer, ServerResponse } from "node:http";
 import { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
+import sharpModule = require("sharp");
 import {
   ProboxAiRunner,
   RunnerEvent,
 } from "../src/sessions/proboxai-runner.service";
 import { WorkspacePathPolicy } from "../src/storage/workspace-path-policy.service";
 import * as imageEditorPilot from "../src/sessions/image-editor-pilot";
+import {
+  receiveAttachment,
+  withAttachmentTemp,
+  WorkspaceAttachments,
+} from "../src/sessions/session-attachments";
 
 const binary = process.env.PROBOXAI_APP_SERVER_TEST_BIN;
 const integration = binary ? it : it.skip;
+const sharp = sharpModule as unknown as typeof sharpModule.default;
 
 function response(
   stream: ServerResponse,
@@ -47,7 +62,13 @@ function response(
   );
 }
 
-integration.each(["chat continuity", "native goal", "MCP approval"] as const)(
+integration.each([
+  "chat continuity",
+  "native goal",
+  "MCP approval",
+  "sandbox ceiling",
+  "attachments",
+] as const)(
   "runs %s through the real App Server",
   async (scenario) => {
     const root = await mkdtemp(join(tmpdir(), "proboxai-real-app-server-"));
@@ -125,6 +146,43 @@ integration.each(["chat continuity", "native goal", "MCP approval"] as const)(
         return;
       }
       const body = bodies.at(-1)!;
+      if (scenario === "sandbox ceiling" && [1, 3].includes(bodies.length)) {
+        const file = bodies.length === 1 ? "allowed.txt" : "blocked.txt";
+        const request = JSON.parse(body) as {
+          tools: Array<{ name: string; tools?: Array<{ name: string }> }>;
+        };
+        const shell = request.tools
+          .flatMap<{ name: string; namespace: string | undefined }>(
+            (tool) =>
+              tool.tools?.map(({ name }) => ({
+                name,
+                namespace: tool.name,
+              })) ?? [{ name: tool.name, namespace: undefined }],
+          )
+          .find(
+            ({ name }) => name === "exec_command" || name === "shell_command",
+          );
+        if (!shell) {
+          res
+            .writeHead(500)
+            .end("The fixture model did not advertise a shell tool");
+          return;
+        }
+        const argument = shell.name === "exec_command" ? "cmd" : "command";
+        response(
+          res,
+          `shell-${bodies.length}`,
+          {
+            type: "function_call",
+            name: shell.name,
+            ...(shell.namespace && { namespace: shell.namespace }),
+            call_id: file,
+            arguments: JSON.stringify({ [argument]: `echo fixture > ${file}` }),
+          },
+          10,
+        );
+        return;
+      }
       if (scenario === "MCP approval" && bodies.length <= 2) {
         response(
           res,
@@ -241,6 +299,9 @@ integration.each(["chat continuity", "native goal", "MCP approval"] as const)(
       "request_max_retries = 0",
       "stream_max_retries = 0",
       'base_url = "http://127.0.0.1:' + port + '/v1"',
+      ...(scenario === "sandbox ceiling" && process.platform === "win32"
+        ? ["[windows]", 'sandbox = "unelevated"']
+        : []),
     ].join("\n");
     await writeFile(join(home, "config.toml"), config);
     const prior = process.env;
@@ -295,6 +356,109 @@ integration.each(["chat continuity", "native goal", "MCP approval"] as const)(
       );
     });
     try {
+      if (scenario === "attachments") {
+        const attachmentPaths = await withAttachmentTemp(async (directory) => {
+          const image = await sharp({
+            create: { width: 8, height: 8, channels: 3, background: "blue" },
+          })
+            .png()
+            .toBuffer();
+          const photo = await receiveAttachment(
+            directory,
+            "image.png",
+            Readable.from(image),
+            () => {},
+          );
+          const project = await receiveAttachment(
+            directory,
+            "Edit plan.prproj",
+            Readable.from(Buffer.from("controlled project data")),
+            () => {},
+          );
+          return new WorkspaceAttachments([photo, project]).save(options.cwd);
+        });
+        await expect(
+          Promise.race([
+            timeout,
+            runner.start(
+              {
+                ...options,
+                attachmentPaths,
+              },
+              collect,
+            ),
+          ]),
+        ).resolves.toBe(0);
+        const input = JSON.parse(bodies.at(-1)!).input as {
+          role?: string;
+          content?: { type: string; text?: string; image_url?: string }[];
+        }[];
+        const content = input.flatMap((item) =>
+          item.role === "user" ? (item.content ?? []) : [],
+        );
+        const tags = content.find(({ text }) =>
+          text?.includes("Controlled initial request"),
+        );
+        expect(tags?.text).toContain(
+          `@./${attachmentPaths[0]}\n@"./${attachmentPaths[1]}"\n\nControlled initial request`,
+        );
+        expect(content).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              type: "input_image",
+              image_url: expect.stringMatching(/^data:image\//),
+            }),
+          ]),
+        );
+        return;
+      }
+      if (scenario === "sandbox ceiling") {
+        const writable = runner.start(
+          {
+            ...options,
+            sandbox: "workspace-write",
+            permissionMode: "full-access",
+          },
+          collect,
+        );
+        await expect(Promise.race([timeout, writable])).resolves.toBe(0);
+        const writeResult = (body: string, callId: string) =>
+          (JSON.parse(body).input as Record<string, unknown>[]).find(
+            (item) =>
+              item.type === "function_call_output" && item.call_id === callId,
+          )?.output;
+        expect(JSON.stringify(writeResult(bodies[1]!, "allowed.txt"))).toMatch(
+          /exited with code 0/i,
+        );
+        await expect(access(join(cwd, "allowed.txt"))).resolves.toBeUndefined();
+        const threadId = String(
+          events.find((event) => event.type === "thread.started")?.payload
+            .thread_id,
+        );
+        phase = "read-only resume";
+        const readOnly = runner.start(
+          {
+            ...options,
+            turnId: randomUUID(),
+            threadId,
+            prompt: "Attempt a write after changing the sandbox to read-only",
+            permissionMode: "full-access",
+          },
+          collect,
+        );
+        await expect(Promise.race([timeout, readOnly])).resolves.toBe(0);
+        expect(bodies).toHaveLength(4);
+        expect(JSON.stringify(writeResult(bodies[3]!, "blocked.txt"))).toMatch(
+          /denied|read.only|sandbox|rejected/i,
+        );
+        expect(
+          events.filter((event) => event.type === "interaction.requested"),
+        ).toEqual([]);
+        await expect(access(join(cwd, "blocked.txt"))).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+        return;
+      }
       if (scenario === "MCP approval") {
         // Stand in for the Linux pilot mount with a local, inert MCP server.
         const pilot = jest

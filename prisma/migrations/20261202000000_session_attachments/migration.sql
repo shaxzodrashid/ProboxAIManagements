@@ -1,0 +1,2 @@
+ALTER TABLE "ProboxAiTurn"
+ADD COLUMN "attachmentPaths" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];

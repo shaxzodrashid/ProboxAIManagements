@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.4.8",
+      "gitRef": "refs/tags/v0.4.8",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.4.7",
       "gitRef": "refs/tags/v0.4.7",
       "channel": "production",
@@ -742,6 +748,27 @@
       "since": "0.4.6",
       "state": "supported",
       "contract": "Docs/project-plugins.md"
+    },
+    {
+      "id": "session-attachments",
+      "title": "Session attachments for browser, REST and Telegram turns",
+      "since": "0.4.8",
+      "state": "supported",
+      "contract": "Docs/session-app-server.md"
+    },
+    {
+      "id": "session-composer-mentions",
+      "title": "Permission-scoped project people and resource suggestions for session mentions",
+      "since": "0.4.8",
+      "state": "supported",
+      "contract": "Docs/session-app-server.md"
+    },
+    {
+      "id": "session-independent-approval-and-sandbox",
+      "title": "Independent session approval mode and filesystem sandbox selection",
+      "since": "0.4.8",
+      "state": "supported",
+      "contract": "Docs/session-app-server.md"
     }
   ]
 }

@@ -19,6 +19,7 @@ import {
 } from "node:crypto";
 import { AuthService } from "../auth/auth.service";
 import { AuthLocale, LoginDto } from "../auth/auth.dto";
+import { sessionAttachmentRoute } from "./browser-session-uploads";
 import { PrismaService } from "../prisma/prisma.service";
 import {
   catalogManagementPermission,
@@ -71,14 +72,19 @@ export class BrowserSessionService {
     )
       throw new ForbiddenException("Browser request origin rejected");
     if (unsafe) {
+      const path = req.originalUrl?.split("?")[0] ?? "";
+      const proxyPrefix = "/api/v1/browser/api/";
       const avatarUpload =
         req.method === "POST" &&
-        req.originalUrl?.split("?")[0] ===
-          "/api/v1/browser/api/users/me/avatar-uploads";
+        path === proxyPrefix + "users/me/avatar-uploads";
+      const sessionUpload =
+        path.startsWith(proxyPrefix) &&
+        sessionAttachmentRoute(req.method, path.slice(proxyPrefix.length));
+      const multipart = req.is("multipart/form-data");
       if (
         avatarUpload
-          ? !req.is("multipart/form-data")
-          : !req.is("application/json")
+          ? !multipart
+          : !(req.is("application/json") || (sessionUpload && multipart))
       )
         throw new ForbiddenException(
           avatarUpload ? "Multipart image required" : "JSON required",

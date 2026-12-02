@@ -30,13 +30,19 @@ import {
   type ImageEditorPilotActor,
 } from "./image-editor-pilot";
 import sharp from "sharp";
+import {
+  nativeAttachmentImages,
+  type CodexAttachments,
+} from "./session-attachments";
 
 const execFileAsync = promisify(execFile);
 
 import type { SessionTurnMode } from "./dto";
 import {
-  permissionSandbox,
+  hasIndependentRunnerIsolation,
+  resolveSessionSandbox,
   type SessionPermissionMode,
+  type SessionSandbox,
 } from "./session-permissions";
 
 export interface RunnerOptions {
@@ -45,8 +51,10 @@ export interface RunnerOptions {
   turnId?: string;
   beforeSpawn?: () => Promise<boolean>;
   cwd: string;
-  sandbox: "read-only" | "workspace-write" | "danger-full-access";
+  sandbox: SessionSandbox;
   prompt: string;
+  attachmentPaths?: readonly string[];
+  attachments?: CodexAttachments;
   model?: string;
   providerId: string;
   reasoningEffort?: string;
@@ -101,14 +109,9 @@ export class ProboxAiRunner implements OnModuleDestroy {
     );
     this.assertSafeCwd(options.cwd);
     const bin = process.env.PROBOXAI_BIN ?? "proboxai";
-    const selectedSandbox = permissionSandbox(
-      options.permissionMode,
-      options.sandbox,
-    );
+    const selectedSandbox = resolveSessionSandbox(options.sandbox);
     const sandbox = options.mode === "plan" ? "read-only" : selectedSandbox;
-    const isolated = process.env.PROBOXAI_ISOLATED_RUNNER === "true";
-    if (sandbox === "danger-full-access" && !isolated)
-      throw new Error("Full access requires an independently isolated runner");
+    const isolated = hasIndependentRunnerIsolation();
     const args = [
       "app-server",
       "--listen",
@@ -144,6 +147,15 @@ export class ProboxAiRunner implements OnModuleDestroy {
     );
     if (!directory.valid || directory.normalizedPath !== options.cwd)
       throw new Error("Runner working directory is unavailable");
+    const attachments = options.attachmentPaths?.length
+      ? {
+          paths: options.attachmentPaths,
+          images: await nativeAttachmentImages(
+            options.cwd,
+            options.attachmentPaths,
+          ),
+        }
+      : undefined;
     if (this.processes.has(options.sessionId))
       throw new Error("Session runner is already tracked");
     const processGroup = process.platform !== "win32";
@@ -266,6 +278,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
       {
         ...options,
         prompt,
+        attachments,
         sandbox,
         cwd: command ? workerDirectory(options.cwd) : options.cwd,
       },

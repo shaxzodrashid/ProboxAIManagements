@@ -6,40 +6,38 @@ export const PERMISSION_MODES = [
   "full-access",
 ] as const;
 export type SessionPermissionMode = (typeof PERMISSION_MODES)[number];
-export type SessionSandbox =
-  "read-only" | "workspace-write" | "danger-full-access";
+const BOUNDED_SANDBOXES = ["read-only", "workspace-write"] as const;
+export const SANDBOX_MODES = [
+  ...BOUNDED_SANDBOXES,
+  "danger-full-access",
+] as const;
+export type SessionSandbox = (typeof SANDBOX_MODES)[number];
 
-export function availablePermissionModes(): readonly SessionPermissionMode[] {
-  return process.env.PROBOXAI_ISOLATED_RUNNER === "true"
-    ? PERMISSION_MODES
-    : ["ask-for-approval"];
+export function hasIndependentRunnerIsolation(): boolean {
+  return process.env.PROBOXAI_ISOLATED_RUNNER === "true";
 }
 
-export function permissionSandbox(
-  mode: SessionPermissionMode | undefined,
-  sandbox?: SessionSandbox,
+export function availableSandboxModes(): readonly SessionSandbox[] {
+  return hasIndependentRunnerIsolation() ? SANDBOX_MODES : BOUNDED_SANDBOXES;
+}
+
+export function resolveSessionSandbox(
+  sandbox: SessionSandbox | undefined,
+  legacyCreationMode?: SessionPermissionMode,
 ): SessionSandbox {
-  if (!mode) {
-    if (!sandbox)
-      throw new BadRequestException("Provide sandbox or permissionMode");
-    if (
-      sandbox === "danger-full-access" &&
-      !availablePermissionModes().includes("full-access")
-    )
-      throw new ConflictException(
-        "Full access requires an independently isolated runner",
-      );
-    return sandbox;
-  }
-  const required =
-    mode === "full-access" ? "danger-full-access" : "workspace-write";
-  if (sandbox && sandbox !== required)
-    throw new BadRequestException("sandbox conflicts with permissionMode");
-  if (!availablePermissionModes().includes(mode))
+  if (sandbox === undefined && legacyCreationMode === undefined)
+    throw new BadRequestException("Provide sandbox or permissionMode");
+  // Only creation requests without a sandbox use the legacy preset defaults.
+  const selected =
+    sandbox ??
+    (legacyCreationMode === "full-access"
+      ? "danger-full-access"
+      : "workspace-write");
+  if (!availableSandboxModes().includes(selected))
     throw new ConflictException(
-      "This permission mode requires an independently isolated runner",
+      "An unrestricted sandbox requires an independently isolated runner",
     );
-  return required;
+  return selected;
 }
 
 export function storedPermissionMode(

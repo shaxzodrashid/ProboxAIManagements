@@ -4,12 +4,15 @@ import {
   ServiceUnavailableException,
 } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
-import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Permissions } from "../src/authorization/permission.catalog";
 import { TelegramBotService } from "../src/telegram/telegram-bot.service";
 import { ModelCatalogService } from "../src/sessions/model-catalog.service";
+import { withAttachmentTemp } from "../src/sessions/session-attachments";
+import { TELEGRAM_ATTACHMENT_BYTES } from "../src/telegram/telegram-attachments";
+import { TelegramService } from "../src/telegram/telegram.service";
 
 function setup() {
   const actor = {
@@ -102,6 +105,7 @@ function setup() {
     editMessage: jest.fn().mockResolvedValue(true),
     answerCallback: jest.fn(),
     sendDocument: jest.fn(),
+    downloadSessionAttachment: jest.fn(),
   };
   const identities = { actor: jest.fn().mockResolvedValue(actor) };
   const bot = new TelegramBotService(
@@ -147,6 +151,128 @@ function setup() {
 }
 
 describe("Telegram bot task workflow", () => {
+  it("downloads the original document bytes and applies Telegram's size limit before downloading", async () => {
+    const telegram = new TelegramService();
+    const getFile = jest
+      .fn()
+      .mockResolvedValue({ file_path: "documents/file_1.bin" });
+    Object.defineProperty(telegram, "bot", {
+      value: { token: "fixture-token", api: { getFile } },
+    });
+    const bytes = Uint8Array.of(0x38, 0x42, 0x50, 0x53, 0xff);
+    const download = jest
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(bytes));
+    try {
+      await withAttachmentTemp(async (directory) => {
+        const document = {
+          fileId: "file",
+          name: "Design.psd",
+          size: bytes.length,
+        };
+        const staged = await telegram.downloadSessionAttachment(
+          directory,
+          document,
+        );
+        expect(staged.name).toBe(document.name);
+        expect(await readFile(staged.path)).toEqual(Buffer.from(bytes));
+        await expect(
+          telegram.downloadSessionAttachment(directory, {
+            ...document,
+            size: TELEGRAM_ATTACHMENT_BYTES + 1,
+          }),
+        ).rejects.toThrow("20 MB");
+      });
+      expect(getFile).toHaveBeenCalledTimes(1);
+      expect(download).toHaveBeenCalledTimes(1);
+    } finally {
+      download.mockRestore();
+    }
+  });
+
+  it("starts a session from a document and caption", async () => {
+    const h = setup();
+    const staged = {
+      name: "Storyboard.psd",
+      path: "private-temp",
+      size: 12,
+      sha256: "digest",
+    };
+    h.telegram.downloadSessionAttachment.mockResolvedValue(staged);
+    const update = h.message("");
+    delete update.message.text;
+    update.message.document = {
+      file_id: "document",
+      file_name: staged.name,
+      file_size: staged.size,
+    };
+    update.message.caption = "Review the design";
+    await h.bot.handle(update);
+    expect(h.telegram.downloadSessionAttachment).toHaveBeenCalledWith(
+      expect.any(String),
+      {
+        fileId: "document",
+        name: staged.name,
+        size: staged.size,
+      },
+    );
+    expect(h.sessions.acceptTelegramTurn).toHaveBeenCalledWith(
+      "user",
+      42n,
+      "session",
+      "Review the design",
+      telegramTurnRequestId("user", 42n, 1),
+      true,
+      undefined,
+      [staged],
+    );
+  });
+
+  it("sends an album as one live message using the largest photo and original filenames", async () => {
+    const h = setup();
+    h.state.sessionId = "session";
+    h.sessions.get.mockResolvedValue({
+      ...(await h.sessions.get()),
+      status: "RUNNING",
+    });
+    h.telegram.downloadSessionAttachment.mockImplementation(
+      async (_directory, file) => ({
+        name: file.name,
+        path: file.fileId,
+        size: 10,
+        sha256: "digest",
+      }),
+    );
+    const first = h.message("");
+    delete first.message.text;
+    first.message.media_group_id = "album";
+    first.message.caption = "Use both references";
+    first.message.photo = [
+      { file_id: "small", width: 5, height: 5 },
+      { file_id: "large", width: 40, height: 40 },
+    ];
+    const second = h.message("", 2);
+    delete second.message.text;
+    second.message.media_group_id = "album";
+    second.message.video = { file_id: "edit", file_name: "Reference.mp4" };
+    await h.bot.handle(first);
+    await h.bot.handle(second);
+    await h.bot.handle(h.message("/status", 3));
+    expect(h.sessions.steer).toHaveBeenCalledTimes(1);
+    expect(h.sessions.steer).toHaveBeenCalledWith(
+      "user",
+      "session",
+      "latest-turn",
+      "Use both references",
+      telegramTurnRequestId("user", 42n, 1),
+      42n,
+      [
+        expect.objectContaining({ name: "photo-1.jpg", path: "large" }),
+        expect.objectContaining({ name: "Reference.mp4", path: "edit" }),
+      ],
+    );
+  });
+
   it("starts a task in an authorized existing project and binds events before launching", async () => {
     const h = setup();
     await h.bot.handle(h.message("Fix the report"));
@@ -173,6 +299,8 @@ describe("Telegram bot task workflow", () => {
       "Fix the report",
       telegramTurnRequestId("user", 42n, 1),
       true,
+      undefined,
+      [],
     );
     expect(h.state.sessionId).toBe("session");
   });
@@ -187,6 +315,9 @@ describe("Telegram bot task workflow", () => {
       "session",
       "Now add tests",
       telegramTurnRequestId("user", 42n, 1),
+      false,
+      undefined,
+      [],
     );
     expect(h.sessions.create).not.toHaveBeenCalled();
     h.sessions.acceptTelegramTurn.mockRejectedValueOnce(
@@ -214,6 +345,7 @@ describe("Telegram bot task workflow", () => {
       "Please also explain the result",
       telegramTurnRequestId("user", 42n, 1),
       42n,
+      [],
     );
     expect(h.sessions.acceptTelegramTurn).not.toHaveBeenCalled();
     const id = "b3c37d02-fdfd-46b0-9524-16cf31242031";

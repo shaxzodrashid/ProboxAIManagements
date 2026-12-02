@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.4.7**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.4.8**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -62,11 +62,14 @@ Available since refers to the first tracked Git release containing this bounded 
 | Self-scoped identity and independent names                                            | 0.2.0-dev.1     | supported  | [Contract](../Docs/self-profile-contract.md)                   |
 | Stored self Telegram link readback                                                    | 0.2.0-dev.1     | supported  | [Contract](../Docs/self-telegram-link-contracts.md)            |
 | Canonical assistant text reconstruction                                               | 0.2.0-dev.1     | supported  | [Contract](../Docs/session-assistant-text-contracts.md)        |
+| Session attachments for browser, REST and Telegram turns                              | 0.4.8           | supported  | [Contract](../Docs/session-app-server.md)                      |
 | Bidirectional Codex sessions and live Telegram controls                               | 0.4.0           | supported  | [Contract](../Docs/session-app-server.md)                      |
+| Permission-scoped project people and resource suggestions for session mentions        | 0.4.8           | supported  | [Contract](../Docs/session-app-server.md)                      |
 | Authorized saved project/directory execution context                                  | 0.2.0-dev.1     | supported  | [Contract](../Docs/session-directory-context-contracts.md)     |
 | Durable turn acceptance, replay and terminal state                                    | 0.2.0-dev.1     | foundation | [Contract](../Docs/session-durability-contracts.md)            |
 | Atomic follow-up model selection and accepted model change history                    | 0.4.3           | supported  | [Contract](../Docs/session-app-server.md)                      |
 | Newest-first persisted session history with fixed-boundary older pages                | 0.3.6           | supported  | [Contract](../Docs/session-assistant-text-contracts.md)        |
+| Independent session approval mode and filesystem sandbox selection                    | 0.4.8           | supported  | [Contract](../Docs/session-app-server.md)                      |
 | Bounded assigned session index                                                        | 0.2.0-dev.1     | supported  | [Contract](../Docs/session-index-contracts.md)                 |
 | Session inspector for the root checklist, goal, Plan Mode and captured Git summary    | 0.4.4           | supported  | [Contract](../Docs/session-app-server.md)                      |
 | Durable session intents, protected history and bounded retained projections           | 0.3.0           | foundation | [Contract](../Docs/session-intent-history-contracts.md)        |
@@ -89,6 +92,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.4.8**: `refs/tags/v0.4.8`, production, not-deployed.
 - **0.4.7**: `refs/tags/v0.4.7`, production, not-deployed.
 - **0.4.6**: `refs/tags/v0.4.6`, production, not-deployed.
 - **0.4.5**: `refs/tags/v0.4.5`, production, not-deployed.

@@ -11,6 +11,8 @@ import { AuthModule } from "../auth/auth.module";
 import { SessionsController } from "./sessions.controller";
 import { SessionsService } from "./sessions.service";
 import { SessionEventsService } from "./session-events.service";
+import { SessionMentionsController } from "./session-mentions.controller";
+import { SessionMentionsService } from "./session-mentions.service";
 import { ProboxAiRunner } from "./proboxai-runner.service";
 import {
   catalogFilePath,
@@ -23,12 +25,14 @@ import {
   controllers: [
     ManagedModelController,
     SessionsController,
+    SessionMentionsController,
     PersonalModelPreferencesController,
   ],
   providers: [
     PersonalModelPreferencesService,
     SessionsService,
     SessionEventsService,
+    SessionMentionsService,
     ProboxAiRunner,
     ManagedModelService,
     CatalogOperatorGuard,

@@ -1,7 +1,8 @@
 import { ProboxAiSession, ProboxAiTurn } from "@prisma/client";
 import { pluginProfileMismatch } from "../plugins/plugin-types";
 import { historyText } from "./session-history";
-import { availablePermissionModes } from "./session-permissions";
+import { attachmentNames } from "./session-attachments";
+import { availableSandboxModes, PERMISSION_MODES } from "./session-permissions";
 
 export function sessionResponse(s: ProboxAiSession, viewerId: string) {
   return {
@@ -24,7 +25,8 @@ export function sessionResponse(s: ProboxAiSession, viewerId: string) {
     cwd: s.cwd,
     sandbox: s.sandbox,
     permissionMode: s.permissionMode ?? null,
-    availablePermissionModes: availablePermissionModes(),
+    availablePermissionModes: PERMISSION_MODES,
+    availableSandboxModes: availableSandboxModes(),
     model: s.model,
     providerId: s.providerId,
     requestedModel: s.requestedModel,
@@ -47,6 +49,9 @@ export function turnResponse(t: ProboxAiTurn) {
     requestId: t.requestId,
     codexTurnId: t.codexTurnId,
     prompt: historyText(t.prompt),
+    ...(t.attachmentPaths?.length
+      ? { attachmentNames: attachmentNames(t.attachmentPaths).map(historyText) }
+      : {}),
     status: t.status,
     inputTokens: t.inputTokens,
     cachedTokens: t.cachedTokens,

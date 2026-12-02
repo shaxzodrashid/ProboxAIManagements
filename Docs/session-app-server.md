@@ -33,15 +33,15 @@ characters). Reading an absent live goal or clearing it returns JSON `null`.
 
 Follow-up acceptance validates the submitted selection and saves it for the session in the same transaction. An effort alone applies to the session model. A model alone uses its catalog default effort. Omitting all selection fields reuses the saved settings. Identical retries return the existing receipt even if catalog eligibility has since changed. Changing the selection under the same request ID returns 409.
 
-`POST /sessions`, `POST /sessions/creations` and `POST /sessions/:id/turns` accept the optional `permissionMode` field. On creation, supply either the preset or a legacy `sandbox` value. When both are supplied they must agree. Follow-ups inherit the session’s current setting unless the request selects another. Keyed retries include the permission selection in their input.
+`POST /sessions`, `POST /sessions/creations` and `POST /sessions/:id/turns` accept independent `sandbox` and `permissionMode` settings. The sandbox defines the session’s filesystem boundary. The permission mode selects how Codex handles eligible approvals. Creation requests that provide only `permissionMode` use the legacy sandbox defaults. Follow-ups inherit each setting when its field is omitted. Keyed retries include both settings when supplied.
 
-| Permission mode    | Codex behavior                                                                                                            |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------- |
-| `ask-for-approval` | Workspace write with the user as reviewer. The deployment’s existing approval restrictions apply.                         |
-| `approve-for-me`   | Workspace write with on-request approval routed to Codex’s automatic reviewer. Requires an independently isolated runner. |
-| `full-access`      | Full sandbox access with approval policy `never`. Requires an independently isolated runner.                              |
+| Permission mode    | Codex behavior                                                           |
+| ------------------ | ------------------------------------------------------------------------ |
+| `ask-for-approval` | Routes eligible approval requests to the user.                           |
+| `approve-for-me`   | Routes eligible approval requests to Codex’s automatic reviewer.         |
+| `full-access`      | Uses approval policy `never` and operates within the configured sandbox. |
 
-Plan Mode executes read-only. A mismatched sandbox returns 400. An unavailable isolated-runner mode returns 409 before acceptance. Session reads expose the chosen preset as `permissionMode`, or null for legacy sandbox-only sessions.
+Plan Mode executes read-only. Read-only runs block writes with any Codex permission mode. A request for `danger-full-access` requires an independently isolated runner and otherwise returns 409. Session reads expose the chosen `permissionMode`, or null for legacy sandbox-only sessions.
 
 `GET /sessions/:id` returns `modelChanges` in acceptance order. Each entry contains the acceptance event’s `id`, `sequence`, `createdAt`, the new `turnId`, and the previous and effective models (`providerId`, `model` and `displayName`). The journal retains each selection edit. Details combine edits between two accepted turns into one transition and omit effort-only changes. Earlier records without a saved display name use the retained model ID. A selection submitted with the follow-up also carries `acceptedTurnId` in its `session.model-selection` event.
 
@@ -59,9 +59,36 @@ An active run's agent view shows root and individual agent counters. The termina
 view includes the aggregate. Cached input and reasoning tokens are subsets of
 the provider's input and output counters.
 
+## Session attachments
+
+`POST /sessions`, `POST /sessions/creations`, `POST /sessions/:id/turns` and
+`POST /sessions/:id/turns/:turnId/steer` accept `multipart/form-data` alongside JSON.
+Send the JSON request object in a single `input` field and repeat `files` for
+each attachment. The authenticated browser gateway forwards the same format with
+its normal origin and CSRF checks. A message can include up to 10 files and
+512 MiB of file data in total. Use the same filenames and bytes when retrying an
+accepted keyed request with attachments.
+
+The backend saves accepted files under the selected session working directory
+and passes relative file references to Codex. Eligible images are also passed as
+native image inputs. Creation and follow-up turns include `attachmentNames` in
+history when files were supplied. Telegram users can send a file or album with an
+optional caption. Telegram downloads have a 20 MiB per-file limit.
+
+## Session composer mentions
+
+`GET /sessions/projects/:projectId/mentions` is available through REST and the
+browser gateway. Send `trigger=@` for current project members and the owner, or
+`trigger=$` for project files, Space documents, installed plugins, tasks and the
+caller's readable AI threads. The caller needs session create or manage access
+and the applicable project and category permissions. Results match `q`
+case-insensitively. Use `path` to scope the file search and `limit` to bound each
+category to 1–50 results. Truncation flags indicate where a narrower search may
+return more useful suggestions.
+
 ## Session inspector
 
-The project execution context and the session detail expose `availablePermissionModes` for the configured runner. The composer sends a preset with an initial or follow-up request. It can create a read-only session with `sandbox: "read-only"` and inherit read-only access on a later turn. It sends `expectedSandbox` on follow-ups so a concurrent change returns 409 before execution. Replaying the same accepted request still returns its original receipt.
+The project execution context and session detail expose `availableSandboxModes` and `availablePermissionModes`. The composer can set both on creation and edit either for a follow-up. It sends `expectedSandbox` on follow-ups so a concurrent sandbox change returns 409 before execution. Replaying the same accepted request returns its original receipt.
 
 `GET /sessions/:id/inspector` reads the latest root checklist, persisted goal objective, latest turn mode and last captured Git summary in one authorized database snapshot. Git counts cover unstaged tracked changes under the session folder when the runner captured its final diff. Missing, failed, binary or incomplete captures produce a null summary. The response lists up to 100 files.
 
@@ -78,9 +105,9 @@ the writable Image Editor pilot.
 Only set `PROBOXAI_ISOLATED_RUNNER=true` after verifying that the configured
 launcher supplies an independent per-session filesystem and process boundary.
 That boundary must still apply if Codex runs an approved command outside its
-own sandbox. The flag enables one-time native command and file approvals on
-workspace-write turns and permits configured full-access runs. The default
-shared-host configuration denies escalation. Codex's own sandbox and the project
+own sandbox. An unrestricted session sandbox on an isolated runner allows
+native requests to go through manual or automatic approval. Bounded session
+sandboxes deny escape approvals. Codex's own sandbox and the project
 path allowlist do not provide tenant isolation for reads. Native requests use
 the session interaction endpoints independently of ProboxAI AI approvals.
 

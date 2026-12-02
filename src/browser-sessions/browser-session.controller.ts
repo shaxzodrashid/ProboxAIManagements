@@ -30,6 +30,8 @@ import {
   VerifyStepUpOtpDto,
 } from "./browser-session.dto";
 import { BrowserSessionService } from "./browser-session.service";
+import { sessionAttachmentRoute } from "./browser-session-uploads";
+import { SESSION_ATTACHMENT_TIMEOUT_MS } from "../sessions/session-attachments";
 import {
   ApiAuthenticationErrors,
   ApiValidationErrors,
@@ -82,7 +84,7 @@ export class BrowserSessionResponseDto {
 const id =
   "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
 const reads = new RegExp(
-  `^(?:users/me|authorization/me|projects(?:/${id})?|tasks(?:/${id})?|sessions(?:/model-catalog|/projects/${id}/execution-context|/${id}(?:/events(?:/stream)?|/turns/by-request/${id})?)?)$`,
+  `^(?:users/me|authorization/me|projects(?:/${id})?|tasks(?:/${id})?|sessions(?:/model-catalog|/projects/${id}/(?:execution-context|mentions)|/${id}(?:/events(?:/stream)?|/turns/by-request/${id})?)?)$`,
 );
 const writes = new RegExp(
   `^sessions(?:/directory-preflight|/${id}/(?:turns|interrupt))?$`,
@@ -391,16 +393,26 @@ export class BrowserSessionController {
       req.method !== "GET",
       res,
     );
-    const avatarUpload = path === "users/me/avatar-uploads";
+    const sessionUpload =
+      sessionAttachmentRoute(req.method, path) && req.is("multipart/form-data");
+    const multipart = path === "users/me/avatar-uploads" || sessionUpload;
     const stop = new AbortController();
     res.on("close", () => stop.abort());
     const deadline = setTimeout(
       () => stop.abort(),
       streaming
         ? Math.max(1, identity.deadline - Date.now())
-        : new RegExp(`^projects/${id}/plugins(?:/|$)`).test(path)
-          ? Math.max(1, Math.min(180_000, identity.deadline - Date.now()))
-          : 30_000,
+        : sessionUpload
+          ? Math.max(
+              1,
+              Math.min(
+                SESSION_ATTACHMENT_TIMEOUT_MS,
+                identity.deadline - Date.now(),
+              ),
+            )
+          : new RegExp(`^projects/${id}/plugins(?:/|$)`).test(path)
+            ? Math.max(1, Math.min(180_000, identity.deadline - Date.now()))
+            : 30_000,
     );
     let checking = false;
     const fence = streaming
@@ -444,7 +456,7 @@ export class BrowserSessionController {
           headers[key] = value;
       }
       if (req.method !== "GET")
-        headers["Content-Type"] = avatarUpload
+        headers["Content-Type"] = multipart
           ? req.headers["content-type"]!
           : "application/json";
       const query = req.originalUrl.includes("?")
@@ -458,7 +470,7 @@ export class BrowserSessionController {
           headers,
           redirect: "error",
           signal: stop.signal,
-          ...(avatarUpload
+          ...(multipart
             ? {
                 body: Readable.toWeb(req) as ReadableStream<Uint8Array>,
                 duplex: "half",

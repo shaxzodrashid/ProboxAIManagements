@@ -18,7 +18,6 @@ export class SteerTurnDto {
 
   @ApiProperty({ maxLength: 8000 })
   @IsString()
-  @MinLength(1)
   @MaxLength(8000)
   prompt!: string;
 }

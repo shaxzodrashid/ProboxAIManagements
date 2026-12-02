@@ -6,7 +6,7 @@ import {
   Logger,
   NotFoundException,
 } from "@nestjs/common";
-import { Prisma } from "@prisma/client";
+import { Prisma, type TelegramConversation } from "@prisma/client";
 import { InlineKeyboard } from "grammy";
 import { Update } from "grammy/types";
 import { constants } from "node:fs";
@@ -27,12 +27,33 @@ import { TelegramModelPanel } from "./telegram-model-panel";
 import { lockWorkspace } from "../prisma/workspace-lock";
 import { sessionWidgetHtml } from "./telegram-session-widget";
 import { TelegramWidgetQueries } from "./telegram-widget-queries";
+import {
+  withAttachmentTemp,
+  type IncomingAttachment,
+} from "../sessions/session-attachments";
+import {
+  telegramAttachment,
+  type TelegramAttachment,
+} from "./telegram-attachments";
+
+interface TelegramAlbum {
+  id: string;
+  timer: NodeJS.Timeout;
+  parts: {
+    updateId: number;
+    messageId: number;
+    caption: string;
+    file: TelegramAttachment;
+  }[];
+  flush: () => void;
+}
 
 @Injectable()
 export class TelegramBotService {
   private readonly logger = new Logger(TelegramBotService.name);
   // Serialize one user's commands, but never hold the webhook open for a Codex turn.
   private readonly queues = new Map<string, Promise<void>>();
+  private readonly albums = new Map<string, TelegramAlbum>();
   private readonly modelPanels: TelegramModelPanel;
   private readonly widgetQueries: TelegramWidgetQueries;
   constructor(
@@ -136,56 +157,109 @@ export class TelegramBotService {
         return true;
       throw error;
     }
-    const previous = this.queues.get(actor.id) ?? Promise.resolve();
-    const next = previous
-      .then(async () => {
-        try {
-          // Refresh roles after waiting for an earlier update.
-          const fresh = await this.identities.actor(chatId, BigInt(from.id));
-          if (!fresh) return;
-          const text =
-            "text" in message && typeof message.text === "string"
-              ? message.text
-              : "";
-          await this.dispatch(
-            fresh,
-            chatId,
-            text,
-            update.update_id,
-            BigInt(from.id),
-            callback?.data,
-            callback ? message.message_id : undefined,
-          );
-        } catch (error) {
-          this.logger.warn(`Telegram action failed for user ${actor.id}`);
-          if (callback && /^(mp:|models$|[vme]:)/.test(callback.data ?? "")) {
-            await this.telegram.editMessage(
+    const submit = (
+      text: string,
+      updateId: number,
+      files: TelegramAttachment[] = [],
+    ) => {
+      const previous = this.queues.get(actor.id) ?? Promise.resolve();
+      const next = previous
+        .then(async () => {
+          try {
+            // Refresh roles after waiting for an earlier update.
+            const fresh = await this.identities.actor(chatId, BigInt(from.id));
+            if (!fresh) return;
+            await this.dispatch(
+              fresh,
               chatId,
-              message.message_id,
+              text,
+              updateId,
+              BigInt(from.id),
+              callback?.data,
+              callback ? message.message_id : undefined,
+              files,
+            );
+          } catch (error) {
+            this.logger.warn(`Telegram action failed for user ${actor.id}`);
+            if (callback && /^(mp:|models$|[vme]:)/.test(callback.data ?? "")) {
+              await this.telegram.editMessage(
+                chatId,
+                message.message_id,
+                error instanceof HttpException && error.getStatus() < 500
+                  ? error.message
+                  : "The model panel could not be updated. Use /model to read saved settings. No task was started.",
+                new InlineKeyboard()
+                  .text("Models", "models")
+                  .text("Menu", "home"),
+              );
+              return;
+            }
+            await this.telegram.sendMessage(
+              chatId,
               error instanceof HttpException && error.getStatus() < 500
                 ? error.message
-                : "The model panel could not be updated. Use /model to read saved settings. No task was started.",
-              new InlineKeyboard()
-                .text("Models", "models")
-                .text("Menu", "home"),
+                : "The result could not be confirmed. Check Status or Recent sessions before sending the task again. Your request may already have been accepted.",
+              this.recoveryKeyboard(),
             );
-            return;
           }
-          await this.telegram.sendMessage(
-            chatId,
-            error instanceof HttpException && error.getStatus() < 500
-              ? error.message
-              : "The result could not be confirmed. Check Status or Recent sessions before sending the task again. Your request may already have been accepted.",
-            this.recoveryKeyboard(),
+        })
+        .catch(() =>
+          this.logger.warn(`Telegram reply failed for user ${actor.id}`),
+        );
+      this.queues.set(actor.id, next);
+      return next.finally(() => {
+        if (this.queues.get(actor.id) === next) this.queues.delete(actor.id);
+      });
+    };
+    const incoming = "message" in update ? update.message : undefined;
+    const attachment = incoming && telegramAttachment(incoming);
+    const albumId = incoming?.media_group_id;
+    const albumKey = `${actor.id}:${chatId}`;
+    const currentAlbum = this.albums.get(albumKey);
+    if (currentAlbum && (!attachment || albumId !== currentAlbum.id))
+      currentAlbum.flush();
+    if (incoming && attachment && albumId) {
+      const part = {
+        updateId: update.update_id,
+        messageId: incoming.message_id,
+        caption: incoming.caption ?? "",
+        file: attachment,
+      };
+      const existing = this.albums.get(albumKey);
+      if (existing) {
+        clearTimeout(existing.timer);
+        existing.parts.push(part);
+        existing.timer = setTimeout(existing.flush, 750).unref();
+      } else {
+        const parts = [part];
+        const flush = () => {
+          clearTimeout(this.albums.get(albumKey)?.timer);
+          this.albums.delete(albumKey);
+          parts.sort((a, b) => a.messageId - b.messageId);
+          void submit(
+            parts
+              .map(({ caption }) => caption)
+              .filter(Boolean)
+              .join("\n\n"),
+            parts[0]!.updateId,
+            parts.map(({ file }) => file),
           );
-        }
-      })
-      .catch(() =>
-        this.logger.warn(`Telegram reply failed for user ${actor.id}`),
-      );
-    this.queues.set(actor.id, next);
-    await next;
-    if (this.queues.get(actor.id) === next) this.queues.delete(actor.id);
+        };
+        this.albums.set(albumKey, {
+          id: albumId,
+          parts,
+          flush,
+          timer: setTimeout(flush, 750).unref(),
+        });
+      }
+      // Telegram delivers each album item as a separate update.
+      return true;
+    }
+    await submit(
+      attachment ? (incoming?.caption ?? "") : (incoming?.text ?? ""),
+      update.update_id,
+      attachment ? [attachment] : [],
+    );
     return true;
   }
 
@@ -197,6 +271,7 @@ export class TelegramBotService {
     telegramUserId: bigint,
     callback?: string,
     callbackMessageId?: number,
+    attachments: TelegramAttachment[] = [],
   ) {
     const state = await this.prisma.telegramConversation.upsert({
       where: { userId: actor.id },
@@ -204,7 +279,9 @@ export class TelegramBotService {
       update: {},
     });
     const [action, ...parts] = callback?.split(":") ?? [];
-    const command = text.split(/\s/)[0]?.split("@")[0];
+    const firstWord = text.split(/\s/)[0]?.split("@")[0];
+    const command =
+      !attachments.length || firstWord === "/plan" ? firstWord : undefined;
     if (
       [
         "/answer",
@@ -626,7 +703,7 @@ export class TelegramBotService {
     if (
       command === "/start" ||
       command === "/help" ||
-      (text.startsWith("/") && command !== "/plan") ||
+      (!attachments.length && text.startsWith("/") && command !== "/plan") ||
       callback
     ) {
       await this.telegram.sendMessage(
@@ -634,14 +711,14 @@ export class TelegramBotService {
         (command === "/cancel"
           ? "Back to menu. Selections are unchanged; running work continues.\n\n"
           : "") +
-          "ProboxAI\nChoose a project, optionally choose a model, then send a task. Later messages continue the selected session.\n\n/projects · /sessions · /model · /status\n/new prepares a fresh session; it does not stop existing work.\n/stop requests interruption. /cancel returns to this menu.\n/plan TASK starts a planning turn. Messages during a run steer it.\n/pending shows questions and approvals. /goal manages the live goal. /agents shows sub-agent status and usage.\n/usemodel MODEL EFFORT changes a saved session between turns.\nFile buttons download referenced project files.",
+          "ProboxAI\nChoose a project, optionally choose a model, then send a task. Later messages continue the selected session.\n\n/projects · /sessions · /model · /status\n/new prepares a fresh session; it does not stop existing work.\n/stop requests interruption. /cancel returns to this menu.\n/plan TASK starts a planning turn. Messages during a run steer it.\n/pending shows questions and approvals. /goal manages the live goal. /agents shows sub-agent status and usage.\n/usemodel MODEL EFFORT changes a saved session between turns.\nSend a photo, video, or file with an optional caption. Choose Send as File to keep the original bytes. Telegram downloads support files up to 20 MB.\nFile buttons download referenced project files.",
         this.menuKeyboard(),
       );
       return;
     }
     const plan = command === "/plan";
     if (plan) text = text.replace(/^\S+\s*/, "").trim();
-    if (!text.trim()) {
+    if (!text.trim() && !attachments.length) {
       if (plan)
         throw new BadRequestException("Use /plan followed by your task.");
       return;
@@ -666,6 +743,50 @@ export class TelegramBotService {
       actor,
       state.projectId,
     );
+    const send = (files: IncomingAttachment[]) =>
+      this.sendTask(
+        actor,
+        chatId,
+        state,
+        project,
+        directory,
+        text,
+        updateId,
+        plan,
+        files,
+      );
+    if (attachments.length) {
+      requirePermissions(
+        actor,
+        ...(state.sessionId
+          ? [P.SESSIONS_MANAGE]
+          : [P.TASKS_CREATE, P.SESSIONS_CREATE]),
+      );
+      await withAttachmentTemp(async (temporary) => {
+        const files: IncomingAttachment[] = [];
+        for (const attachment of attachments)
+          files.push(
+            await this.telegram.downloadSessionAttachment(
+              temporary,
+              attachment,
+            ),
+          );
+        await send(files);
+      });
+    } else await send([]);
+  }
+
+  private async sendTask(
+    actor: AuthenticatedUser,
+    chatId: bigint,
+    state: TelegramConversation,
+    project: { id: string; name: string },
+    directory: string,
+    text: string,
+    updateId: number,
+    plan: boolean,
+    attachments: IncomingAttachment[],
+  ) {
     if (state.sessionId) {
       requirePermissions(actor, P.SESSIONS_MANAGE);
       const binding = await this.binding(actor.id, chatId, state.sessionId);
@@ -686,6 +807,7 @@ export class TelegramBotService {
           text,
           telegramTurnRequestId(actor.id, chatId, updateId),
           chatId,
+          attachments,
         );
         await this.telegram.sendMessage(
           chatId,
@@ -704,9 +826,12 @@ export class TelegramBotService {
         text,
         telegramTurnRequestId(actor.id, chatId, updateId),
       ] as const;
-      const accepted = plan
-        ? await this.sessions.acceptTelegramTurn(...followUp, false, "plan")
-        : await this.sessions.acceptTelegramTurn(...followUp);
+      const accepted = await this.sessions.acceptTelegramTurn(
+        ...followUp,
+        false,
+        plan ? "plan" : undefined,
+        attachments,
+      );
       await this.telegram.sendMessage(
         chatId,
         `Follow-up accepted · ${accepted.status}\nProject: ${project.name}\nSession: ${session.id}\nTurn: ${accepted.turnId}\nAcceptance is not completion. Updates will arrive here; check Status if delivery is delayed.`,
@@ -724,7 +849,10 @@ export class TelegramBotService {
           workspaceId: actor.workspaceId,
           creatorId: actor.id,
           managerId: actor.id,
-          title: text.slice(0, 100),
+          title: (text.trim() || attachments[0]?.name || "Attachment").slice(
+            0,
+            100,
+          ),
           description: text,
         },
       });
@@ -763,7 +891,8 @@ export class TelegramBotService {
         text,
         telegramTurnRequestId(actor.id, chatId, updateId),
         true,
-        ...(plan ? (["plan"] as const) : []),
+        plan ? "plan" : undefined,
+        attachments,
       );
       await this.telegram.sendMessage(
         chatId,

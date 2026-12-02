@@ -64,12 +64,19 @@ import { AuthenticatedUser } from "../auth/auth.types";
 import { SessionListQueryDto } from "./session-list.dto";
 import { listSessions } from "./session-list";
 import {
-  availablePermissionModes,
-  permissionSandbox,
+  availableSandboxModes,
+  PERMISSION_MODES,
+  resolveSessionSandbox,
   storedPermissionMode,
   type SessionSandbox,
 } from "./session-permissions";
 import { modelDisplayName, sessionModelChanges } from "./session-model-history";
+import {
+  attachmentPrompt,
+  nativeAttachmentImages,
+  WorkspaceAttachments,
+  type IncomingAttachment,
+} from "./session-attachments";
 
 type TurnSelection = Pick<
   RequestFollowUpDto,
@@ -77,6 +84,7 @@ type TurnSelection = Pick<
   | "model"
   | "reasoningEffort"
   | "permissionMode"
+  | "sandbox"
   | "expectedSandbox"
 >;
 
@@ -257,7 +265,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         ...result,
         capabilities: {
           canStartSession: !!taskId && result.valid,
-          availablePermissionModes: availablePermissionModes(),
+          availablePermissionModes: PERMISSION_MODES,
+          availableSandboxModes: availableSandboxModes(),
           requiresAssignedTask: !taskId,
         },
       };
@@ -315,12 +324,27 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  async create(actorId: string, dto: CreateSessionDto, start = true) {
+  async create(
+    actorId: string,
+    dto: CreateSessionDto,
+    start = true,
+    attachments?: IncomingAttachment[],
+  ) {
     const { creationReceipt: _creationReceipt, ...result } =
-      await this.acceptCreation(actorId, dto, start);
+      await this.acceptCreation(
+        actorId,
+        dto,
+        start,
+        undefined,
+        new WorkspaceAttachments(attachments),
+      );
     return result;
   }
-  async submitCreation(actor: AuthenticatedUser, dto: KeyedCreateSessionDto) {
+  async submitCreation(
+    actor: AuthenticatedUser,
+    dto: KeyedCreateSessionDto,
+    attachments?: IncomingAttachment[],
+  ) {
     if (actor.type !== undefined && actor.type !== "access")
       throw new ForbiddenException("Human session creation required");
     if (
@@ -361,14 +385,26 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         ? {}
         : { reasoningEffort: dto.reasoningEffort }),
     };
+    const files = new WorkspaceAttachments(attachments);
     const inputHash = createHash("sha256")
-      .update(JSON.stringify(normalized))
+      .update(
+        JSON.stringify({
+          ...normalized,
+          ...(files.fingerprint ? { attachments: files.fingerprint } : {}),
+        }),
+      )
       .digest("hex");
-    const result = await this.acceptCreation(actor.id, normalized, true, {
-      requestId,
-      inputHash,
-      workspaceId: actor.workspaceId,
-    });
+    const result = await this.acceptCreation(
+      actor.id,
+      normalized,
+      true,
+      {
+        requestId,
+        inputHash,
+        workspaceId: actor.workspaceId,
+      },
+      files,
+    );
     return result.creationReceipt!;
   }
   private creationReceipt(session: {
@@ -419,6 +455,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     dto: CreateSessionDto,
     start: boolean,
     creation?: { requestId: string; inputHash: string; workspaceId: string },
+    files = new WorkspaceAttachments(),
   ) {
     validateGoalObjective(dto.mode, dto.prompt);
     const explicitSelection =
@@ -431,155 +468,175 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             dto.reasoningEffort,
           )
         : null;
-    const accepted = await this.transaction(async (tx) => {
-      await tx.$queryRaw`SELECT w.id FROM "Workspace" w JOIN "Task" t ON t."workspaceId" = w.id WHERE t.id = ${dto.taskId} FOR UPDATE OF w`;
-      await tx.$queryRaw`SELECT id FROM "Task" WHERE id = ${dto.taskId} FOR UPDATE`;
-      const now = await this.databaseNow(tx);
-      const task = await tx.task.findUnique({ where: { id: dto.taskId } });
-      if (!task) throw new NotFoundException("Task not found");
-      const actor = await tx.user.findUnique({
-        where: { id: actorId },
-        select: {
-          workspaceId: true,
-          status: true,
-          roleAssignments: {
-            select: {
-              role: {
-                select: { permissions: { select: { permissionKey: true } } },
+    const accepted = await this.transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT w.id FROM "Workspace" w JOIN "Task" t ON t."workspaceId" = w.id WHERE t.id = ${dto.taskId} FOR UPDATE OF w`;
+        await tx.$queryRaw`SELECT id FROM "Task" WHERE id = ${dto.taskId} FOR UPDATE`;
+        const now = await this.databaseNow(tx);
+        const task = await tx.task.findUnique({ where: { id: dto.taskId } });
+        if (!task) throw new NotFoundException("Task not found");
+        const actor = await tx.user.findUnique({
+          where: { id: actorId },
+          select: {
+            workspaceId: true,
+            status: true,
+            roleAssignments: {
+              select: {
+                role: {
+                  select: { permissions: { select: { permissionKey: true } } },
+                },
               },
             },
           },
-        },
-      });
-      if (
-        !actor ||
-        actor.status !== "OPEN" ||
-        actor.workspaceId !== task.workspaceId ||
-        (creation && actor.workspaceId !== creation.workspaceId)
-      )
-        throw new NotFoundException("Task not found");
-      if (task.managerId !== actorId)
-        throw new ForbiddenException(
-          "Only the assigned manager may start a session",
-        );
-      if (
-        !actor.roleAssignments.some((a) =>
-          a.role.permissions.some((p) => p.permissionKey === "sessions.create"),
+        });
+        if (
+          !actor ||
+          actor.status !== "OPEN" ||
+          actor.workspaceId !== task.workspaceId ||
+          (creation && actor.workspaceId !== creation.workspaceId)
         )
-      )
-        throw new ForbiddenException("Session creation is no longer available");
-      if (creation) {
-        await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${"session-create:" + actorId + ":" + creation.requestId}, 0))`;
-        const prior = await tx.proboxAiSession.findUnique({
-          where: {
-            creatorId_creationRequestId: {
-              creatorId: actorId,
-              creationRequestId: creation.requestId,
+          throw new NotFoundException("Task not found");
+        if (task.managerId !== actorId)
+          throw new ForbiddenException(
+            "Only the assigned manager may start a session",
+          );
+        if (
+          !actor.roleAssignments.some((a) =>
+            a.role.permissions.some(
+              (p) => p.permissionKey === "sessions.create",
+            ),
+          )
+        )
+          throw new ForbiddenException(
+            "Session creation is no longer available",
+          );
+        if (creation) {
+          await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${"session-create:" + actorId + ":" + creation.requestId}, 0))`;
+          const prior = await tx.proboxAiSession.findUnique({
+            where: {
+              creatorId_creationRequestId: {
+                creatorId: actorId,
+                creationRequestId: creation.requestId,
+              },
             },
+          });
+          if (prior) {
+            if (
+              prior.creationInputHash !== creation.inputHash ||
+              prior.workspaceId !== actor.workspaceId ||
+              prior.taskId !== task.id
+            )
+              throw new ConflictException(
+                "Creation intent already has different input",
+              );
+            return { session: prior, turn: null, created: false };
+          }
+        }
+        const sandbox = resolveSessionSandbox(dto.sandbox, dto.permissionMode);
+        const selection =
+          explicitSelection ??
+          ([dto.providerId, dto.model, dto.reasoningEffort].some(
+            (value) => value !== undefined,
+          )
+            ? this.modelCatalog.resolve(
+                dto.providerId,
+                dto.model,
+                dto.reasoningEffort,
+              )
+            : await personalSessionSelection(tx, this.modelCatalog, actorId));
+        const cwd = this.requireValidDirectory(
+          await this.executionValidation(
+            tx,
+            actorId,
+            dto.taskId,
+            dto.projectId,
+            dto.cwd,
+            sandbox,
+          ),
+        );
+        const sessionId = randomUUID(),
+          initialTurnId = start ? randomUUID() : null;
+        const protectedInput = start
+          ? protectSessionPrompt(
+              dto.prompt,
+              sessionId,
+              initialTurnId!,
+              !!creation,
+            )
+          : null;
+        const attachmentPaths = start ? await files.save(cwd) : [];
+        validateGoalObjective(
+          dto.mode,
+          attachmentPrompt(dto.prompt, attachmentPaths),
+        );
+        const session = await tx.proboxAiSession.create({
+          data: {
+            id: sessionId,
+            ...(creation
+              ? {
+                  creationRequestId: creation.requestId,
+                  creationInputHash: creation.inputHash,
+                  creationInitialTurnId: initialTurnId,
+                  creationAcceptedAt: now,
+                }
+              : {}),
+            runtimeProvenance: await sessionRuntimeProvenance(tx),
+            workspaceId: task.workspaceId,
+            taskId: task.id,
+            creatorId: actorId,
+            cwd,
+            selectedProjectId: dto.projectId ?? null,
+            sandbox,
+            permissionMode: dto.permissionMode,
+            ...sessionModelFields(selection),
+            status:
+              start && !creation ? SessionStatus.RUNNING : SessionStatus.QUEUED,
+            startedAt: start && !creation ? now : null,
+            runOwner: start && !creation ? this.owner : null,
+            runLeaseExpiresAt:
+              start && !creation ? new Date(now.getTime() + 60000) : null,
+            stopConfirmation: "NOT_STARTED",
           },
         });
-        if (prior) {
-          if (
-            prior.creationInputHash !== creation.inputHash ||
-            prior.workspaceId !== actor.workspaceId ||
-            prior.taskId !== task.id
-          )
-            throw new ConflictException(
-              "Creation intent already has different input",
-            );
-          return { session: prior, turn: null, created: false };
-        }
-      }
-      const sandbox = permissionSandbox(dto.permissionMode, dto.sandbox);
-      const selection =
-        explicitSelection ??
-        ([dto.providerId, dto.model, dto.reasoningEffort].some(
-          (value) => value !== undefined,
-        )
-          ? this.modelCatalog.resolve(
-              dto.providerId,
-              dto.model,
-              dto.reasoningEffort,
-            )
-          : await personalSessionSelection(tx, this.modelCatalog, actorId));
-      const cwd = this.requireValidDirectory(
-        await this.executionValidation(
-          tx,
-          actorId,
-          dto.taskId,
-          dto.projectId,
-          dto.cwd,
-          sandbox,
-        ),
-      );
-      const sessionId = randomUUID(),
-        initialTurnId = start ? randomUUID() : null;
-      const protectedInput = start
-        ? protectSessionPrompt(
-            dto.prompt,
-            sessionId,
-            initialTurnId!,
-            !!creation,
-          )
-        : null;
-      const session = await tx.proboxAiSession.create({
-        data: {
-          id: sessionId,
-          ...(creation
-            ? {
-                creationRequestId: creation.requestId,
-                creationInputHash: creation.inputHash,
-                creationInitialTurnId: initialTurnId,
-                creationAcceptedAt: now,
-              }
-            : {}),
-          runtimeProvenance: await sessionRuntimeProvenance(tx),
-          workspaceId: task.workspaceId,
-          taskId: task.id,
-          creatorId: actorId,
-          cwd,
-          selectedProjectId: dto.projectId ?? null,
-          sandbox,
-          permissionMode: dto.permissionMode,
-          ...sessionModelFields(selection),
-          status:
-            start && !creation ? SessionStatus.RUNNING : SessionStatus.QUEUED,
-          startedAt: start && !creation ? now : null,
-          runOwner: start && !creation ? this.owner : null,
-          runLeaseExpiresAt:
-            start && !creation ? new Date(now.getTime() + 60000) : null,
-          stopConfirmation: "NOT_STARTED",
-        },
-      });
-      const turn = start
-        ? await tx.proboxAiTurn.create({
-            data: {
-              id: initialTurnId!,
-              sessionId: session.id,
-              ...protectedInput!,
-              status: TurnStatus.QUEUED,
-              requestedById: actorId,
-              executionPermission: "sessions.create",
-            },
-          })
-        : null;
-      await tx.task.update({
-        where: { id: task.id },
-        data: { status: TaskStatus.RUNNING },
-      });
-      if (turn && (dto.mode === "plan" || dto.mode === "goal"))
-        await appendSessionEvent(tx, session.id, turn.id, "session.turn-mode", {
-          mode: dto.mode,
+        const turn = start
+          ? await tx.proboxAiTurn.create({
+              data: {
+                id: initialTurnId!,
+                sessionId: session.id,
+                ...protectedInput!,
+                ...(attachmentPaths.length ? { attachmentPaths } : {}),
+                status: TurnStatus.QUEUED,
+                requestedById: actorId,
+                executionPermission: "sessions.create",
+              },
+            })
+          : null;
+        await tx.task.update({
+          where: { id: task.id },
+          data: { status: TaskStatus.RUNNING },
         });
-      await this.stateEvent(tx, session.id, turn?.id ?? null);
-      return {
-        session: await tx.proboxAiSession.findUniqueOrThrow({
-          where: { id: session.id },
-        }),
-        turn,
-        created: true,
-      };
-    }, creation?.requestId);
+        if (turn && (dto.mode === "plan" || dto.mode === "goal"))
+          await appendSessionEvent(
+            tx,
+            session.id,
+            turn.id,
+            "session.turn-mode",
+            {
+              mode: dto.mode,
+            },
+          );
+        await this.stateEvent(tx, session.id, turn?.id ?? null);
+        return {
+          session: await tx.proboxAiSession.findUniqueOrThrow({
+            where: { id: session.id },
+          }),
+          turn,
+          created: true,
+        };
+      },
+      creation?.requestId,
+      files,
+    );
     if (creation && accepted.created) this.scheduleCreationDispatch();
     else if (!creation && accepted.turn)
       this.launchAccepted(accepted.session.id, accepted.turn.id);
@@ -781,6 +838,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     requestId: string,
     mode?: SessionTurnMode,
     selection?: TurnSelection,
+    attachments?: IncomingAttachment[],
   ) {
     const accepted = await this.acceptTurn(
       sessionId,
@@ -790,6 +848,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       undefined,
       mode,
       selection,
+      attachments,
     );
     if (accepted.created) this.launchAccepted(sessionId, accepted.turn.id);
     return acceptanceResponse(accepted.turn);
@@ -803,6 +862,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     requestId: string,
     initial = false,
     mode?: SessionTurnMode,
+    attachments?: IncomingAttachment[],
   ) {
     const accepted = await this.acceptTurn(
       sessionId,
@@ -811,6 +871,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       requestId,
       { chatId, initial },
       mode,
+      undefined,
+      attachments,
     );
     if (accepted.created) this.launchAccepted(sessionId, accepted.turn.id);
     return acceptanceResponse(accepted.turn);
@@ -841,6 +903,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     telegram?: { chatId: bigint; initial: boolean },
     mode?: SessionTurnMode,
     selection: TurnSelection = {},
+    attachments?: IncomingAttachment[],
   ) {
     if (
       !actorId ||
@@ -854,23 +917,25 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     validateGoalObjective(mode, prompt);
     requestId = requestId.toLowerCase();
     const customMode = mode === "plan" || mode === "goal";
+    const files = new WorkspaceAttachments(attachments);
     const {
       providerId,
       model,
       reasoningEffort,
       permissionMode,
+      sandbox,
       expectedSandbox,
     } = selection;
     const hasSelection =
       providerId !== undefined ||
       model !== undefined ||
       reasoningEffort !== undefined;
-    const hash = createHash("sha256");
-    if (
-      hasSelection ||
+    const hasPermissionSelection =
       permissionMode !== undefined ||
-      expectedSandbox !== undefined
-    ) {
+      sandbox !== undefined ||
+      expectedSandbox !== undefined;
+    const hash = createHash("sha256");
+    if (hasSelection || hasPermissionSelection || files.fingerprint) {
       // Legacy keys hash UTF-8 text. This prefix cannot occur in a UTF-8 prompt.
       hash
         .update(Buffer.from([0xff]))
@@ -883,243 +948,290 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             reasoningEffort,
             ...(permissionMode === undefined ? [] : [permissionMode]),
             ...(expectedSandbox === undefined ? [] : [{ expectedSandbox }]),
+            ...(sandbox === undefined ? [] : [{ sandbox }]),
+            ...(files.fingerprint ? [{ attachments: files.fingerprint }] : []),
           ]),
         );
     } else {
       hash.update(customMode ? JSON.stringify({ mode, prompt }) : prompt);
     }
     const inputHash = hash.digest("hex");
-    return this.transaction(async (tx) => {
-      await this.lockRun(tx, sessionId);
-      const now = await this.databaseNow(tx);
-      const session = await tx.proboxAiSession.findUnique({
-        where: { id: sessionId },
-        include: { task: true },
-      });
-      if (!session) throw new NotFoundException("Session not found");
-      if (actorId) {
-        const actor = await tx.user.findUnique({
-          where: { id: actorId },
-          select: {
-            workspaceId: true,
-            status: true,
-            roleAssignments: {
-              select: {
-                role: {
-                  select: { permissions: { select: { permissionKey: true } } },
+    return this.transaction(
+      async (tx) => {
+        await this.lockRun(tx, sessionId);
+        const now = await this.databaseNow(tx);
+        const session = await tx.proboxAiSession.findUnique({
+          where: { id: sessionId },
+          include: { task: true },
+        });
+        if (!session) throw new NotFoundException("Session not found");
+        if (actorId) {
+          const actor = await tx.user.findUnique({
+            where: { id: actorId },
+            select: {
+              workspaceId: true,
+              status: true,
+              roleAssignments: {
+                select: {
+                  role: {
+                    select: {
+                      permissions: { select: { permissionKey: true } },
+                    },
+                  },
                 },
               },
             },
-          },
-        });
-        if (
-          !actor ||
-          actor.status !== "OPEN" ||
-          actor.workspaceId !== session.workspaceId ||
-          session.task.workspaceId !== actor.workspaceId
-        )
-          throw new NotFoundException("Session not found");
-        if (session.task.managerId !== actorId)
-          throw new ForbiddenException(
-            "Only the assigned manager may access this session",
-          );
-        if (
-          !actor.roleAssignments.some((a) =>
-            a.role.permissions.some(
-              (p) =>
-                p.permissionKey ===
-                (telegram?.initial ? "sessions.create" : "sessions.manage"),
-            ),
-          )
-        )
-          throw new ForbiddenException(
-            "Session management is no longer available",
-          );
-      }
-      if (telegram) {
-        const binding = await tx.telegramSession.findFirst({
-          where: { sessionId, userId: actorId, chatId: telegram.chatId },
-        });
-        if (!binding) throw new NotFoundException("Telegram session not found");
-      }
-      if (requestId) {
-        const prior = await tx.proboxAiTurn.findUnique({
-          where: { sessionId_requestId: { sessionId, requestId } },
-        });
-        if (prior) {
+          });
           if (
-            (prior.inputHash
-              ? prior.inputHash !== inputHash
-              : prior.prompt !== prompt ||
-                customMode ||
-                hasSelection ||
-                permissionMode !== undefined ||
-                expectedSandbox !== undefined) ||
-            prior.requestedById !== actorId
+            !actor ||
+            actor.status !== "OPEN" ||
+            actor.workspaceId !== session.workspaceId ||
+            session.task.workspaceId !== actor.workspaceId
           )
-            throw new ConflictException(
-              "Request ID is already bound to another submission",
+            throw new NotFoundException("Session not found");
+          if (session.task.managerId !== actorId)
+            throw new ForbiddenException(
+              "Only the assigned manager may access this session",
             );
-          return { turn: prior, created: false };
+          if (
+            !actor.roleAssignments.some((a) =>
+              a.role.permissions.some(
+                (p) =>
+                  p.permissionKey ===
+                  (telegram?.initial ? "sessions.create" : "sessions.manage"),
+              ),
+            )
+          )
+            throw new ForbiddenException(
+              "Session management is no longer available",
+            );
         }
-      }
-      if (
-        pluginProfileMismatch(
-          session.pluginProfile,
-          session.selectedProjectId,
-          actorId,
-        )
-      ) {
-        throw new ForbiddenException({
-          statusCode: 403,
-          error: "Forbidden",
-          code: "PLUGIN_PROFILE_MISMATCH",
-          message: "Session belongs to another plugin profile",
-        });
-      }
-      await this.assertNotArchivedExecution(
-        tx,
-        actorId,
-        session.cwd,
-        session.selectedProjectId ?? undefined,
-      );
-      const previous = {
-        providerId: session.providerId,
-        model: session.effectiveModel ?? session.model,
-        reasoningEffort: session.effectiveReasoningEffort,
-      };
-      const providerChanged =
-        providerId !== undefined && providerId !== previous.providerId;
-      const reuseModel = model === undefined && !providerChanged;
-      if (expectedSandbox !== undefined && session.sandbox !== expectedSandbox)
-        throw new ConflictException(
-          "Session sandbox changed before this turn was accepted",
-        );
-      const nextPermission =
-        permissionMode ?? storedPermissionMode(session.permissionMode);
-      const sandbox = nextPermission
-        ? permissionSandbox(nextPermission)
-        : permissionSandbox(undefined, session.sandbox as SessionSandbox);
-      const next = this.modelCatalog.resolve(
-        reuseModel ? previous.providerId : providerId,
-        reuseModel ? (previous.model ?? undefined) : model,
-        reasoningEffort ??
-          (reuseModel ? (previous.reasoningEffort ?? undefined) : undefined),
-        previous.providerId,
-      );
-      if (session.stopConfirmation === "STOP_UNCONFIRMED")
-        throw new ConflictException(
-          "Previous process stop is unconfirmed; new work is blocked pending trusted reconciliation",
-        );
-      if (
-        telegram?.initial &&
-        (session.status !== "QUEUED" ||
-          (await tx.proboxAiTurn.count({ where: { sessionId } })))
-      )
-        throw new ConflictException("Initial turn has already been accepted");
-      if (
-        !["QUEUED", "COMPLETED", "FAILED", "PAUSED", "INTERRUPTED"].includes(
-          session.status,
-        ) ||
-        (session.status === "QUEUED" &&
-          (await tx.proboxAiTurn.findFirst({
-            where: { sessionId, status: { in: ["QUEUED", "RUNNING"] } },
-            select: { id: true },
-          })))
-      )
-        throw new ConflictException("A session can have one active turn");
-      await tx.proboxAiSession.update({
-        where: { id: sessionId },
-        data: {
-          status: SessionStatus.RUNNING,
-          ...(hasSelection ? sessionModelFields(next) : {}),
-          ...(permissionMode ? { permissionMode, sandbox } : {}),
-          endedAt: null,
-          startedAt: session.startedAt ?? now,
-          runOwner: this.owner,
-          runLeaseExpiresAt: new Date(now.getTime() + 60000),
-          stopConfirmation: "NOT_STARTED",
-          recoveryReason: null,
-          interruptRequestedAt: null,
-          interruptTurnId: null,
-          interruptSignalAcceptedAt: null,
-          runnerExitedAt: null,
-        },
-      });
-      const turnId = randomUUID();
-      if (
-        hasSelection &&
-        (previous.providerId !== next.providerId ||
-          previous.model !== next.effectiveModel ||
-          previous.reasoningEffort !== next.effectiveReasoningEffort)
-      ) {
-        await appendSessionEvent(
-          tx,
-          sessionId,
-          null,
-          "session.model-selection",
-          {
-            acceptedTurnId: turnId,
-            previous: {
-              ...previous,
-              displayName: modelDisplayName(
-                session.catalogSnapshot,
-                previous.model,
-              ),
-            },
-            effective: {
-              providerId: next.providerId,
-              model: next.effectiveModel,
-              displayName: modelDisplayName(
-                next.catalogSnapshot,
-                next.effectiveModel,
-              ),
-              reasoningEffort: next.effectiveReasoningEffort,
-            },
+        if (telegram) {
+          const binding = await tx.telegramSession.findFirst({
+            where: { sessionId, userId: actorId, chatId: telegram.chatId },
+          });
+          if (!binding)
+            throw new NotFoundException("Telegram session not found");
+        }
+        if (requestId) {
+          const prior = await tx.proboxAiTurn.findUnique({
+            where: { sessionId_requestId: { sessionId, requestId } },
+          });
+          if (prior) {
+            if (
+              (prior.inputHash
+                ? prior.inputHash !== inputHash
+                : prior.prompt !== prompt ||
+                  customMode ||
+                  hasSelection ||
+                  hasPermissionSelection ||
+                  files.fingerprint) ||
+              prior.requestedById !== actorId
+            )
+              throw new ConflictException(
+                "Request ID is already bound to another submission",
+              );
+            return { turn: prior, created: false };
+          }
+        }
+        if (
+          pluginProfileMismatch(
+            session.pluginProfile,
+            session.selectedProjectId,
             actorId,
-          },
+          )
+        ) {
+          throw new ForbiddenException({
+            statusCode: 403,
+            error: "Forbidden",
+            code: "PLUGIN_PROFILE_MISMATCH",
+            message: "Session belongs to another plugin profile",
+          });
+        }
+        await this.assertNotArchivedExecution(
+          tx,
+          actorId,
+          session.cwd,
+          session.selectedProjectId ?? undefined,
         );
-      }
-      const turn = await tx.proboxAiTurn.create({
-        data: {
-          id: turnId,
-          sessionId,
-          ...protectSessionPrompt(prompt, sessionId, turnId),
-          inputHash,
-          requestId,
-          requestedById: actorId,
-          executionPermission: telegram?.initial
-            ? "sessions.create"
-            : "sessions.manage",
-          status: TurnStatus.QUEUED,
-          durableDispatch: !telegram,
-        },
-      });
-      await tx.task.update({
-        where: { id: session.taskId },
-        data: { status: TaskStatus.RUNNING },
-      });
-      if (telegram)
-        await tx.telegramSession.update({
-          where: { sessionId },
-          data: { finished: false },
+        const previous = {
+          providerId: session.providerId,
+          model: session.effectiveModel ?? session.model,
+          reasoningEffort: session.effectiveReasoningEffort,
+        };
+        const providerChanged =
+          providerId !== undefined && providerId !== previous.providerId;
+        const reuseModel = model === undefined && !providerChanged;
+        if (
+          expectedSandbox !== undefined &&
+          session.sandbox !== expectedSandbox
+        )
+          throw new ConflictException(
+            "Session sandbox changed before this turn was accepted",
+          );
+        const nextSandbox = resolveSessionSandbox(
+          sandbox ?? (session.sandbox as SessionSandbox),
+        );
+        const next = this.modelCatalog.resolve(
+          reuseModel ? previous.providerId : providerId,
+          reuseModel ? (previous.model ?? undefined) : model,
+          reasoningEffort ??
+            (reuseModel ? (previous.reasoningEffort ?? undefined) : undefined),
+          previous.providerId,
+        );
+        if (session.stopConfirmation === "STOP_UNCONFIRMED")
+          throw new ConflictException(
+            "Previous process stop is unconfirmed; new work is blocked pending trusted reconciliation",
+          );
+        if (
+          telegram?.initial &&
+          (session.status !== "QUEUED" ||
+            (await tx.proboxAiTurn.count({ where: { sessionId } })))
+        )
+          throw new ConflictException("Initial turn has already been accepted");
+        if (
+          !["QUEUED", "COMPLETED", "FAILED", "PAUSED", "INTERRUPTED"].includes(
+            session.status,
+          ) ||
+          (session.status === "QUEUED" &&
+            (await tx.proboxAiTurn.findFirst({
+              where: { sessionId, status: { in: ["QUEUED", "RUNNING"] } },
+              select: { id: true },
+            })))
+        )
+          throw new ConflictException("A session can have one active turn");
+        if (files.fingerprint) {
+          const directory = await this.launchDirectory(
+            tx,
+            actorId,
+            session.taskId,
+            session.selectedProjectId ?? undefined,
+            session.cwd,
+            nextSandbox,
+            telegram?.initial ? "sessions.create" : "sessions.manage",
+          );
+          if (!directory.valid || directory.normalizedPath !== session.cwd)
+            throw new BadRequestException(
+              "The session working directory is unavailable",
+            );
+        }
+        const attachmentPaths = await files.save(session.cwd);
+        validateGoalObjective(mode, attachmentPrompt(prompt, attachmentPaths));
+        await tx.proboxAiSession.update({
+          where: { id: sessionId },
+          data: {
+            status: SessionStatus.RUNNING,
+            ...(hasSelection ? sessionModelFields(next) : {}),
+            ...(permissionMode === undefined ? {} : { permissionMode }),
+            ...(sandbox === undefined ? {} : { sandbox: nextSandbox }),
+            endedAt: null,
+            startedAt: session.startedAt ?? now,
+            runOwner: this.owner,
+            runLeaseExpiresAt: new Date(now.getTime() + 60000),
+            stopConfirmation: "NOT_STARTED",
+            recoveryReason: null,
+            interruptRequestedAt: null,
+            interruptTurnId: null,
+            interruptSignalAcceptedAt: null,
+            runnerExitedAt: null,
+          },
         });
-      if (customMode)
-        await appendSessionEvent(tx, sessionId, turn.id, "session.turn-mode", {
-          mode,
+        const turnId = randomUUID();
+        if (
+          hasSelection &&
+          (previous.providerId !== next.providerId ||
+            previous.model !== next.effectiveModel ||
+            previous.reasoningEffort !== next.effectiveReasoningEffort)
+        ) {
+          await appendSessionEvent(
+            tx,
+            sessionId,
+            null,
+            "session.model-selection",
+            {
+              acceptedTurnId: turnId,
+              previous: {
+                ...previous,
+                displayName: modelDisplayName(
+                  session.catalogSnapshot,
+                  previous.model,
+                ),
+              },
+              effective: {
+                providerId: next.providerId,
+                model: next.effectiveModel,
+                displayName: modelDisplayName(
+                  next.catalogSnapshot,
+                  next.effectiveModel,
+                ),
+                reasoningEffort: next.effectiveReasoningEffort,
+              },
+              actorId,
+            },
+          );
+        }
+        const turn = await tx.proboxAiTurn.create({
+          data: {
+            id: turnId,
+            sessionId,
+            ...protectSessionPrompt(prompt, sessionId, turnId),
+            ...(attachmentPaths.length ? { attachmentPaths } : {}),
+            inputHash,
+            requestId,
+            requestedById: actorId,
+            executionPermission: telegram?.initial
+              ? "sessions.create"
+              : "sessions.manage",
+            status: TurnStatus.QUEUED,
+            durableDispatch: !telegram,
+          },
         });
-      await this.stateEvent(tx, sessionId, turn.id);
-      return { turn, created: true };
-    }, requestId);
+        await tx.task.update({
+          where: { id: session.taskId },
+          data: { status: TaskStatus.RUNNING },
+        });
+        if (telegram)
+          await tx.telegramSession.update({
+            where: { sessionId },
+            data: { finished: false },
+          });
+        if (customMode)
+          await appendSessionEvent(
+            tx,
+            sessionId,
+            turn.id,
+            "session.turn-mode",
+            {
+              mode,
+            },
+          );
+        await this.stateEvent(tx, sessionId, turn.id);
+        return { turn, created: true };
+      },
+      requestId,
+      files,
+    );
   }
 
   private async transaction<T>(
     fn: (tx: Prisma.TransactionClient) => Promise<T>,
     requestId?: string,
+    files?: WorkspaceAttachments,
   ) {
+    let awaitingCommit = false;
     try {
-      return await this.prisma.$transaction(fn);
+      if (!files?.fingerprint) return await this.prisma.$transaction(fn);
+      return await this.prisma.$transaction(
+        async (tx) => {
+          const result = await fn(tx);
+          awaitingCommit = true;
+          return result;
+        },
+        { timeout: 60_000 },
+      );
     } catch (error) {
+      // The files may already belong to a committed turn if its reply was lost.
+      if (!awaitingCommit) await files?.discard();
       if (error instanceof HttpException) throw error;
       // Commit acknowledgement can be lost: never suggest a fresh submission ID.
       throw new ServiceUnavailableException(
@@ -1254,6 +1366,9 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           sandbox: session.sandbox as
             "read-only" | "workspace-write" | "danger-full-access",
           prompt: executionPrompt,
+          ...(turn.attachmentPaths?.length
+            ? { attachmentPaths: turn.attachmentPaths }
+            : {}),
           archiveToDatabase: !!session.creationRequestId,
           permissionMode: storedPermissionMode(session.permissionMode),
           model: session.effectiveModel ?? session.model ?? undefined,
@@ -1493,49 +1608,79 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     actorId: string,
     sessionId: string,
     turnId: string,
-    action: (connection: AppServerSession) => T,
+    action: (
+      connection: AppServerSession,
+      paths: string[],
+      images: string[],
+    ) => T,
     chatId?: bigint,
     readOnly = false,
+    files?: WorkspaceAttachments,
   ): Promise<Awaited<T>> {
     // Dispatch under the same lease and authority fence as interruption. Await
     // replies outside it: the event preceding a reply may need this row lock.
-    const dispatched = await this.transaction(async (tx) => {
-      await this.lockRun(tx, sessionId);
-      const session = await this.assertManager(
-        actorId,
-        sessionId,
-        readOnly ? "sessions.read" : "sessions.manage",
-        tx,
-      );
-      if (
-        chatId !== undefined &&
-        !(await tx.telegramSession.findFirst({
-          where: { sessionId, userId: actorId, chatId },
-          select: { sessionId: true },
-        }))
-      )
-        throw new NotFoundException("Telegram session not found");
-      const turn = await tx.proboxAiTurn.findUnique({ where: { id: turnId } });
-      const now = await this.databaseNow(tx);
-      if (
-        !turn ||
-        turn.sessionId !== sessionId ||
-        turn.status !== "RUNNING" ||
-        session.runOwner !== this.owner ||
-        !session.runLeaseExpiresAt ||
-        session.runLeaseExpiresAt <= now ||
-        session.interruptRequestedAt
-      )
-        throw new ConflictException("The requested live turn is unavailable");
-      const connection = this.runner.connection?.(sessionId, turnId);
-      if (!connection)
-        throw new ConflictException("The requested live turn is unavailable");
-      const result = Promise.resolve(action(connection)).then(
-        (value) => ({ ok: true as const, value }),
-        () => ({ ok: false as const }),
-      );
-      return { result };
-    });
+    const dispatched = await this.transaction(
+      async (tx) => {
+        await this.lockRun(tx, sessionId);
+        const session = await this.assertManager(
+          actorId,
+          sessionId,
+          readOnly ? "sessions.read" : "sessions.manage",
+          tx,
+        );
+        if (
+          chatId !== undefined &&
+          !(await tx.telegramSession.findFirst({
+            where: { sessionId, userId: actorId, chatId },
+            select: { sessionId: true },
+          }))
+        )
+          throw new NotFoundException("Telegram session not found");
+        const turn = await tx.proboxAiTurn.findUnique({
+          where: { id: turnId },
+        });
+        const now = await this.databaseNow(tx);
+        if (
+          !turn ||
+          turn.sessionId !== sessionId ||
+          turn.status !== "RUNNING" ||
+          session.runOwner !== this.owner ||
+          !session.runLeaseExpiresAt ||
+          session.runLeaseExpiresAt <= now ||
+          session.interruptRequestedAt
+        )
+          throw new ConflictException("The requested live turn is unavailable");
+        const connection = this.runner.connection?.(sessionId, turnId);
+        if (!connection)
+          throw new ConflictException("The requested live turn is unavailable");
+        let paths: string[] = [];
+        let images: string[] = [];
+        if (files?.fingerprint) {
+          const directory = await this.launchDirectory(
+            tx,
+            actorId,
+            session.taskId,
+            session.selectedProjectId ?? undefined,
+            session.cwd,
+            session.sandbox,
+            "sessions.manage",
+          );
+          if (!directory.valid || directory.normalizedPath !== session.cwd)
+            throw new BadRequestException(
+              "The session working directory is unavailable",
+            );
+          paths = await files.save(session.cwd);
+          images = await nativeAttachmentImages(session.cwd, paths);
+        }
+        const result = Promise.resolve(action(connection, paths, images)).then(
+          (value) => ({ ok: true as const, value }),
+          () => ({ ok: false as const }),
+        );
+        return { result };
+      },
+      undefined,
+      files,
+    );
     const result = await dispatched.result;
     if (!result.ok)
       throw new ConflictException(
@@ -1544,27 +1689,47 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     return result.value;
   }
 
-  steer(
+  async steer(
     actorId: string,
     sessionId: string,
     turnId: string,
     text: string,
     requestId: string,
     chatId?: bigint,
+    attachments?: IncomingAttachment[],
   ) {
-    return this.live(
-      actorId,
-      sessionId,
-      turnId,
-      async (connection) => {
-        const reply = connection.steer(text, requestId);
-        if (!reply)
-          throw new ConflictException("The turn is not ready for steering");
-        await reply;
-        return { accepted: true, turnId };
-      },
-      chatId,
-    );
+    const files = new WorkspaceAttachments(attachments);
+    if (!text.length && !files.fingerprint)
+      throw new BadRequestException("Include a prompt or an attachment");
+    let dispatched = false;
+    try {
+      return await this.live(
+        actorId,
+        sessionId,
+        turnId,
+        async (connection, paths, images) => {
+          const reply = files.fingerprint
+            ? connection.steer(text, requestId, {
+                paths,
+                images,
+                fingerprint: files.fingerprint,
+                onDispatch: () => {
+                  dispatched = true;
+                },
+              })
+            : connection.steer(text, requestId);
+          if (!reply)
+            throw new ConflictException("The turn is not ready for steering");
+          await reply;
+          return { accepted: true, turnId };
+        },
+        chatId,
+        false,
+        files,
+      );
+    } finally {
+      if (!dispatched) await files.discard();
+    }
   }
 
   answer(

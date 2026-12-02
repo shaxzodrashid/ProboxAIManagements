@@ -20,6 +20,7 @@ import {
 import { SAFE_COMMAND_LABELS } from "./command-disclosure";
 import {
   PERMISSION_MODES,
+  SANDBOX_MODES,
   type SessionPermissionMode,
   type SessionSandbox,
 } from "./session-permissions";
@@ -30,7 +31,7 @@ class SessionPermissionInputDto {
   @ApiPropertyOptional({
     enum: [...PERMISSION_MODES],
     description:
-      "Codex permission preset. Approve for me and Full access require an independently isolated runner.",
+      "Codex approval mode. The session sandbox limits the filesystem access of every mode.",
   })
   @ValidateIf((_object, value) => value !== undefined)
   @IsIn(PERMISSION_MODES)
@@ -80,15 +81,15 @@ export class CreateSessionDto extends SessionPermissionInputDto {
   cwd?: string;
 
   @ApiPropertyOptional({
-    enum: ["read-only", "workspace-write", "danger-full-access"],
+    enum: [...SANDBOX_MODES],
     example: "workspace-write",
     description:
-      "Required when permissionMode is omitted. If both are sent, their sandbox policies must agree.",
+      "Session filesystem boundary. Required when permissionMode is omitted. An unrestricted sandbox requires an independently isolated runner.",
   })
   @ValidateIf(
     (input, value) => value !== undefined || input.permissionMode === undefined,
   )
-  @IsIn(["read-only", "workspace-write", "danger-full-access"])
+  @IsIn(SANDBOX_MODES)
   sandbox?: SessionSandbox;
 
   @ApiPropertyOptional({
@@ -196,6 +197,8 @@ export class ExecutionCapabilitiesDto {
   @ApiProperty() requiresAssignedTask!: boolean;
   @ApiProperty({ enum: [...PERMISSION_MODES], isArray: true })
   availablePermissionModes!: SessionPermissionMode[];
+  @ApiProperty({ enum: [...SANDBOX_MODES], isArray: true })
+  availableSandboxModes!: SessionSandbox[];
 }
 export class ProjectExecutionResponseDto extends DirectoryPreflightResponseDto {
   @ApiProperty({ type: ExecutionCapabilitiesDto })
@@ -215,12 +218,21 @@ export class CreateTurnDto extends SessionPermissionInputDto {
 
 export class RequestFollowUpDto extends CreateTurnDto {
   @ApiPropertyOptional({
-    enum: ["read-only", "workspace-write", "danger-full-access"],
+    enum: [...SANDBOX_MODES],
+    description:
+      "Sandbox for the next turn. Omission reuses the saved sandbox.",
+  })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsIn(SANDBOX_MODES)
+  sandbox?: SessionSandbox;
+
+  @ApiPropertyOptional({
+    enum: [...SANDBOX_MODES],
     description:
       "Reject if the previously observed sandbox changed before admission.",
   })
   @ValidateIf((_object, value) => value !== undefined)
-  @IsIn(["read-only", "workspace-write", "danger-full-access"])
+  @IsIn(SANDBOX_MODES)
   expectedSandbox?: SessionSandbox;
 
   @ApiPropertyOptional({
@@ -320,6 +332,8 @@ export class SessionResponseDto {
   permissionMode!: SessionPermissionMode | null;
   @ApiProperty({ enum: [...PERMISSION_MODES], isArray: true })
   availablePermissionModes!: SessionPermissionMode[];
+  @ApiProperty({ enum: [...SANDBOX_MODES], isArray: true })
+  availableSandboxModes!: SessionSandbox[];
   @ApiProperty({ nullable: true, example: "gpt-5.6-terra" })
   requestedModel!: string | null;
   @ApiProperty({ nullable: true, example: "gpt-5.6-terra" })
@@ -367,6 +381,7 @@ export class TurnResponseDto {
   @ApiProperty({ format: "uuid" }) sessionId!: string;
   @ApiProperty({ nullable: true }) codexTurnId!: string | null;
   @ApiProperty() prompt!: string;
+  @ApiPropertyOptional({ type: [String] }) attachmentNames?: string[];
   @ApiProperty({
     enum: ["QUEUED", "RUNNING", "COMPLETED", "FAILED", "INTERRUPTED"],
   })

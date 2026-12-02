@@ -317,7 +317,7 @@ describe("controlled handoff target restrictions", () => {
       );
     });
 
-    it("records confirmed models and applies the permission preset from each accepted request", async () => {
+    it("records confirmed models and accepts sandbox and approval changes independently", async () => {
       const originalIsolation = process.env.PROBOXAI_ISOLATED_RUNNER;
       try {
         process.env.PROBOXAI_ISOLATED_RUNNER = "false";
@@ -326,7 +326,8 @@ describe("controlled handoff target restrictions", () => {
           projectId: h.manifest.projectId,
           prompt: "Controlled initial run",
           model: "gpt-6-sol",
-          permissionMode: "ask-for-approval",
+          permissionMode: "full-access",
+          sandbox: "read-only",
         };
         await call(
           "POST",
@@ -338,7 +339,7 @@ describe("controlled handoff target restrictions", () => {
           "POST",
           "/sessions",
           { ...initial, sandbox: "danger-full-access" },
-          400,
+          409,
         );
         await call(
           "POST",
@@ -354,9 +355,14 @@ describe("controlled handoff target restrictions", () => {
         const { id } = await call("POST", "/sessions", initial, 201);
         const original = await completed(id);
         expect(original).toMatchObject({
-          permissionMode: "ask-for-approval",
-          sandbox: "workspace-write",
-          availablePermissionModes: ["ask-for-approval"],
+          permissionMode: "full-access",
+          sandbox: "read-only",
+          availablePermissionModes: [
+            "ask-for-approval",
+            "approve-for-me",
+            "full-access",
+          ],
+          availableSandboxModes: ["read-only", "workspace-write"],
           modelChanges: [],
         });
         const path = `/sessions/${id}/turns`;
@@ -366,31 +372,29 @@ describe("controlled handoff target restrictions", () => {
           model: "gpt-6-astra",
           permissionMode: "approve-for-me",
         };
-        await call("POST", path, followUp, 409);
         await call(
           "POST",
           path,
-          { ...followUp, permissionMode: "full-access" },
+          { ...followUp, sandbox: "danger-full-access" },
           409,
         );
         expect((await call("GET", `/sessions/${id}`)).modelChanges).toEqual([]);
-        process.env.PROBOXAI_ISOLATED_RUNNER = "true";
         await call(
           "POST",
           path,
-          { ...followUp, expectedSandbox: "read-only" },
+          { ...followUp, expectedSandbox: "workspace-write" },
           409,
         );
         const accepted = await call(
           "POST",
           path,
-          { ...followUp, expectedSandbox: "workspace-write" },
+          { ...followUp, expectedSandbox: "read-only" },
           202,
         );
         const replay = await call(
           "POST",
           path,
-          { ...followUp, expectedSandbox: "workspace-write" },
+          { ...followUp, expectedSandbox: "read-only" },
           202,
         );
         await call("POST", path, followUp, 409);
@@ -402,6 +406,10 @@ describe("controlled handoff target restrictions", () => {
           409,
         );
         const detail = await completed(id);
+        expect(detail).toMatchObject({
+          permissionMode: "approve-for-me",
+          sandbox: "read-only",
+        });
         expect(detail.modelChanges).toEqual([
           expect.objectContaining({
             turnId: accepted.turnId,
@@ -431,30 +439,30 @@ describe("controlled handoff target restrictions", () => {
             effective: detail.modelChanges[0].effective,
           },
         });
-        await call(
-          "POST",
-          path,
-          {
-            requestId: randomUUID(),
-            prompt: "Different effort",
-            reasoningEffort: "high",
-            permissionMode: "full-access",
-          },
-          202,
-        );
+        const sandboxEdit = {
+          requestId: randomUUID(),
+          prompt: "Different workspace boundary",
+          sandbox: "workspace-write",
+          expectedSandbox: "read-only",
+        };
+        const edited = await call("POST", path, sandboxEdit, 202);
         expect(await completed(id)).toMatchObject({
-          permissionMode: "full-access",
-          sandbox: "danger-full-access",
+          permissionMode: "approve-for-me",
+          sandbox: "workspace-write",
           modelChanges: detail.modelChanges,
         });
+        expect((await call("POST", path, sandboxEdit, 202)).turnId).toBe(
+          edited.turnId,
+        );
+        await call("POST", path, { ...sandboxEdit, sandbox: "read-only" }, 409);
         expect(
           h.runner.starts
             .filter((s) => s.sessionId === id)
             .map((s) => [s.permissionMode, s.sandbox]),
         ).toEqual([
-          ["ask-for-approval", "workspace-write"],
+          ["full-access", "read-only"],
+          ["approve-for-me", "read-only"],
           ["approve-for-me", "workspace-write"],
-          ["full-access", "danger-full-access"],
         ]);
       } finally {
         if (originalIsolation === undefined)

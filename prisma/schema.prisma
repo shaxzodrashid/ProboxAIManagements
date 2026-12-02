@@ -1658,6 +1658,7 @@ model ProboxAiTurn {
   session             ProboxAiSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
   codexTurnId         String?
   prompt              String
+  attachmentPaths     String[]        @default([])
   status              TurnStatus      @default(RUNNING)
   inputTokens         Int?
   cachedTokens        Int?

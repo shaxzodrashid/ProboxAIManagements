@@ -1,4 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { readFile, readdir } from "node:fs/promises";
+import { join } from "node:path";
 import { AuthService } from "../src/auth/auth.service";
 import { Prisma } from "@prisma/client";
 import { BrowserSessionService } from "../src/browser-sessions/browser-session.service";
@@ -236,6 +238,121 @@ integration("isolated browser cookie HTTP boundary", () => {
     expect((await send(path, "https://other.test", c.csrf)).status).toBe(403);
     expect((await send("/browser/logout", origin, c.csrf)).status).toBe(403);
     expect((await c.call(path, "POST", {})).status).toBe(403);
+  });
+  it("streams session files through the browser boundary and keeps keyed retries idempotent", async () => {
+    const priorKeys = process.env.SESSION_INPUT_KEYS;
+    const priorKeyId = process.env.SESSION_INPUT_KEY_ID;
+    process.env.SESSION_INPUT_KEYS = JSON.stringify({
+      attachments: randomBytes(32).toString("base64url"),
+    });
+    process.env.SESSION_INPUT_KEY_ID = "attachments";
+    try {
+      const c = client();
+      await c.signIn();
+      const post = (
+        path: string,
+        input: object,
+        files: [string, Uint8Array<ArrayBuffer>][],
+        csrf = c.csrf,
+      ) => {
+        const body = new FormData();
+        body.set("input", JSON.stringify(input));
+        for (const [name, bytes] of files)
+          body.append("files", new Blob([bytes]), name);
+        return fetch(f.manifest.baseUrl + "/browser/api/sessions/" + path, {
+          method: "POST",
+          headers: { Cookie: c.cookie, Origin: origin, "X-CSRF-Token": csrf },
+          body,
+        });
+      };
+      const uploadFiles: [string, Uint8Array<ArrayBuffer>][] = [
+        ["Reference.png", Uint8Array.of(0x89, 0x50, 0x4e, 0x47)],
+        ["Video.mp4", Uint8Array.of(0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70)],
+        ["Report.pdf", new TextEncoder().encode("%PDF-1.7")],
+        ["calculate.py", new TextEncoder().encode("print(42)\n")],
+        ["Layered design.psd", Uint8Array.of(0x38, 0x42, 0x50, 0x53, 0)],
+        ["Монтаж.prproj", Uint8Array.of(0x1f, 0x8b, 8, 0, 255)],
+      ];
+      const input = {
+        taskId: f.manifest.taskId,
+        projectId: f.manifest.projectId,
+        requestId: randomUUID(),
+        sandbox: "read-only",
+        providerId: "openai",
+        model: "gpt-6-sol",
+        reasoningEffort: "medium",
+        prompt: "Review the project files.",
+      };
+      expect((await post("creations", input, uploadFiles, "")).status).toBe(
+        403,
+      );
+      expect(
+        (await post("creations", input, [...uploadFiles, ...uploadFiles]))
+          .status,
+      ).toBe(400);
+      const response = await post("creations", input, uploadFiles);
+      const receipt = await response.json();
+      expect({ status: response.status, receipt }).toMatchObject({
+        status: 201,
+        receipt: { requestId: input.requestId, accepted: true },
+      });
+      const retry = await post("creations", input, uploadFiles);
+      expect(retry.status).toBe(201);
+      expect(await retry.json()).toEqual(receipt);
+      const different = await post("creations", input, [uploadFiles[0]!]);
+      expect(different.status).toBe(409);
+      const turn = await f.prisma.proboxAiTurn.findUniqueOrThrow({
+        where: { id: receipt.initialTurnId },
+      });
+      expect(turn.attachmentPaths).toHaveLength(uploadFiles.length);
+      for (const [index, [name, bytes]] of uploadFiles.entries()) {
+        const file = turn.attachmentPaths[index]!;
+        expect(file.split("/").at(-1)).toBe(name);
+        expect(await readFile(join(f.manifest.directory, file))).toEqual(
+          Buffer.from(bytes),
+        );
+      }
+      const bundles = (await readdir(f.manifest.directory)).filter((name) =>
+        name.startsWith(".proboxai-attachments-"),
+      );
+      expect(bundles).toEqual([turn.attachmentPaths[0]!.split("/")[0]]);
+      await untilFixture(
+        async () =>
+          (
+            await f.prisma.proboxAiSession.findUniqueOrThrow({
+              where: { id: receipt.sessionId },
+            })
+          ).status === "COMPLETED",
+      );
+      const detail = await c.call(`/browser/api/sessions/${receipt.sessionId}`);
+      expect(detail.value.turns[0]).toMatchObject({
+        prompt: input.prompt,
+        attachmentNames: uploadFiles.map(([name]) => name),
+      });
+      const followUp = { prompt: "", requestId: randomUUID() };
+      const followUpReply = await post(`${receipt.sessionId}/turns`, followUp, [
+        uploadFiles[5]!,
+      ]);
+      expect(followUpReply.status).toBe(202);
+      const followUpReceipt = await followUpReply.json();
+      const savedFollowUp = await f.prisma.proboxAiTurn.findUniqueOrThrow({
+        where: { id: followUpReceipt.turnId },
+      });
+      expect(savedFollowUp.attachmentPaths[0]).toMatch(/\/Монтаж\.prproj$/);
+      await untilFixture(
+        async () =>
+          (
+            await f.prisma.proboxAiSession.findUniqueOrThrow({
+              where: { id: receipt.sessionId },
+            })
+          ).status === "COMPLETED",
+      );
+    } finally {
+      if (priorKeys === undefined) delete process.env.SESSION_INPUT_KEYS;
+      else process.env.SESSION_INPUT_KEYS = priorKeys;
+      if (priorKeyId === undefined) delete process.env.SESSION_INPUT_KEY_ID;
+      else process.env.SESSION_INPUT_KEY_ID = priorKeyId;
+    }
   });
   it("emits the production Host-prefixed Secure HttpOnly cookie without Domain", async () => {
     const config = f.app.get(BrowserSessionService).config;

@@ -1,19 +1,41 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { isAbsolute } from "node:path";
+import { isAbsolute, posix, resolve } from "node:path";
 import { isWithin } from "../storage/workspace-path-policy.service";
 import { StringDecoder } from "node:string_decoder";
 import { backendReleaseVersion } from "../release-version";
 import type { RunnerEvent, RunnerOptions } from "./proboxai-runner.service";
 import { historyText } from "./session-history";
 import { toolDisclosure } from "./tool-disclosure";
+import {
+  attachmentNames,
+  attachmentPrompt,
+  type CodexAttachments,
+} from "./session-attachments";
 
 type Json = Record<string, unknown>;
 const record = (value: unknown): Json =>
   value && typeof value === "object" && !Array.isArray(value)
     ? (value as Json)
     : {};
-const textInput = (text: string) => [{ type: "text", text, text_elements: [] }];
+function turnInput(
+  prompt: string,
+  cwd: string,
+  attachments?: CodexAttachments,
+) {
+  return [
+    {
+      type: "text",
+      text: attachmentPrompt(prompt, attachments?.paths),
+      textElements: [],
+    },
+    ...(attachments?.images ?? []).map((path) => ({
+      type: "localImage",
+      // A Windows host can run Codex in a Linux plugin worker.
+      path: cwd.startsWith("/") ? posix.join(cwd, path) : resolve(cwd, path),
+    })),
+  ];
+}
 const safeText = (value: unknown, limit = 2000) =>
   typeof value === "string" ? historyText(value.slice(0, limit)) : "";
 const types: Record<string, string> = {
@@ -174,7 +196,7 @@ export class AppServerSession {
   private startedTurn = false;
   private readonly steering = new Map<
     string,
-    { text: string; receipt: Promise<Json> }
+    { text: string; fingerprint?: string; receipt: Promise<Json> }
   >();
   private readonly finishedTurns = new Map<string, string>();
   private readonly answered = new Map<
@@ -204,17 +226,25 @@ export class AppServerSession {
   }
 
   async run() {
-    const { threadId, model, providerId, cwd, sandbox, reasoningEffort, mode } =
-      this.options;
-    const fullAccess =
-      this.options.permissionMode === "full-access" &&
-      sandbox === "danger-full-access" &&
-      this.approvalScope.isolatedRunner;
+    const {
+      threadId,
+      model,
+      providerId,
+      cwd,
+      sandbox,
+      reasoningEffort,
+      mode,
+      permissionMode,
+      attachments,
+    } = this.options;
+    const fullAccess = permissionMode === "full-access";
+    // The approval presets can narrow an unrestricted sandbox. They cannot widen it.
+    const codexSandbox =
+      sandbox === "danger-full-access" && permissionMode && !fullAccess
+        ? "workspace-write"
+        : sandbox;
     const approvalsReviewer =
-      this.options.permissionMode === "approve-for-me" &&
-      this.allowSandboxEscalation
-        ? "auto_review"
-        : "user";
+      permissionMode === "approve-for-me" ? "auto_review" : "user";
     const approvalPolicy = fullAccess
       ? "never"
       : this.allowSandboxEscalation
@@ -225,7 +255,7 @@ export class AppServerSession {
               rules: false,
               skill_approval: false,
               request_permissions: false,
-              mcp_elicitations: true,
+              mcp_elicitations: sandbox !== "read-only",
             },
           };
     try {
@@ -252,7 +282,7 @@ export class AppServerSession {
           model,
           modelProvider: providerId,
           cwd,
-          sandbox,
+          sandbox: codexSandbox,
           approvalPolicy,
           runtimeWorkspaceRoots: [cwd],
           approvalsReviewer,
@@ -285,7 +315,10 @@ export class AppServerSession {
         // App Server schedules the idle turn when an active user goal is set.
         const response = await this.request("thread/goal/set", {
           threadId: this.root,
-          objective: this.options.prompt.trim(),
+          objective: attachmentPrompt(
+            this.options.prompt.trim(),
+            attachments?.paths,
+          ),
           status: "active",
           origin: "user",
         });
@@ -296,7 +329,7 @@ export class AppServerSession {
           "turn/start",
           {
             threadId: this.root,
-            input: textInput(this.options.prompt),
+            input: turnInput(this.options.prompt, cwd, attachments),
             ...(this.options.turnId
               ? { clientUserMessageId: this.options.turnId }
               : {}),
@@ -305,6 +338,9 @@ export class AppServerSession {
             effort: reasoningEffort,
             approvalPolicy,
             approvalsReviewer,
+            ...(sandbox === "read-only"
+              ? { sandboxPolicy: { type: "readOnly", networkAccess: false } }
+              : {}),
             ...(typeof selectedModel === "string"
               ? {
                   collaborationMode: {
@@ -341,10 +377,17 @@ export class AppServerSession {
     }
   }
 
-  steer(text: string, requestId: string) {
+  steer(
+    text: string,
+    requestId: string,
+    attachments?: CodexAttachments & {
+      fingerprint: string;
+      onDispatch: () => void;
+    },
+  ) {
     const saved = this.steering.get(requestId);
     if (saved) {
-      if (text !== saved.text)
+      if (text !== saved.text || attachments?.fingerprint !== saved.fingerprint)
         throw new Error("Steering request ID was reused");
       return saved.receipt;
     }
@@ -359,17 +402,29 @@ export class AppServerSession {
     const receipt = this.request("turn/steer", {
       threadId: this.root,
       expectedTurnId: turn,
-      input: textInput(text),
+      input: turnInput(text, this.options.cwd, attachments),
       clientUserMessageId: requestId,
     }).then(async (result) => {
       await this.emit("input.steered", {
         requestId,
         codexTurnId: turn,
         text: safeText(text, 8000),
+        ...(attachments
+          ? {
+              attachmentNames: attachmentNames(attachments.paths).map(
+                historyText,
+              ),
+            }
+          : {}),
       });
       return result;
     });
-    this.steering.set(requestId, { text, receipt });
+    this.steering.set(requestId, {
+      text,
+      fingerprint: attachments?.fingerprint,
+      receipt,
+    });
+    attachments?.onDispatch();
     return receipt;
   }
 
@@ -444,7 +499,9 @@ export class AppServerSession {
   private get allowSandboxEscalation() {
     return (
       this.approvalScope.isolatedRunner === true &&
-      this.options.sandbox === "workspace-write"
+      this.options.sandbox === "danger-full-access" &&
+      this.options.permissionMode !== undefined &&
+      this.options.permissionMode !== "full-access"
     );
   }
 
@@ -726,6 +783,7 @@ export class AppServerSession {
     } else if (kind === "mcp") {
       const inScope =
         this.options.sandbox !== "read-only" &&
+        this.options.permissionMode !== "full-access" &&
         (this.approvalScope.isolatedRunner ||
           (typeof params.serverName === "string" &&
             this.approvalScope.pluginServers?.includes(params.serverName)) ||

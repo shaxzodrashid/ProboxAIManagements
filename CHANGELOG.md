@@ -1,5 +1,19 @@
 # Backend changelog
 
+## 0.4.8 — session attachments, mentions and execution settings
+
+- Attach files when starting a session, sending a follow-up or steering a live
+  turn. The web and REST endpoints accept multipart uploads, and Telegram accepts
+  media, documents and albums. New turns show attachment names in history.
+- The session composer can look up project people with `@` and accessible files,
+  Space documents, installed plugins, tasks and AI threads with `$`.
+- Sessions save the approval mode and filesystem sandbox independently. Follow-ups
+  can change either setting, and unrestricted filesystem access requires an
+  independently isolated runner.
+
+Apply the session attachments migration before activation. See the
+[app2 rollout](Docs/release-0.4.8-rollout.md).
+
 ## 0.4.7 — rootless plugin worker file access
 
 - Plugin-enabled sessions read a temporary copy of the managed model catalog

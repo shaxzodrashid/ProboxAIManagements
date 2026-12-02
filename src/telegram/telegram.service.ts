@@ -1,9 +1,22 @@
-import { Injectable, ServiceUnavailableException } from "@nestjs/common";
+import {
+  BadRequestException,
+  Injectable,
+  PayloadTooLargeException,
+  ServiceUnavailableException,
+} from "@nestjs/common";
 import { Bot, InputFile } from "grammy";
 import { InlineKeyboardMarkup } from "grammy/types";
 import { AuthOtpPurpose } from "@prisma/client";
 import { AuthLocale } from "../auth/auth.dto";
 import { setTimeout as delay } from "node:timers/promises";
+import { posix } from "node:path";
+import { Readable } from "node:stream";
+import type { ReadableStream } from "node:stream/web";
+import { receiveAttachment } from "../sessions/session-attachments";
+import {
+  TELEGRAM_ATTACHMENT_BYTES,
+  type TelegramAttachment,
+} from "./telegram-attachments";
 
 // grammY's raw API forwards new Bot API methods even before its types include them.
 interface WidgetApi {
@@ -39,6 +52,73 @@ export class TelegramService {
   }
   get configured() {
     return Boolean(this.bot);
+  }
+
+  async downloadSessionAttachment(
+    directory: string,
+    attachment: TelegramAttachment,
+  ) {
+    const bot = this.bot;
+    if (!bot)
+      throw new ServiceUnavailableException("Telegram bot is not configured");
+    const tooLarge = () =>
+      new PayloadTooLargeException(
+        "Telegram can download files up to 20 MB. Use AI Sessions on the web for larger files.",
+      );
+    if ((attachment.size ?? 0) > TELEGRAM_ATTACHMENT_BYTES) throw tooLarge();
+    const signal = AbortSignal.timeout(45_000);
+    try {
+      const file = await bot.api.getFile(
+        attachment.fileId,
+        signal as unknown as Parameters<typeof bot.api.getFile>[1],
+      );
+      if ((file.file_size ?? 0) > TELEGRAM_ATTACHMENT_BYTES) throw tooLarge();
+      const path = file.file_path?.split("/");
+      if (
+        !path?.length ||
+        path.some((part) => !part || part === "." || part === "..")
+      )
+        throw new Error("Telegram file path unavailable");
+      const response = await fetch(
+        `https://api.telegram.org/file/bot${bot.token}/${path.map(encodeURIComponent).join("/")}`,
+        { redirect: "error", signal },
+      );
+      if (!response.ok || !response.body) {
+        await response.body?.cancel();
+        throw new Error("Telegram file unavailable");
+      }
+      if (
+        Number(response.headers.get("content-length")) >
+        TELEGRAM_ATTACHMENT_BYTES
+      ) {
+        await response.body.cancel();
+        throw tooLarge();
+      }
+      let bytes = 0;
+      return await receiveAttachment(
+        directory,
+        attachment.name ?? posix.basename(file.file_path!),
+        Readable.fromWeb(response.body as ReadableStream<Uint8Array>),
+        (size) => {
+          bytes += size;
+          if (bytes > TELEGRAM_ATTACHMENT_BYTES) throw tooLarge();
+        },
+      );
+    } catch (error) {
+      if (
+        error instanceof PayloadTooLargeException ||
+        (typeof error === "object" &&
+          error !== null &&
+          "description" in error &&
+          typeof error.description === "string" &&
+          /file is too big/i.test(error.description))
+      )
+        throw tooLarge();
+      // The download URL includes the bot token.
+      throw new BadRequestException(
+        "Could not download the Telegram file. Send it again or use AI Sessions on the web.",
+      );
+    }
   }
 
   get widgetsEnabled() {

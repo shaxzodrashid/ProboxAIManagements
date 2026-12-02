@@ -1158,9 +1158,18 @@ async function until(fn: () => Promise<boolean>) {
         name: "Fixture",
         status: "READY",
       });
-      expect(r.body.capabilities).toEqual({
+      expect(r.body.capabilities).toMatchObject({
         canStartSession: false,
         requiresAssignedTask: true,
+        availableSandboxModes: expect.arrayContaining([
+          "read-only",
+          "workspace-write",
+        ]),
+        availablePermissionModes: [
+          "ask-for-approval",
+          "approve-for-me",
+          "full-access",
+        ],
       });
       const withTask = await context(
         owner,

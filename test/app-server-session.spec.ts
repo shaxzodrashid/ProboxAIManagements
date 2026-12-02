@@ -88,12 +88,51 @@ describe("managed app-server streaming", () => {
     await expect(running).resolves.toBe(0);
   });
   it.each([
-    ["ask-for-approval", "workspace-write", "on-request", "user"],
-    ["approve-for-me", "workspace-write", "on-request", "auto_review"],
-    ["full-access", "danger-full-access", "never", "user"],
+    [
+      "ask-for-approval",
+      "danger-full-access",
+      "workspace-write",
+      "on-request",
+      "user",
+    ],
+    [
+      "approve-for-me",
+      "danger-full-access",
+      "workspace-write",
+      "on-request",
+      "auto_review",
+    ],
+    [
+      "full-access",
+      "danger-full-access",
+      "danger-full-access",
+      "never",
+      "user",
+    ],
+    ["full-access", "workspace-write", "workspace-write", "never", "user"],
+    ["full-access", "read-only", "read-only", "never", "user"],
+    [
+      "approve-for-me",
+      "read-only",
+      "read-only",
+      {
+        granular: {
+          sandbox_approval: false,
+          request_permissions: false,
+          mcp_elicitations: false,
+        },
+      },
+      "auto_review",
+    ],
   ] as const)(
-    "sends the %s preset on thread resume and turn start",
-    async (permissionMode, sandbox, approvalPolicy, approvalsReviewer) => {
+    "applies %s within the %s sandbox on resume and turn start",
+    async (
+      permissionMode,
+      sandbox,
+      codexSandbox,
+      approvalPolicy,
+      approvalsReviewer,
+    ) => {
       const f = fixture();
       const run = new AppServerSession(
         f.child as never,
@@ -108,7 +147,7 @@ describe("managed app-server streaming", () => {
         f.requests.find((request) => request.method === "thread/resume")
           ?.params,
       ).toMatchObject({
-        sandbox,
+        sandbox: codexSandbox,
         approvalPolicy,
         approvalsReviewer,
         ...(permissionMode === "approve-for-me"
@@ -117,7 +156,13 @@ describe("managed app-server streaming", () => {
       });
       expect(
         f.requests.find((request) => request.method === "turn/start")?.params,
-      ).toMatchObject({ approvalPolicy, approvalsReviewer });
+      ).toMatchObject({
+        approvalPolicy,
+        approvalsReviewer,
+        ...(sandbox === "read-only"
+          ? { sandboxPolicy: { type: "readOnly", networkAccess: false } }
+          : {}),
+      });
       f.notify("turn/started", { threadId: "thread", turn: { id: "turn" } });
       f.notify("turn/completed", {
         threadId: "thread",
@@ -244,7 +289,7 @@ describe("managed app-server streaming", () => {
           rules: false,
           skill_approval: false,
           request_permissions: false,
-          mcp_elicitations: true,
+          mcp_elicitations: false,
         },
       },
     });
@@ -392,7 +437,12 @@ it("routes scoped interactive input and totals cumulative usage across nested ag
   const events: RunnerEvent[] = [];
   const connection = new AppServerSession(
     f.child as never,
-    { ...options, threadId: "thread", sandbox: "workspace-write" },
+    {
+      ...options,
+      threadId: "thread",
+      sandbox: "danger-full-access",
+      permissionMode: "ask-for-approval",
+    },
     async (event) => {
       events.push(structuredClone(event));
     },
@@ -482,13 +532,26 @@ it("routes scoped interactive input and totals cumulative usage across nested ag
     }),
   ).toBe(false);
   expect(connection.reply(approval!.id, { decision: "accept" })).toBe(true);
-  await connection.steer("Keep testing", "steer-1");
-  await connection.steer("Keep testing", "steer-1");
+  const attachedEdit = {
+    paths: [".proboxai-attachments-fixture/Edit plan.prproj"],
+    images: [],
+    fingerprint: "fixture-edit",
+    onDispatch: jest.fn(),
+  };
+  await connection.steer("Keep testing", "steer-1", attachedEdit);
+  await connection.steer("Keep testing", "steer-1", attachedEdit);
+  expect(attachedEdit.onDispatch).toHaveBeenCalledTimes(1);
   expect(f.requests.filter((frame) => frame.method === "turn/steer")).toEqual([
     expect.objectContaining({
       params: expect.objectContaining({
         threadId: "thread",
         expectedTurnId: "main",
+        input: [
+          expect.objectContaining({
+            type: "text",
+            text: '@"./.proboxai-attachments-fixture/Edit plan.prproj"\n\nKeep testing',
+          }),
+        ],
       }),
     }),
   ]);

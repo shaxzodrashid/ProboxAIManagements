@@ -14,7 +14,9 @@ import {
   Query,
   Res,
   Sse,
+  UploadedFiles,
   UseGuards,
+  UseInterceptors,
 } from "@nestjs/common";
 import {
   ApiCreatedResponse,
@@ -49,6 +51,11 @@ import {
   SessionHistoryResponseDto,
 } from "./dto";
 import type { Interaction } from "./app-server-session";
+import {
+  multipartSessionInput,
+  SessionAttachmentInterceptor,
+} from "./session-attachment.interceptor";
+import type { IncomingAttachment } from "./session-attachments";
 import { LiveGoalDto, LiveReplyDto, SteerTurnDto } from "./live-session.dto";
 import { SessionsService } from "./sessions.service";
 import {
@@ -185,12 +192,14 @@ export class SessionsController {
     return this.sessions.listModelCatalog(query.providerId);
   }
   @Post()
+  @UseInterceptors(SessionAttachmentInterceptor)
   @Header("Cache-Control", "no-store")
   @RequirePermissions(Permissions.SESSIONS_CREATE)
   @ApiOperation({
     summary: "Start a managed coding session",
     description:
-      "Requires sessions.create. Creates the session immediately and starts its first turn asynchronously. Watch the SSE endpoint for runner events and completion.",
+      "Requires sessions.create. Creates the session immediately and starts its first turn asynchronously. Watch the SSE endpoint for runner events and completion. " +
+      multipartSessionInput,
   })
   @ApiCreatedResponse({
     description: "Session created and queued for its first turn.",
@@ -202,16 +211,19 @@ export class SessionsController {
   create(
     @CurrentUser() user: AuthenticatedUser,
     @Body() dto: CreateSessionDto,
+    @UploadedFiles() files?: IncomingAttachment[],
   ) {
-    return this.sessions.create(user.id, dto);
+    return this.sessions.create(user.id, dto, true, files);
   }
   @Post("creations")
+  @UseInterceptors(SessionAttachmentInterceptor)
   @Header("Cache-Control", "no-store")
   @RequirePermissions(Permissions.SESSIONS_CREATE)
   @ApiOperation({
     summary: "Accept one durable initial run intent",
     description:
-      "Persist requestId before sending. Same creator/intent and matching normalized payload returns the original minimal receipt without another session/turn/dispatch. Changed input conflicts. An intentional rerun uses a new UUID immediately, even for identical input; no per-task30-day lock. Requires configured protected-input keys. Accepted QUEUED work is durable and recovered by polling. Unknown external execution is reconciled, never blindly replayed. Legacy POST /sessions remains separately non-idempotent.",
+      "Persist requestId before sending. Same creator/intent and matching normalized payload returns the original minimal receipt without another session/turn/dispatch. Changed input conflicts. An intentional rerun uses a new UUID immediately, even for identical input; no per-task30-day lock. Requires configured protected-input keys. Accepted QUEUED work is durable and recovered by polling. Unknown external execution is reconciled, never blindly replayed. Legacy POST /sessions remains separately non-idempotent. " +
+      multipartSessionInput,
   })
   @ApiCreatedResponse({ type: SessionCreationReceiptDto })
   @ApiConflictResponse({
@@ -230,8 +242,9 @@ export class SessionsController {
     @CurrentUser() user: AuthenticatedUser,
     @Body() dto: KeyedCreateSessionDto,
     @Query() _query: SessionCreationQueryDto,
+    @UploadedFiles() files?: IncomingAttachment[],
   ) {
-    return this.sessions.submitCreation(user, dto);
+    return this.sessions.submitCreation(user, dto, files);
   }
   @Get("creations/:requestId")
   @Header("Cache-Control", "no-store")
@@ -378,18 +391,29 @@ export class SessionsController {
   }
 
   @Post(":id/turns/:turnId/steer")
+  @UseInterceptors(SessionAttachmentInterceptor)
   @HttpCode(200)
   @RequirePermissions(Permissions.SESSIONS_MANAGE)
   @ApiOperation({
     summary: "Send additional instructions to the specified active turn",
+    description: multipartSessionInput,
   })
   steer(
     @CurrentUser() user: AuthenticatedUser,
     @Param("id", ParseUUIDPipe) id: string,
     @Param("turnId", ParseUUIDPipe) turnId: string,
     @Body() dto: SteerTurnDto,
+    @UploadedFiles() files?: IncomingAttachment[],
   ) {
-    return this.sessions.steer(user.id, id, turnId, dto.prompt, dto.requestId);
+    return this.sessions.steer(
+      user.id,
+      id,
+      turnId,
+      dto.prompt,
+      dto.requestId,
+      undefined,
+      files,
+    );
   }
 
   @Get(":id/turns/:turnId/interactions")
@@ -559,13 +583,15 @@ export class SessionsController {
   }
 
   @Post(":id/turns")
+  @UseInterceptors(SessionAttachmentInterceptor)
   @HttpCode(202)
   @Header("Cache-Control", "no-store")
   @RequirePermissions(Permissions.SESSIONS_MANAGE)
   @ApiOperation({
     summary: "Start a follow-up turn",
     description:
-      "Requires sessions.manage. One active turn per session. Optional model and reasoningEffort are validated and saved with the turn. Omit all selection fields to reuse the session settings. The turn is persisted before asynchronous launch. Never-started queued turns support durable dispatch after ownership expires. Reuse the same requestId and body to reconcile uncertainty.",
+      "Requires sessions.manage. One active turn per session. Model, reasoningEffort, sandbox and permissionMode updates are validated and saved with the turn. Omitted settings are inherited independently. The turn is persisted before asynchronous launch. Never-started queued turns support durable dispatch after ownership expires. Reuse the same requestId and body to reconcile uncertainty. " +
+      multipartSessionInput,
   })
   @ApiParam({ name: "id", format: "uuid", description: "Session ID." })
   @ApiAcceptedResponse({
@@ -589,6 +615,7 @@ export class SessionsController {
     @CurrentUser() user: AuthenticatedUser,
     @Param("id") id: string,
     @Body() dto: RequestFollowUpDto,
+    @UploadedFiles() files?: IncomingAttachment[],
   ) {
     return this.sessions.acceptFollowUp(
       user.id,
@@ -601,8 +628,10 @@ export class SessionsController {
         model: dto.model,
         reasoningEffort: dto.reasoningEffort,
         permissionMode: dto.permissionMode,
+        sandbox: dto.sandbox,
         expectedSandbox: dto.expectedSandbox,
       },
+      files,
     );
   }
   @Get(":id/turns/by-request/:requestId")
