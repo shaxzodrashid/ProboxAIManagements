@@ -11,6 +11,7 @@ import {
 } from "../src/plugins/plugin-worker";
 import { imageEditorPilotOverride } from "../src/sessions/image-editor-pilot";
 import { ProboxAiRunner } from "../src/sessions/proboxai-runner.service";
+import { prepareEditorWorkspace } from "../src/plugins/worker-workspace";
 
 jest.mock("node:child_process", () => ({
   ...jest.requireActual("node:child_process"),
@@ -19,6 +20,9 @@ jest.mock("node:child_process", () => ({
 }));
 jest.mock("../src/sessions/image-editor-pilot", () => ({
   imageEditorPilotOverride: jest.fn(),
+}));
+jest.mock("../src/plugins/worker-workspace", () => ({
+  prepareEditorWorkspace: jest.fn(),
 }));
 
 const spawnMock = jest.mocked(spawn);
@@ -147,9 +151,15 @@ describe("ProboxAiRunner start", () => {
     );
   });
 
-  it.each(["read-only", "workspace-write"] as const)(
-    "uses the project's installed editor and its mount permissions in %s sessions",
-    async (sandbox) => {
+  it.each([
+    ["read-only", undefined, false, false, false],
+    ["workspace-write", undefined, true, false, true],
+    ["workspace-write", "plan", false, false, true],
+    ["workspace-write", undefined, true, true, false],
+    ["workspace-write", undefined, true, true, true],
+  ] as const)(
+    "prepares the installed editor (sandbox=%s mode=%s writable=%s preparationFails=%s selected=%s)",
+    async (sandbox, mode, writable, preparationFails, selected) => {
       const home = process.env.PROBOXAI_ARCHIVE_DIR!;
       const catalog = join(home, "provider-models.json");
       const catalogContents = '{"schemaVersion":1,"models":[]}';
@@ -166,6 +176,12 @@ describe("ProboxAiRunner start", () => {
         executionDirectory: async () => ({ valid: true, normalizedPath: cwd }),
       };
       let staged: string | undefined;
+      jest
+        .mocked(prepareEditorWorkspace)
+        .mockImplementationOnce(async (_worker, _actor, _cwd, _write, file) => {
+          staged = file;
+          if (preparationFails) throw new Error("Worker access denied");
+        });
       const command = jest.fn(
         (_actor: unknown, _args: string[], settings: LaunchOptions) => {
           staged = settings.mounts?.[0];
@@ -191,6 +207,7 @@ describe("ProboxAiRunner start", () => {
         worker: { command },
       };
       const runner = new ProboxAiRunner(paths as never, plugins as never);
+      const onEvent = jest.fn();
       await expect(
         runner.start(
           {
@@ -198,25 +215,45 @@ describe("ProboxAiRunner start", () => {
             archiveToDatabase: true,
             cwd,
             sandbox,
-            prompt: "Inspect the project",
+            mode,
+            prompt: selected ? "Use Image Editor" : "Inspect the project",
             providerId: "openai",
             pluginActor: actor,
             imageEditorActor: actor,
           },
-          jest.fn(),
+          onEvent,
         ),
-      ).rejects.toThrow("Reached worker launch");
+      ).rejects.toThrow(
+        preparationFails && selected
+          ? "Worker access denied"
+          : "Reached worker launch",
+      );
       await expect(access(dirname(staged!))).rejects.toMatchObject({
         code: "ENOENT",
       });
       expect(readFileSync(catalog, "utf8")).toBe(catalogContents);
       expect(editorOverrideMock).not.toHaveBeenCalled();
+      expect(prepareEditorWorkspace).toHaveBeenCalledWith(
+        plugins.worker,
+        actor,
+        cwd,
+        writable,
+        staged,
+      );
+      if (preparationFails && selected) {
+        expect(command).not.toHaveBeenCalled();
+        return;
+      }
+      if (preparationFails)
+        expect(onEvent).toHaveBeenCalledWith(
+          expect.objectContaining({ type: "runner.stderr" }),
+        );
       expect(command).toHaveBeenCalledWith(
         actor,
         expect.any(Array),
         expect.objectContaining({
           cwd,
-          writable: sandbox === "workspace-write",
+          writable,
           imageEditorWorkspace: true,
         }),
       );

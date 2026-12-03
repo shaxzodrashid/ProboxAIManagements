@@ -132,6 +132,10 @@ integrity verification or install an unrelated latest pnpm to recover preparatio
 
 ## Preparation, failure and rollback
 
+Set `PROBOX_DEPLOY_EXPECTED_COMMIT` to the full commit of an approved tag when
+deploying a specific release. The CLI compares it to the fetched main commit
+under the deployment lock and stops before building if the branch has moved.
+
 Git archive extracts a specific remote-main commit to a new immutable candidate.
 Frozen-lockfile dependency install, Prisma client generation, release consistency,
 deployment syntax/lint/sandbox checks, type/lint/test/build happen there while the existing service runs. Build/test

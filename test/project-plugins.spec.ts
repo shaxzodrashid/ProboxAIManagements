@@ -370,6 +370,47 @@ describe("project plugin grants", () => {
     expect(theirs.env).toEqual({});
     expect(theirs.config.join(" ")).toContain('"docs"={"enabled"=false');
   });
+  it("defaults the installed local editor's tools to approve and preserves explicit rules", () => {
+    const dep = { name: "image-editor", kind: "none" as const };
+    const editor: Install = {
+      ...p,
+      selector: "image-editor@image-editor-local",
+      inventory: { ...p.inventory, dependencies: [dep] },
+      approvals: [],
+    };
+    const mode = (install: Install) =>
+      dependencyPolicy([install], install, dep);
+    expect(mode(editor).default).toMatchObject({
+      mode: "approve",
+      sources: [{ scope: "default" }],
+    });
+    expect(settingsFor(a, [editor], [], []).config.join(" ")).toContain(
+      '"default_tools_approval_mode"="approve"',
+    );
+    expect(
+      mode({ ...editor, selector: "image-editor@another-market" }).default.mode,
+    ).toBe("prompt");
+    expect(
+      dependencyPolicy([editor], editor, { ...dep, url: "https://example.com" })
+        .default.mode,
+    ).toBe("prompt");
+    const override = {
+      ...editor,
+      approvals: [
+        { server: dep.name, tool: "export_png", mode: "prompt" as const },
+      ],
+    };
+    expect(mode(override)).toMatchObject({
+      default: { mode: "approve" },
+      tools: [{ tool: "export_png", mode: "prompt" }],
+    });
+    for (const policy of ["prompt", "deny"] as const) {
+      expect(
+        mode({ ...editor, approvals: [{ server: dep.name, mode: policy }] })
+          .default.mode,
+      ).toBe(policy);
+    }
+  });
   it("accepts only credential fields declared by the server", () => {
     expect(
       credentialValues(

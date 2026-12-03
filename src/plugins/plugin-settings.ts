@@ -6,6 +6,8 @@ import {
   ToolPolicy,
   unseal,
   RuntimeSettings,
+  imageEditorSelector,
+  imageEditorServer,
 } from "./plugin-types";
 import { secretVariable } from "./plugin-packages";
 type Table = { [key: string]: string | boolean | string[] | Table };
@@ -65,6 +67,13 @@ export function dependencyPolicy(
       : [owner];
   const toolNames = new Set<string>();
   const policies = contributors.map((p) => {
+    const defaultMode: ToolPolicy["mode"] =
+      p.selector === imageEditorSelector &&
+      dependency.name === imageEditorServer &&
+      dependency.kind === "none" &&
+      !dependency.url
+        ? "approve"
+        : "prompt";
     let base: ToolPolicy | undefined;
     const overrides = new Map<string, ToolPolicy>();
     for (const rule of p.approvals) {
@@ -74,18 +83,20 @@ export function dependencyPolicy(
         overrides.set(rule.tool, rule);
       } else base = rule;
     }
-    return { selector: p.selector, base, overrides };
+    return { selector: p.selector, base, overrides, defaultMode };
   });
   const resolve = (tool?: string) => {
-    const sources = policies.map(({ selector, base, overrides }) => {
-      const rule =
-        base?.mode === "deny" || !tool ? base : (overrides.get(tool) ?? base);
-      return {
-        selector,
-        scope: rule?.tool ? "tool" : rule ? "server" : "default",
-        mode: rule?.mode ?? "prompt",
-      };
-    });
+    const sources = policies.map(
+      ({ selector, base, overrides, defaultMode }) => {
+        const rule =
+          base?.mode === "deny" || !tool ? base : (overrides.get(tool) ?? base);
+        return {
+          selector,
+          scope: rule?.tool ? "tool" : rule ? "server" : "default",
+          mode: rule?.mode ?? defaultMode,
+        };
+      },
+    );
     const mode: ToolPolicy["mode"] = sources.some((s) => s.mode === "deny")
       ? "deny"
       : sources.some((s) => s.mode === "prompt")

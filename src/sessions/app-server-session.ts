@@ -302,7 +302,14 @@ export class AppServerSession {
           cwd,
           sandbox: codexSandbox,
           approvalPolicy,
-          runtimeWorkspaceRoots: [cwd],
+          // The installed editor's /workspace and the native cwd bind the same
+          // project. Shell commands using either spelling need the same policy.
+          runtimeWorkspaceRoots:
+            imageEditor?.installed &&
+            codexSandbox === "workspace-write" &&
+            cwd !== "/workspace"
+              ? [cwd, "/workspace"]
+              : [cwd],
           approvalsReviewer,
           ...(reasoningEffort || approvalsReviewer === "auto_review"
             ? {

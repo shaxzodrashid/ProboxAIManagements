@@ -6,7 +6,7 @@ A project installs a complete Codex marketplace package. Membership and `project
 
 Open **Settings → Installation → Plugins**, select the project, open **Marketplace → Image Editor** and confirm **Install plugin**. The shared catalog lists `image-editor@image-editor-local` for each project. Installing or removing it changes only the selected project. Members can open **Installed → Image Editor → Check capabilities** and use it on their next turn.
 
-The hosted package includes the editor skills and the managed editing runtime. A writable session can register `/workspace`, edit layers and export PNG, JPEG and PSD files in its own working directory. The current hosted edition supports deterministic editing. The project tool policy controls approvals. When migrating an existing pilot to project installations, retire the previous `PROBOXAI_IMAGE_EDITOR_PILOT_ENABLED` setting so selecting and removing packages in Settings controls access.
+The hosted package includes the editor skills and the managed editing runtime. A writable session can register `/workspace`, edit layers and export PNG, JPEG and PSD files at the project root or inside an existing writable subdirectory. Installing the local Image Editor approves its tools by default. Project managers can still require a prompt or deny a server or tool. This also applies to existing installations with no explicit rule. Read-only and Plan sessions keep the project mounted read-only. The hosted edition supports deterministic editing. When migrating an existing pilot to project installations, retire the previous `PROBOXAI_IMAGE_EDITOR_PILOT_ENABLED` setting so selecting and removing packages in Settings controls access.
 
 Select Image Editor from the `$` menu in the prompt, or explicitly ask the session to use Image Editor. The session checks tool readiness in its own Codex thread before starting that turn. If the editor fails to start, the turn shows an Image Editor error. Other turns can continue while that server is unavailable.
 
@@ -63,7 +63,7 @@ scheduled tasks in the inventory are package declarations.
 }
 ```
 
-An empty rule set restores the prompt default. A server-wide deny disables that server. Individual denies remove tools from discovery; a native server may still impose its own authorization requirements. MCP prompts use the existing live-session interaction endpoints. Project policy and connection changes apply when the next Codex process starts. A running turn keeps its policy snapshot. Use session interruption when an in-flight operation must stop.
+An empty rule set restores the package default. The bundled local Image Editor server uses `approve`. Other dependencies use `prompt`. A server-wide deny disables that server. Individual denies remove tools from discovery. A native server may still impose its own authorization requirements. MCP prompts use the existing live-session interaction endpoints. Project policy and connection changes apply when the next Codex process starts. A running turn keeps its policy snapshot. Use session interruption when an in-flight operation must stop.
 
 Interactive editors submit the rules they originally read as `expectedRules` alongside the replacement `rules`. The API compares them under the project lock and returns HTTP 409 with `PLUGIN_POLICY_CHANGED` if another manager saved first. Install confirmation can similarly send `expectedVersion` with its selector. A changed package returns HTTP 409 with `PLUGIN_PACKAGE_CHANGED`.
 
@@ -73,7 +73,17 @@ Session detail and history expose `pluginProfileMismatch` to the authorized view
 
 ## Worker setup
 
-Apply the project plugin migration. Build the worker from a context containing the verified static Linux binary named `codex` and the pinned Image Editor source archive. The build verifies the archive checksum, installs the locked Python runtime and registers the read-only marketplace in the worker's system Codex configuration. Each fresh or existing member profile can discover the package. The backend mounts the managed model catalog read-only on session runs. Provision the non-root worker user with access to the project's mounted working directory. [Pinned Image Editor source](https://github.com/shaxzodrashid/ImageEditorPlugin/tree/24d401800be0060d913349cfcc85e9cab101106e)
+Apply the project plugin migration. Build the worker from a context containing the verified static Linux binary named `codex` and the pinned Image Editor source archive. The build verifies the archive checksum, installs the locked Python runtime and registers the read-only marketplace in the worker's system Codex configuration. Each fresh or existing member profile can discover the package. The backend mounts the managed model catalog read-only on session runs. [Pinned Image Editor source](https://github.com/shaxzodrashid/ImageEditorPlugin/tree/24d401800be0060d913349cfcc85e9cab101106e)
+
+On app2, the API service and the local rootless Docker daemon run under the account that owns managed project directories. On a turn with Image Editor installed, the API derives the worker's host UID from the actual container mapping and an API-owned staged file. It grants access to service-owned files and directories in the selected workspace and sets inheritable permissions for normal new files and editor exports. This requires Python 3 and Linux POSIX ACL support on the project filesystem. Existing projects are prepared on their next turn. Checking existing files can add startup time on large working trees. No per-project ACL command, reinstall, or special output folder is required. The service leaves links to external files and nested mounts alone. Files owned by other accounts keep their existing access controls. Docker Desktop and rootful installations use the permissions already supplied by their mount. [Rootless Docker UID mapping](https://docs.docker.com/engine/security/rootless/uid-gid-mapping/)
+
+Plugin sessions use the API release's `deploy/plugin-session-seccomp.json` to run the native Codex shell inside Bubblewrap. It extends the [Moby 26.1.5 default profile](https://github.com/moby/moby/blob/v26.1.5/profiles/seccomp/default.json) for Bubblewrap's user namespace and filesystem setup. The outer worker retains its read-only root, dropped capabilities, process limit and no-new-privileges setting. Plugin management keeps Docker's default profile. The existing editor worker image can be used with this backend change.
+
+To verify a deployment, run the following from the backend release as the service account, with its plugin Docker endpoint in the environment. The test uses disposable profiles and projects, needs no model credentials or database, and checks a 100×100 PNG, native shell reads and writes, and read-only denials.
+
+```sh
+PROBOXAI_PLUGIN_TEST_IMAGE="$PROBOXAI_PLUGIN_IMAGE" pnpm exec jest --runInBand --runTestsByPath test/plugin-session-worker.integration.spec.ts
+```
 
 ```sh
 context=/path/to/verified-codex-build-context
@@ -92,7 +102,7 @@ Run `image-editor-marketplace.integration` with `PROBOXAI_PLUGIN_TEST_IMAGE` set
 
 ### Stage the curated marketplace on app2
 
-Start with the immutable base image ID printed by the operator worker smoke test. The following commands run in the app2 root console from a trusted copy of the release. Staging imports that single image into the service user's rootless daemon, builds the catalog layer, and tests listing and installing Notion in a disposable profile.
+Start with the immutable base image ID printed by the operator worker smoke test. The following commands run in the app2 root console from a trusted copy of the release. Staging imports that single image into the service user's rootless daemon, builds the catalog layer, and tests listing and installing Notion in a disposable profile. It also requires a native workspace shell write and a read-only denial before printing `PLUGIN_SESSION_SHELL=passed`.
 
 ```sh
 bash deploy/app2-stage-plugin-worker.sh --stage-catalog "$tested_base_image"

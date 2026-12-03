@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.4.10",
+      "gitRef": "refs/tags/v0.4.10",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.4.9",
       "gitRef": "refs/tags/v0.4.9",
       "channel": "production",
@@ -780,6 +786,13 @@
       "id": "image-editor-session-readiness",
       "title": "Image Editor tool readiness for turns that request it",
       "since": "0.4.9",
+      "state": "supported",
+      "contract": "Docs/project-plugins.md"
+    },
+    {
+      "id": "image-editor-project-workspace",
+      "title": "Image Editor project root access, installation defaults and sandboxed plugin shells",
+      "since": "0.4.10",
       "state": "supported",
       "contract": "Docs/project-plugins.md"
     }

@@ -2,7 +2,7 @@ import { operationError } from "../openapi/operation-errors";
 import { Injectable } from "@nestjs/common";
 import { spawn, ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { isAbsolute } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { PluginActor, profileId, RuntimeSettings } from "./plugin-types";
 
@@ -80,6 +80,14 @@ export class PluginWorker {
       "--workdir",
       options.cwd ? workerDirectory(options.cwd) : "/tmp",
     ];
+    // Only session processes start the native Linux shell sandbox. Management
+    // processes keep the engine default. Resolve from the API release, never cwd.
+    if (options.cwd && args[0] === "app-server")
+      flags.push(
+        "--security-opt",
+        "seccomp=" +
+          resolve(__dirname, "../../deploy/plugin-session-seccomp.json"),
+      );
     const env = this.dockerEnvironment();
     // Docker forwards only named variables. Their values stay out of argv.
     for (const [key, val] of Object.entries(options.env ?? {}))

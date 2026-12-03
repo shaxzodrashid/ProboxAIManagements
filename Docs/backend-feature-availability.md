@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.4.9**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.4.10**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -42,6 +42,7 @@ Available since refers to the first tracked Git release containing this bounded 
 | Admitted human group text with keyed retry recovery                                   | 0.3.0           | foundation | [Contract](../Docs/group-text-sending-contracts.md)            |
 | Human task edits, assignees, checklists, comments and moves                           | 0.2.0-dev.1     | foundation | [Contract](../Docs/human-task-collaboration-contracts.md)      |
 | Optional plain bio, limit1000 and private default                                     | 0.2.0-dev.1     | supported  | [Contract](../Docs/human-task-query-bio-evidence.md)           |
+| Image Editor project root access, installation defaults and sandboxed plugin shells   | 0.4.10          | supported  | [Contract](../Docs/project-plugins.md)                         |
 | Image Editor tool readiness for turns that request it                                 | 0.4.9           | supported  | [Contract](../Docs/project-plugins.md)                         |
 | Bounded initialization event recovery                                                 | 0.2.0-dev.1     | supported  | [Contract](../Docs/initialization-event-readback-contracts.md) |
 | Installation-wide model and reasoning effort management with a shared Codex catalog   | 0.3.8           | supported  | [Contract](../Docs/MODEL_PROVIDER_SESSION_MANAGEMENT.md)       |
@@ -93,6 +94,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.4.10**: `refs/tags/v0.4.10`, production, not-deployed.
 - **0.4.9**: `refs/tags/v0.4.9`, production, not-deployed.
 - **0.4.8**: `refs/tags/v0.4.8`, production, not-deployed.
 - **0.4.7**: `refs/tags/v0.4.7`, production, not-deployed.

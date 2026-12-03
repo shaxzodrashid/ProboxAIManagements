@@ -7,6 +7,7 @@ import {
   type ProcessCommand,
 } from "../plugins/plugin-worker";
 import { stageWorkerInput } from "../plugins/worker-input";
+import { prepareEditorWorkspace } from "../plugins/worker-workspace";
 import type { PluginActor } from "../plugins/plugin-types";
 import {
   ChildProcessWithoutNullStreams,
@@ -205,6 +206,30 @@ export class ProboxAiRunner implements OnModuleDestroy {
       if (this.processes.has(options.sessionId))
         throw new Error("Session runner is already tracked");
       if (catalog && profile && actor) {
+        if (projectEditor) {
+          try {
+            await prepareEditorWorkspace(
+              this.plugins!.worker,
+              actor,
+              options.cwd,
+              sandbox !== "read-only",
+              catalog.path,
+            );
+          } catch (error) {
+            if (requestsImageEditor(options.prompt)) throw error;
+            await onEvent({
+              type: "runner.stderr",
+              payload: {
+                source: "RUNNER_STDERR",
+                text: "Image Editor workspace preparation failed. Continuing with the existing project permissions.\n",
+              },
+              rawLine: "",
+            });
+          }
+          if (options.beforeSpawn && !(await options.beforeSpawn())) return -1;
+          if (this.processes.has(options.sessionId))
+            throw new Error("Session runner is already tracked");
+        }
         command = this.plugins!.worker.command(
           actor,
           [...args, ...configArgs(profile.settings.config)],
@@ -306,7 +331,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
       (item) => {
         if (
           command &&
-          process.platform === "win32" &&
+          (projectEditor || process.platform === "win32") &&
           typeof item.path === "string" &&
           item.path.startsWith("/workspace/")
         ) {

@@ -1,5 +1,7 @@
-export const imageEditorServer = "image-editor";
-export const imageEditorSelector = "image-editor@image-editor-local";
+export {
+  imageEditorServer,
+  imageEditorSelector,
+} from "../plugins/plugin-types";
 
 const failureCodes = [
   "IMAGE_EDITOR_STARTUP_FAILED",

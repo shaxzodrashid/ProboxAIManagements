@@ -68,6 +68,8 @@ describe("Image Editor turn readiness", () => {
         {
           ...options,
           threadId,
+          cwd: "/srv/apps/private-project",
+          sandbox: "workspace-write",
           imageEditor: { selected: true, installed: true },
         },
         async () => {},
@@ -81,6 +83,12 @@ describe("Image Editor turn readiness", () => {
       const check = f.requests.find(
         (entry) => entry.method === "mcpServerStatus/list",
       )!;
+      expect(
+        f.requests.find(
+          (entry) =>
+            entry.method === (threadId ? "thread/resume" : "thread/start"),
+        )?.params.runtimeWorkspaceRoots,
+      ).toEqual(["/srv/apps/private-project", "/workspace"]);
       expect(check.params).toEqual({
         threadId: "thread",
         serverName: "image-editor",

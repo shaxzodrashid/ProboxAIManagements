@@ -1,5 +1,18 @@
 # Backend changelog
 
+## 0.4.10 — Image Editor project access and plugin session shells
+
+- The rootless worker can create Image Editor projects and export files at the
+  selected project root. The backend prepares access to service-owned files
+  when a session starts. Read-only and Plan sessions keep a read-only mount.
+- Installing the bundled Image Editor approves its local tools by default,
+  including for existing installations. Explicit project rules still apply.
+- Native shell commands can run inside the plugin session sandbox. Project
+  files remain subject to the session's read-only or workspace-write setting.
+
+The database schema, dependencies and worker image are unchanged from v0.4.9.
+See the [app2 rollout and worker checks](Docs/release-0.4.10-rollout.md).
+
 ## 0.4.9 — Image Editor readiness in AI Sessions
 
 - Turns that request Image Editor wait for its tools on the session's own

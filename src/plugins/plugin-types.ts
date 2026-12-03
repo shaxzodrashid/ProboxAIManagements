@@ -10,6 +10,8 @@ import {
 } from "node:crypto";
 
 export type PluginActor = { projectId: string; userId: string };
+export const imageEditorServer = "image-editor";
+export const imageEditorSelector = "image-editor@image-editor-local";
 export type ConnectionKind =
   | "oauth"
   | "mixed"

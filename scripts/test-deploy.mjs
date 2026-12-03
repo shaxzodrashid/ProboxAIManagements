@@ -294,6 +294,16 @@ scenario("healthy", "unknown", 2, ({ calls }) => assert.equal(calls, ""));
 scenario("lock-busy", "restart", 75, unchanged);
 scenario("root-user", "restart", 2, unchanged);
 scenario(
+  "release-pin-mismatch",
+  "restart",
+  2,
+  ({ calls, ...fixture }) => {
+    unchanged({ calls, ...fixture });
+    assert(!calls.includes("pnpm:install"));
+  },
+  { PROBOX_DEPLOY_EXPECTED_COMMIT: "c".repeat(40) },
+);
+scenario(
   "candidate-new-migration-pending",
   "restart",
   1,
@@ -327,20 +337,26 @@ scenario("stopped", "status", 3);
 scenario("healthy", "logs", 0, ({ result }) =>
   assert(result.stdout.includes("sandbox journal")),
 );
-scenario("healthy", "restart", 0, ({ root, calls, current, old }) => {
-  assert.notEqual(realpathSync(current), realpathSync(old));
-  assert.equal(
-    readFileSync(join(current, ".deployment-commit"), "utf8").trim(),
-    "b".repeat(40),
-  );
-  assert(calls.indexOf("pnpm:build") < calls.indexOf("systemctl:stop"));
-  assert(
-    calls.indexOf("candidate-migration-scope:") <
-      calls.indexOf("systemctl:stop"),
-  );
-  assert(calls.indexOf("node:--env-file=") < calls.indexOf("systemctl:stop"));
-  assert.equal(readFileSync(join(root, "active"), "utf8").trim(), "1");
-});
+scenario(
+  "healthy",
+  "restart",
+  0,
+  ({ root, calls, current, old }) => {
+    assert.notEqual(realpathSync(current), realpathSync(old));
+    assert.equal(
+      readFileSync(join(current, ".deployment-commit"), "utf8").trim(),
+      "b".repeat(40),
+    );
+    assert(calls.indexOf("pnpm:build") < calls.indexOf("systemctl:stop"));
+    assert(
+      calls.indexOf("candidate-migration-scope:") <
+        calls.indexOf("systemctl:stop"),
+    );
+    assert(calls.indexOf("node:--env-file=") < calls.indexOf("systemctl:stop"));
+    assert.equal(readFileSync(join(root, "active"), "utf8").trim(), "1");
+  },
+  { PROBOX_DEPLOY_EXPECTED_COMMIT: "b".repeat(40) },
+);
 scenario("initial", "deploy", 0, ({ current }) =>
   assert.equal(
     JSON.parse(readFileSync(join(current, "package.json"))).version,

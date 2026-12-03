@@ -18,6 +18,7 @@ Required: PROBOX_DEPLOY_STATE (absolute directory outside the source checkout),
           PROBOX_DEPLOY_ENV_FILES (newline-separated files in systemd order).
 Optional: PROBOX_DEPLOY_REPO (this script's checkout),
           PROBOX_DEPLOY_SERVICE=proboxai.service, PROBOX_DEPLOY_REMOTE=origin,
+          PROBOX_DEPLOY_EXPECTED_COMMIT (full commit required for this update),
           PROBOX_DEPLOY_NODE=/usr/bin/node, PROBOX_DEPLOY_USE_SUDO=0,
           PROBOX_DEPLOY_HEALTH_URL=http://127.0.0.1:3000/api/v1/health/ready,
           PROBOX_DEPLOY_HEALTH_TIMEOUT=120 (seconds; maximum 600).
@@ -177,6 +178,7 @@ case "$command_name" in
     git -C "$repo" fetch --quiet "$remote" "refs/heads/main:refs/remotes/$remote/main" >>"$operation_log" 2>&1 || die "Fetch failed; inspect private log $operation_log"
     revision=$(git -C "$repo" rev-parse "refs/remotes/$remote/main")
     [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || die 'Remote main does not resolve to a commit' 2
+    [[ -z "${PROBOX_DEPLOY_EXPECTED_COMMIT:-}" || "$revision" = "$PROBOX_DEPLOY_EXPECTED_COMMIT" ]] || die 'Fetched main differs from the requested release commit; service untouched' 2
     git -C "$repo" merge-base --is-ancestor "$base" "$revision" || die 'Source checkout diverges from remote main; no reset or force update performed' 2
     candidate=$(mktemp -d "$state/releases/$revision.XXXXXX")
     git -C "$repo" archive "$revision" | tar -xf - -C "$candidate"
