@@ -23,8 +23,12 @@ class WorkerLauncher(unittest.TestCase):
             with self.subTest(message=message), patch("subprocess.run") as run, patch("os.execv") as execute:
                 run.return_value = subprocess.CompletedProcess([], 1, stderr=message + b"\n")
                 wrapper["main"](original.copy())
-                self.assertEqual(run.call_args.args[0][-2:], ["--", "/bin/true"])
-                self.assertNotIn("/bin/echo", run.call_args.args[0])
+                run.assert_called_once()
+                # call_args is an (args, kwargs) tuple, including on Python 3.6/3.7.
+                positional, _ = run.call_args
+                (probe_command,) = positional
+                self.assertEqual(probe_command[-2:], ["--", "/bin/true"])
+                self.assertNotIn("/bin/echo", probe_command)
                 execute.assert_called_once_with(stock, [stock, *private])
 
     def test_supported_kernel_uses_the_original_argv(self):

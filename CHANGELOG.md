@@ -1,5 +1,14 @@
 # Backend changelog
 
+## 0.4.12 — app2 preflight compatibility with older Python
+
+The worker launcher test reads the mock's recorded arguments in the tuple
+format supported by Python 3.6 and later. All launcher assertions and real
+worker checks still run before activation. This patch leaves the v0.4.11
+application and worker launcher unchanged.
+
+See the [app2 deployment commands](Docs/release-0.4.12-rollout.md).
+
 ## 0.4.11 — native shell startup on rootless plugin workers
 
 - Native shell commands can start when the worker kernel denies a private
