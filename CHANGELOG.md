@@ -1,5 +1,16 @@
 # Backend changelog
 
+## 0.4.11 — native shell startup on rootless plugin workers
+
+- Native shell commands can start when the worker kernel denies a private
+  procfs mount. On that host the shell gets an empty, read-only `/proc`.
+  Hosts that permit the mount keep their normal private process information.
+- The app2 preflight exercises both the configured worker and a worker with
+  procfs mounting explicitly denied. It reports the shell's stderr on failure.
+
+Upgrade directly from v0.4.9 with the current worker image and database schema.
+See the [app2 deployment commands](Docs/release-0.4.11-rollout.md).
+
 ## 0.4.10 — Image Editor project access and plugin session shells
 
 - The rootless worker can create Image Editor projects and export files at the

@@ -8,6 +8,7 @@ import {
   rmSync,
   symlinkSync,
   realpathSync,
+  statSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve, dirname, basename, join } from "node:path";
@@ -100,6 +101,14 @@ function scenario(name, command, expected, check, overrides = {}) {
         version: name === "prerelease" ? "0.2.0-dev.1" : "0.2.0",
       }),
     );
+    if (name === "plugin-launcher-mode") {
+      mkdirSync(join(template, "deploy"));
+      writeFileSync(
+        join(template, "deploy", "plugin-session-bwrap"),
+        "fixture",
+        { mode: 0o600 },
+      );
+    }
     if (name.startsWith("browser-gateway-")) {
       if (name !== "browser-gateway-disabled")
         writeFileSync(
@@ -323,6 +332,11 @@ for (const name of [
   scenario(name, "restart", name === "migration-pending" ? 1 : 2, unchanged);
 scenario("fetch-fail", "restart", 1, unchanged);
 scenario("build-fail", "restart", 1, unchanged);
+scenario("plugin-launcher-mode", "restart", 0, ({ current }) => {
+  const launcher = join(current, "deploy", "plugin-session-bwrap");
+  assert.equal(readFileSync(launcher, "utf8"), "fixture");
+  if (!windows) assert.equal(statSync(launcher).mode & 0o777, 0o555);
+});
 scenario("healthy", "stop", 0, ({ root, calls }) => {
   assert.equal(readFileSync(join(root, "active"), "utf8").trim(), "0");
   assert(!calls.includes("git:") && !calls.includes("pnpm:"));

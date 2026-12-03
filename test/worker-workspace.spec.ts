@@ -1,7 +1,10 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createHash } from "node:crypto";
-import { PluginWorker } from "../src/plugins/plugin-worker";
+import {
+  PluginWorker,
+  useWorkerProcfsProbe,
+} from "../src/plugins/plugin-worker";
 import { rootlessWorkspaceUid } from "../src/plugins/worker-workspace";
 
 describe("worker filesystem identity", () => {
@@ -37,6 +40,7 @@ it("uses a default-deny seccomp profile only for plugin sessions, keeping manage
   const env = jest.replaceProperty(process, "env", {
     ...process.env,
     PROBOXAI_PLUGIN_IMAGE: "fixture",
+    PROBOXAI_PLUGIN_PROCFS_COMPAT: "true",
   });
   try {
     const worker = new PluginWorker();
@@ -64,6 +68,15 @@ it("uses a default-deny seccomp profile only for plugin sessions, keeping manage
     expect(worker.command(actor, ["app-server"]).args).not.toContain(
       "seccomp=" + profile,
     );
+    const launcher =
+      "type=bind,source=" +
+      resolve(__dirname, "../deploy/plugin-session-bwrap") +
+      ",target=/usr/local/bin/bwrap,readonly";
+    expect(session.args).toContain(launcher);
+    expect(worker.command(actor, ["app-server"]).args).not.toContain(launcher);
+    expect(
+      worker.command(actor, ["plugin", "list"], { cwd }).args,
+    ).not.toContain(launcher);
     const spec = JSON.parse(readFileSync(profile, "utf8"));
     expect(spec.defaultAction).toBe("SCMP_ACT_ERRNO");
     const additions = spec.syscalls.splice(-3);
@@ -94,4 +107,19 @@ it("uses a default-deny seccomp profile only for plugin sessions, keeping manage
   } finally {
     env.restore();
   }
+});
+
+it("automatically selects the local service user's rootless socket and honors an explicit override", () => {
+  const local = "unix:///run/user/461/docker.sock";
+  expect(useWorkerProcfsProbe("", "linux", local, 461)).toBe(true);
+  expect(useWorkerProcfsProbe("", "linux", local, 912)).toBe(false);
+  expect(
+    useWorkerProcfsProbe("", "linux", "unix:///var/run/docker.sock", 0),
+  ).toBe(false);
+  expect(useWorkerProcfsProbe("", "linux", "tcp://fixture:2376", 461)).toBe(
+    false,
+  );
+  expect(useWorkerProcfsProbe("", "win32", local, 461)).toBe(false);
+  expect(useWorkerProcfsProbe("false", "linux", local, 461)).toBe(false);
+  expect(useWorkerProcfsProbe("true", "win32", "", 0)).toBe(true);
 });

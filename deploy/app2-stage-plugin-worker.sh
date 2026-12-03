@@ -13,6 +13,7 @@ if [[ $mode == catalog ]]; then
   [[ $base_image =~ ^sha256:[0-9a-f]{64}$ ]] || fail 'Supply the image ID from the operator worker smoke test.'
   catalog_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/curated-catalog" && pwd -P)
   [[ -r $catalog_dir/Dockerfile && -r $catalog_dir/codex ]] || fail 'Missing catalog build files.'
+  # shellcheck source=curated-catalog/stage.sh
   source "$catalog_dir/stage.sh"
 fi
 [[ $(id -u) == 0 ]] || fail 'Run this from the app2 root console.'

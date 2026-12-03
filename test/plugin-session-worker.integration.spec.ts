@@ -96,26 +96,79 @@ const image = process.env.PROBOXAI_PLUGIN_TEST_IMAGE;
   120000,
 );
 
-(image ? it : it.skip)(
-  "creates and exports at a private project root and executes bounded native shell commands",
-  async () => {
+(image ? it : it.skip).each([false, true])(
+  "creates and exports at a private project root and executes bounded native shell commands (force a procfs mount denial: %s)",
+  async (denyProc) => {
     const env = jest.replaceProperty(process, "env", {
       ...process.env,
       PROBOXAI_PLUGIN_IMAGE: image,
+      ...(denyProc ? { PROBOXAI_PLUGIN_PROCFS_COMPAT: "true" } : {}),
     });
     const actor = { projectId: randomUUID(), userId: randomUUID() };
     // Keep the fixture visible to a rootless daemon even when the API has PrivateTmp.
     const base = await mkdtemp(join(homedir(), ".probox-worker-test-"));
-    const cwd = join(base, "project"),
-      native = workerDirectory(cwd);
+    const cwd = join(base, "project");
+    const containerCwd = workerDirectory(cwd);
+    // Docker Desktop normally spells the only mount /workspace. Include the
+    // second Linux-style alias in the denied-mount case on that host too.
+    const native =
+      denyProc && process.platform === "win32"
+        ? "/srv/proboxai/fixture-" + actor.projectId + "/project"
+        : containerCwd;
     const worker = new PluginWorker();
     const command = worker.command.bind(worker);
+    const restrictedProfile = join(base, "deny-proc-mount.json");
     jest.spyOn(worker, "command").mockImplementation((...args) => {
       const cmd = command(...args);
       cmd.args.splice(1, 0, "--network=none", "--pull=never");
+      if (native !== containerCwd && args[2]?.cwd) {
+        const mount = cmd.args.findIndex(
+          (s) =>
+            s.startsWith("type=bind,source=") &&
+            s.includes(",target=/workspace"),
+        );
+        if (mount === -1) throw new Error("Missing the editor fixture mount");
+        cmd.args[cmd.args.indexOf("--workdir") + 1] = native;
+        cmd.args.splice(
+          mount + 1,
+          0,
+          "--mount",
+          cmd.args[mount]!.replace(",target=/workspace", ",target=" + native),
+        );
+      }
+      const i = cmd.args.findIndex((value) => value.startsWith("seccomp="));
+      if (denyProc && i >= 0) cmd.args[i] = "seccomp=" + restrictedProfile;
       return cmd;
     });
     try {
+      if (denyProc) {
+        const profile = JSON.parse(
+          await readFile(
+            resolve(__dirname, "../deploy/plugin-session-seccomp.json"),
+            "utf8",
+          ),
+        );
+        // Tighten the existing mount allows. Bubblewrap mounts private procfs
+        // with MS_NOSUID | MS_NODEV | MS_NOEXEC (14). The default is EPERM.
+        type Rule = { names: string[]; action: string; args?: object[] };
+        profile.syscalls = profile.syscalls.flatMap((rule: Rule) => {
+          if (rule.action !== "SCMP_ACT_ALLOW" || !rule.names.includes("mount"))
+            return [rule];
+          const rest = rule.names.filter((name) => name !== "mount");
+          return [
+            ...(rest.length ? [{ ...rule, names: rest }] : []),
+            {
+              ...rule,
+              names: ["mount"],
+              args: [
+                ...(rule.args ?? []),
+                { index: 3, op: "SCMP_CMP_NE", value: 14 },
+              ],
+            },
+          ];
+        });
+        await writeFile(restrictedProfile, JSON.stringify(profile));
+      }
       await mkdir(cwd, { mode: 0o700 });
       await mkdir(join(cwd, "assets"), { mode: 0o700 });
       await writeFile(join(cwd, "assets", "private.txt"), "project input", {
@@ -234,7 +287,10 @@ const image = process.env.PROBOXAI_PLUGIN_TEST_IMAGE;
                 sandboxPolicy: writable
                   ? {
                       type: "workspaceWrite",
-                      writableRoots: [native],
+                      writableRoots:
+                        native === "/workspace"
+                          ? [native]
+                          : [native, "/workspace"],
                       networkAccess: false,
                       excludeTmpdirEnvVar: true,
                       excludeSlashTmp: true,
@@ -242,13 +298,30 @@ const image = process.env.PROBOXAI_PLUGIN_TEST_IMAGE;
                   : { type: "readOnly", networkAccess: false },
               },
             );
-          expect(await exec("cat assets/private.txt")).toMatchObject({
-            exitCode: 0,
-            stdout: "project input",
-          });
+          const success = async (script: string) => {
+            const result = await exec(script);
+            if (result.exitCode !== 0)
+              throw new Error(
+                `Worker command failed (writable=${writable}, forced procfs denial=${denyProc}, exit ${result.exitCode}): ${result.stderr.slice(0, 1500)}`,
+              );
+            return result.stdout;
+          };
+          expect(await success("cat assets/private.txt")).toBe("project input");
+          expect(await success("cat /workspace/assets/private.txt")).toBe(
+            "project input",
+          );
+          if (denyProc) {
+            await success(
+              'test -z "$(ls -A /proc)" && test ! -w /proc && test ! -e /proc/self',
+            );
+            await success(
+              `/usr/local/bin/python3 -Ic 'import os; assert os.statvfs("/proc").f_flag & os.ST_RDONLY'`,
+            );
+            expect(await success("node -p '6 * 7'")).toBe("42\n");
+          }
           const written = await exec("echo shell > assets/shell-output");
           if (writable) {
-            expect(written).toMatchObject({ exitCode: 0 });
+            expect(written).toMatchObject({ exitCode: 0, stderr: "" });
             expect(
               await readFile(join(cwd, "assets", "shell-output"), "utf8"),
             ).toBe("shell\n");

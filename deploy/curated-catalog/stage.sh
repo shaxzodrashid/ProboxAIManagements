@@ -89,15 +89,26 @@ node -e 'const x = require("/tmp/install.json"); if (x.pluginId !== "notion@open
 CHECK
   # Check the actual native shell in the staged rootless image. A successful
   # plugin catalog or MCP handshake does not exercise Bubblewrap.
-  engine run --rm -i --init --network none --read-only --cap-drop=ALL --security-opt=no-new-privileges \
-    --security-opt "seccomp=$catalog_dir/../plugin-session-seccomp.json" --pids-limit=512 \
-    --tmpfs '/tmp:rw,nosuid,nodev' --tmpfs '/workspace:rw,nosuid,nodev,uid=1000,gid=1000,mode=0700' \
-    --volume /profile --env HOME=/profile --env CODEX_HOME=/profile/.codex \
-    --workdir /workspace --entrypoint sh "$image" -es <<'CHECK_SHELL'
+  (
+    # Rootless Docker and the API may have separate /tmp mounts. The private
+    # parent is service-owned and the worker sees a single read-only executable.
+    local runtime
+    runtime=$(as_worker mktemp -d "$user_home/.probox-plugin-stage.XXXXXXXX")
+    trap 'as_worker rm -f -- "$runtime/bwrap" "$runtime/seccomp.json"; as_worker rmdir -- "$runtime"' EXIT
+    as_worker tee "$runtime/bwrap" < "$catalog_dir/../plugin-session-bwrap" >/dev/null
+    as_worker chmod 0555 "$runtime/bwrap"
+    as_worker tee "$runtime/seccomp.json" < "$catalog_dir/../plugin-session-seccomp.json" >/dev/null
+    engine run --rm -i --init --network none --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+      --security-opt "seccomp=$runtime/seccomp.json" --pids-limit=512 \
+      --mount "type=bind,source=$runtime/bwrap,target=/usr/local/bin/bwrap,readonly" \
+      --tmpfs '/tmp:rw,nosuid,nodev' --tmpfs '/workspace:rw,nosuid,nodev,uid=1000,gid=1000,mode=0700' \
+      --volume /profile --env HOME=/profile --env CODEX_HOME=/profile/.codex \
+      --workdir /workspace --entrypoint sh "$image" -es <<'CHECK_SHELL'
 codex sandbox -c 'sandbox_mode="workspace-write"' -- sh -ec 'echo verified > shell-check && test ! -w /profile'
 codex sandbox -c 'sandbox_mode="read-only"' -- sh -ec '
   test "$(cat shell-check)" = verified
   if touch readonly-check 2>/dev/null; then exit 1; fi'
 echo 'PLUGIN_SESSION_SHELL=passed'
 CHECK_SHELL
+  )
 }

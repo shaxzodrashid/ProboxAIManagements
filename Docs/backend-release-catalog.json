@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.4.11",
+      "gitRef": "refs/tags/v0.4.11",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.4.10",
       "gitRef": "refs/tags/v0.4.10",
       "channel": "production",
@@ -795,6 +801,13 @@
       "since": "0.4.10",
       "state": "supported",
       "contract": "Docs/project-plugins.md"
+    },
+    {
+      "id": "plugin-shell-private-procfs",
+      "title": "Isolated plugin shells on hosts that deny private procfs mounts",
+      "since": "0.4.11",
+      "state": "supported",
+      "contract": "Docs/release-0.4.11-rollout.md"
     }
   ]
 }

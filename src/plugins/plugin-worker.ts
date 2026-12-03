@@ -13,6 +13,22 @@ export const workerUnavailable = () =>
     "Codex plugin worker unavailable",
     "runPluginWorker",
   );
+// App2 provisions its rootless daemon at the service account's runtime socket.
+// Other worker images continue to use their own launcher unless opted in.
+export function useWorkerProcfsProbe(
+  setting = process.env.PROBOXAI_PLUGIN_PROCFS_COMPAT,
+  platform: NodeJS.Platform = process.platform,
+  socket = process.env.PROBOXAI_PLUGIN_DOCKER_HOST ||
+    (process.env.DOCKER_CONTEXT ? undefined : process.env.DOCKER_HOST),
+  uid = process.geteuid?.(),
+) {
+  if (setting === "true" || setting === "false") return setting === "true";
+  return (
+    platform === "linux" &&
+    !!uid &&
+    socket === `unix:///run/user/${uid}/docker.sock`
+  );
+}
 export function workerDirectory(host: string) {
   return process.platform === "win32" ? "/workspace" : host;
 }
@@ -82,12 +98,26 @@ export class PluginWorker {
     ];
     // Only session processes start the native Linux shell sandbox. Management
     // processes keep the engine default. Resolve from the API release, never cwd.
-    if (options.cwd && args[0] === "app-server")
+    if (options.cwd && args[0] === "app-server") {
       flags.push(
         "--security-opt",
         "seccomp=" +
           resolve(__dirname, "../../deploy/plugin-session-seccomp.json"),
       );
+      if (useWorkerProcfsProbe()) {
+        const launcher = resolve(
+          __dirname,
+          "../../deploy/plugin-session-bwrap",
+        );
+        if (launcher.includes(",")) throw workerUnavailable();
+        flags.push(
+          "--mount",
+          "type=bind,source=" +
+            launcher +
+            ",target=/usr/local/bin/bwrap,readonly",
+        );
+      }
+    }
     const env = this.dockerEnvironment();
     // Docker forwards only named variables. Their values stay out of argv.
     for (const [key, val] of Object.entries(options.env ?? {}))

@@ -1,6 +1,6 @@
 {
   "name": "proboxai",
-  "version": "0.4.10",
+  "version": "0.4.11",
   "packageManager": "pnpm@10.13.1",
   "private": true,
   "description": "ProboxAI programmatic coding-session control plane",

@@ -1,0 +1,73 @@
+#!/usr/local/bin/python3 -I
+"""Preserve Codex's sandbox when a rootless worker cannot mount private procfs."""
+import os
+import subprocess
+import sys
+
+
+STOCK = "/usr/bin/bwrap"
+NAMESPACES = ["--unshare-user", "--unshare-pid", "--unshare-ipc"]
+DENIALS = {
+    f"bwrap: Can't mount proc on {path}: {reason}".encode()
+    for path in ("/proc", "/newroot/proc")
+    for reason in ("Operation not permitted", "Permission denied", "Invalid argument")
+}
+
+
+def proc_request(args):
+    # Match the pinned Codex launcher's option suffix only. Never inspect or
+    # rewrite a command or its arguments following the first separator.
+    if "--" not in args:
+        return None
+    options = args[:args.index("--")]
+    first = 1 if options[:1] == ["--as-pid-1"] else 0
+    if options[first:first + 2] != ["--new-session", "--die-with-parent"]:
+        return None
+    if options[-2:-1] == ["--argv0"]:
+        options = options[:-2]
+    if options[-2:] != ["--cap-drop", "ALL"]:
+        return None
+    options = options[:-2]
+    if options[-2:-1] == ["--chdir"]:
+        options = options[:-2]
+    if options[-2:] != ["--proc", "/proc"]:
+        return None
+    pos = len(options) - 2
+    before = options[:pos]
+    net = before[-1:] == ["--unshare-net"]
+    if net:
+        before = before[:-1]
+    if before[-3:] not in (NAMESPACES, ["--unshare-user", "--unshare-ipc", "--unshare-pid"]):
+        return None
+    return pos, net
+
+
+def main(args):
+    request = proc_request(args)
+    if request is not None:
+        pos, net = request
+        # Probe a fixed, side-effect-free command. A user command runs once.
+        probe = [STOCK, "--new-session", "--die-with-parent", "--ro-bind", "/", "/",
+                 *NAMESPACES, *(["--unshare-net"] if net else []), "--proc", "/proc",
+                 "--cap-drop", "ALL", "--", "/bin/true"]
+        try:
+            result = subprocess.run(probe, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE, cwd="/", env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+                                    timeout=10, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            sys.exit(f"Worker sandbox preflight failed: {exc}")
+        if result.returncode != 0:
+            if result.returncode != 1 or result.stderr.strip() not in DENIALS:
+                # Codex 0.169 also scans preflight stderr. An unexpected error
+                # must not look like permission to select its legacy proc mode.
+                detail = result.stderr[:1024].replace(b"Can't mount proc", b"procfs mount failed")
+                sys.stderr.buffer.write(b"Worker sandbox preflight failed: " + detail)
+                sys.exit(1)
+            # An empty read-only mount hides the parent process table. All
+            # namespace, capability, filesystem and network flags stay intact.
+            args[pos:pos + 2] = ["--perms", "0555", "--tmpfs", "/proc", "--remount-ro", "/proc"]
+    os.execv(STOCK, [STOCK, *args])
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

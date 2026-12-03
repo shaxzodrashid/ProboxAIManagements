@@ -182,6 +182,11 @@ case "$command_name" in
     git -C "$repo" merge-base --is-ancestor "$base" "$revision" || die 'Source checkout diverges from remote main; no reset or force update performed' 2
     candidate=$(mktemp -d "$state/releases/$revision.XXXXXX")
     git -C "$repo" archive "$revision" | tar -xf - -C "$candidate"
+    # The rootless worker mounts only this immutable file. The release and
+    # service directories keep their private modes under the operator's umask.
+    if [[ -f "$candidate/deploy/plugin-session-bwrap" ]]; then
+      chmod 0555 -- "$candidate/deploy/plugin-session-bwrap"
+    fi
     release_version=$(version "$candidate")
     [[ "$release_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || die 'Production rejects dev/prerelease versions; select a stable main release first' 2
     printf '%s\n' "$revision" >"$candidate/.deployment-commit"

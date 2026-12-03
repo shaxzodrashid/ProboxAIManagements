@@ -79,6 +79,8 @@ On app2, the API service and the local rootless Docker daemon run under the acco
 
 Plugin sessions use the API release's `deploy/plugin-session-seccomp.json` to run the native Codex shell inside Bubblewrap. It extends the [Moby 26.1.5 default profile](https://github.com/moby/moby/blob/v26.1.5/profiles/seccomp/default.json) for Bubblewrap's user namespace and filesystem setup. The outer worker retains its read-only root, dropped capabilities, process limit and no-new-privileges setting. Plugin management keeps Docker's default profile. The existing editor worker image can be used with this backend change.
 
+Starting in v0.4.11, sessions on the service account's local `unix:///run/user/<uid>/docker.sock` mount a read-only launcher from the backend release. It uses the image's `/usr/bin/bwrap` and `/usr/local/bin/python3`. Before a shell command requests a new procfs mount, the launcher checks the kernel with `/bin/true`. If that mount is denied, the command gets an empty, read-only `/proc` inside its private PID namespace. Process inspection through `/proc` is unavailable in that case. A different probe error stops the command. Other Docker endpoints keep their image's launcher by default. For a compatible custom worker, set `PROBOXAI_PLUGIN_PROCFS_COMPAT=true` to opt in or `false` to opt out. [App2 rollout and checks](release-0.4.11-rollout.md)
+
 To verify a deployment, run the following from the backend release as the service account, with its plugin Docker endpoint in the environment. The test uses disposable profiles and projects, needs no model credentials or database, and checks a 100×100 PNG, native shell reads and writes, and read-only denials.
 
 ```sh
