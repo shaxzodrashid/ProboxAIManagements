@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.4.13",
+      "gitRef": "refs/tags/v0.4.13",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.4.12",
       "gitRef": "refs/tags/v0.4.12",
       "channel": "production",
@@ -807,6 +813,13 @@
       "since": "0.4.10",
       "state": "supported",
       "contract": "Docs/project-plugins.md"
+    },
+    {
+      "id": "psd-layer-annotations",
+      "title": "Portable PSD layer inspection and revision-pinned session annotations",
+      "since": "0.4.13",
+      "state": "supported",
+      "contract": "Docs/psd-layer-annotation-contract.md"
     },
     {
       "id": "plugin-shell-private-procfs",

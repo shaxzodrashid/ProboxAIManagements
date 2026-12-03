@@ -18,6 +18,7 @@ import {
   getSchemaPath,
 } from "@nestjs/swagger";
 import { SAFE_COMMAND_LABELS } from "./command-disclosure";
+import { LayerAnnotationFields } from "./layer-annotations";
 import {
   PERMISSION_MODES,
   SANDBOX_MODES,
@@ -27,7 +28,7 @@ import {
 
 export type SessionTurnMode = "default" | "plan" | "goal";
 
-class SessionPermissionInputDto {
+class SessionPermissionInputDto extends LayerAnnotationFields {
   @ApiPropertyOptional({
     enum: [...PERMISSION_MODES],
     description:

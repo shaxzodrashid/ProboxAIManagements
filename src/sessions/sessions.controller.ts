@@ -413,6 +413,7 @@ export class SessionsController {
       dto.requestId,
       undefined,
       files,
+      dto.layerAnnotations,
     );
   }
 
@@ -630,6 +631,9 @@ export class SessionsController {
         permissionMode: dto.permissionMode,
         sandbox: dto.sandbox,
         expectedSandbox: dto.expectedSandbox,
+        ...(dto.layerAnnotations?.length
+          ? { layerAnnotations: dto.layerAnnotations }
+          : {}),
       },
       files,
     );

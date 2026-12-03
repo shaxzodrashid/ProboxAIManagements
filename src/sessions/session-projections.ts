@@ -43,15 +43,15 @@ export function sessionResponse(s: ProboxAiSession, viewerId: string) {
   };
 }
 export function turnResponse(t: ProboxAiTurn) {
+  const files = attachmentNames(t.attachmentPaths ?? []).map(historyText);
+  if (t.encryptedPrompt?.startsWith("v2.")) files.push("PSD layer annotation");
   return {
     id: t.id,
     sessionId: t.sessionId,
     requestId: t.requestId,
     codexTurnId: t.codexTurnId,
     prompt: historyText(t.prompt),
-    ...(t.attachmentPaths?.length
-      ? { attachmentNames: attachmentNames(t.attachmentPaths).map(historyText) }
-      : {}),
+    ...(files.length ? { attachmentNames: files } : {}),
     status: t.status,
     inputTokens: t.inputTokens,
     cachedTokens: t.cachedTokens,

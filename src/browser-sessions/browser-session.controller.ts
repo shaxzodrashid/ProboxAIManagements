@@ -200,7 +200,7 @@ export function browserProxyAllowed(method: string, path: string) {
   if (
     method === "GET" &&
     new RegExp(
-      `^(?:users/me/profile/(?:edit|operations/${id})|projects/${id}/(?:files|article-tree|article-documents/${id}/publication))$`,
+      `^(?:users/me/profile/(?:edit|operations/${id})|projects/${id}/(?:files(?:/layer-inspection(?:/preview|/pick-map)?)?|article-tree|article-documents/${id}/publication))$`,
     ).test(path)
   )
     return true;

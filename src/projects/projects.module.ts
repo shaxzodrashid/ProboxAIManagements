@@ -12,6 +12,7 @@ import { ProjectInitializationService } from "./project-initialization.service";
 import { ProjectInitializationEventsService } from "./project-initialization-events.service";
 import { ProjectInitializationsController } from "./project-initializations.controller";
 import { SessionsModule } from "../sessions/sessions.module";
+import { LayerInspectionController } from "./layer-inspection.controller";
 
 @Module({
   imports: [
@@ -24,6 +25,7 @@ import { SessionsModule } from "../sessions/sessions.module";
     ProjectMemberPickerController,
     ProjectArchiveController,
     ProjectsController,
+    LayerInspectionController,
     SettingsController,
     ProjectInitializationsController,
   ],

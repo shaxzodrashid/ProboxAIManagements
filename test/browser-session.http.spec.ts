@@ -70,6 +70,14 @@ describe("browser boundary configuration", () => {
       false,
     );
   });
+  it("allows read-only PSD inspection assets through the browser boundary", () => {
+    const path = `projects/${randomUUID()}/files/layer-inspection`;
+    for (const endpoint of [path, path + "/preview", path + "/pick-map"]) {
+      expect(browserProxyAllowed("GET", endpoint)).toBe(true);
+      expect(browserProxyAllowed("POST", endpoint)).toBe(false);
+    }
+    expect(browserProxyAllowed("GET", path + "/manifest.json")).toBe(false);
+  });
 });
 
 const integration =

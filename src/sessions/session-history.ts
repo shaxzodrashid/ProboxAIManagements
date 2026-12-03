@@ -14,6 +14,7 @@ import {
 } from "./safe-session-event";
 import { operationError } from "../openapi/operation-errors";
 import type { RunnerEvent } from "./proboxai-runner.service";
+import type { LayerAnnotationInput } from "./layer-annotations";
 export const SESSION_ARCHIVE_POLICY_VERSION = 1;
 const unavailable = () =>
   operationError(
@@ -106,9 +107,14 @@ export function protectSessionPrompt(
   sessionId: string,
   turnId: string,
   required = false,
+  layerAnnotations: readonly LayerAnnotationInput[] = [],
 ) {
-  const keys = ring(required);
-  const inputHash = createHash("sha256").update(prompt).digest("hex");
+  const version = layerAnnotations.length ? "v2" : "v1";
+  const input = layerAnnotations.length
+    ? JSON.stringify({ prompt, layerAnnotations })
+    : prompt;
+  const keys = ring(required || layerAnnotations.length > 0);
+  const inputHash = createHash("sha256").update(input).digest("hex");
   if (!keys) return { prompt, encryptedPrompt: null, inputHash };
   const id = process.env.SESSION_INPUT_KEY_ID ?? "";
   const key = keys.get(id);
@@ -116,13 +122,13 @@ export function protectSessionPrompt(
   const iv = randomBytes(12),
     cipher = createCipheriv("aes-256-gcm", key, iv);
   cipher.setAAD(
-    Buffer.from(`proboxai:session-input:v1:${sessionId}:${turnId}`),
+    Buffer.from(`proboxai:session-input:${version}:${sessionId}:${turnId}`),
   );
-  const bytes = Buffer.concat([cipher.update(prompt, "utf8"), cipher.final()]);
+  const bytes = Buffer.concat([cipher.update(input, "utf8"), cipher.final()]);
   return {
     prompt: historyText(prompt),
     encryptedPrompt: [
-      "v1",
+      version,
       id,
       iv.toString("base64url"),
       cipher.getAuthTag().toString("base64url"),
@@ -131,16 +137,25 @@ export function protectSessionPrompt(
     inputHash,
   };
 }
-export function sessionExecutionPrompt(turn: {
+export function sessionExecutionPrompt(
+  turn: Parameters<typeof sessionExecutionInput>[0],
+) {
+  return sessionExecutionInput(turn).prompt;
+}
+
+export function sessionExecutionInput(turn: {
   id: string;
   sessionId: string;
   prompt: string;
   encryptedPrompt?: string | null;
-}) {
-  if (!turn.encryptedPrompt) return turn.prompt;
+}): { prompt: string; layerAnnotations: LayerAnnotationInput[] } {
+  if (!turn.encryptedPrompt)
+    return { prompt: turn.prompt, layerAnnotations: [] };
   try {
     const parts = turn.encryptedPrompt.split(".");
-    if (parts.length !== 5 || parts[0] !== "v1") throw unavailable();
+    const version = parts[0];
+    if (parts.length !== 5 || (version !== "v1" && version !== "v2"))
+      throw unavailable();
     const key = ring(true)!.get(parts[1]!);
     if (!key) throw unavailable();
     const iv = Buffer.from(parts[2]!, "base64url"),
@@ -149,12 +164,20 @@ export function sessionExecutionPrompt(turn: {
     const cipher = createDecipheriv("aes-256-gcm", key, iv);
     cipher.setAuthTag(tag);
     cipher.setAAD(
-      Buffer.from(`proboxai:session-input:v1:${turn.sessionId}:${turn.id}`),
+      Buffer.from(
+        `proboxai:session-input:${version}:${turn.sessionId}:${turn.id}`,
+      ),
     );
-    return Buffer.concat([
+    const data = Buffer.concat([
       cipher.update(Buffer.from(parts[4]!, "base64url")),
       cipher.final(),
     ]).toString("utf8");
+    return version === "v1"
+      ? { prompt: data, layerAnnotations: [] }
+      : (JSON.parse(data) as {
+          prompt: string;
+          layerAnnotations: LayerAnnotationInput[];
+        });
   } catch {
     throw unavailable();
   }

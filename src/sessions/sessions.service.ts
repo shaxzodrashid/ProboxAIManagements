@@ -51,7 +51,7 @@ import {
   historyJson,
   historyText,
   protectSessionPrompt,
-  sessionExecutionPrompt,
+  sessionExecutionInput,
   sessionRuntimeProvenance,
   SESSION_ARCHIVE_POLICY_VERSION,
 } from "./session-history";
@@ -77,6 +77,13 @@ import {
   WorkspaceAttachments,
   type IncomingAttachment,
 } from "./session-attachments";
+import {
+  assertLayerAnnotationLimits,
+  layerAnnotationPrompt,
+  normalizedLayerAnnotations,
+  resolveSessionLayerAnnotations,
+  type LayerAnnotationInput,
+} from "./layer-annotations";
 
 type TurnSelection = Pick<
   RequestFollowUpDto,
@@ -86,6 +93,7 @@ type TurnSelection = Pick<
   | "permissionMode"
   | "sandbox"
   | "expectedSandbox"
+  | "layerAnnotations"
 >;
 
 function sessionModelFields(selection: ResolvedModelSelection) {
@@ -333,7 +341,10 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     const { creationReceipt: _creationReceipt, ...result } =
       await this.acceptCreation(
         actorId,
-        dto,
+        {
+          ...dto,
+          layerAnnotations: normalizedLayerAnnotations(dto.layerAnnotations),
+        },
         start,
         undefined,
         new WorkspaceAttachments(attachments),
@@ -367,6 +378,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       )
     )
       throw new BadRequestException("UUIDv4 creation intent required");
+    const layerAnnotations = normalizedLayerAnnotations(dto.layerAnnotations);
     const normalized = {
       taskId: dto.taskId.toLowerCase(),
       prompt: dto.prompt,
@@ -384,6 +396,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       ...(dto.reasoningEffort === undefined
         ? {}
         : { reasoningEffort: dto.reasoningEffort }),
+      ...(layerAnnotations.length ? { layerAnnotations } : {}),
     };
     const files = new WorkspaceAttachments(attachments);
     const inputHash = createHash("sha256")
@@ -458,6 +471,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     files = new WorkspaceAttachments(),
   ) {
     validateGoalObjective(dto.mode, dto.prompt);
+    const layerAnnotations = dto.layerAnnotations ?? [];
+    assertLayerAnnotationLimits(layerAnnotations, files.count, dto.mode);
     const explicitSelection =
       [dto.providerId, dto.model, dto.reasoningEffort].some(
         (value) => value !== undefined,
@@ -554,6 +569,15 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             sandbox,
           ),
         );
+        if (start && layerAnnotations.length) {
+          await resolveSessionLayerAnnotations(
+            tx,
+            this.paths,
+            actorId,
+            dto.projectId,
+            layerAnnotations,
+          );
+        }
         const sessionId = randomUUID(),
           initialTurnId = start ? randomUUID() : null;
         const protectedInput = start
@@ -562,6 +586,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
               sessionId,
               initialTurnId!,
               !!creation,
+              layerAnnotations,
             )
           : null;
         const attachmentPaths = start ? await files.save(cwd) : [];
@@ -918,6 +943,10 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     requestId = requestId.toLowerCase();
     const customMode = mode === "plan" || mode === "goal";
     const files = new WorkspaceAttachments(attachments);
+    const layerAnnotations = normalizedLayerAnnotations(
+      selection.layerAnnotations,
+    );
+    assertLayerAnnotationLimits(layerAnnotations, files.count, mode);
     const {
       providerId,
       model,
@@ -935,7 +964,12 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       sandbox !== undefined ||
       expectedSandbox !== undefined;
     const hash = createHash("sha256");
-    if (hasSelection || hasPermissionSelection || files.fingerprint) {
+    if (
+      hasSelection ||
+      hasPermissionSelection ||
+      files.fingerprint ||
+      layerAnnotations.length
+    ) {
       // Legacy keys hash UTF-8 text. This prefix cannot occur in a UTF-8 prompt.
       hash
         .update(Buffer.from([0xff]))
@@ -950,6 +984,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             ...(expectedSandbox === undefined ? [] : [{ expectedSandbox }]),
             ...(sandbox === undefined ? [] : [{ sandbox }]),
             ...(files.fingerprint ? [{ attachments: files.fingerprint }] : []),
+            ...(layerAnnotations.length ? [{ layerAnnotations }] : []),
           ]),
         );
     } else {
@@ -1025,7 +1060,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
                   customMode ||
                   hasSelection ||
                   hasPermissionSelection ||
-                  files.fingerprint) ||
+                  files.fingerprint ||
+                  layerAnnotations.length > 0) ||
               prior.requestedById !== actorId
             )
               throw new ConflictException(
@@ -1116,6 +1152,15 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             );
         }
         const attachmentPaths = await files.save(session.cwd);
+        if (layerAnnotations.length) {
+          await resolveSessionLayerAnnotations(
+            tx,
+            this.paths,
+            actorId,
+            session.selectedProjectId,
+            layerAnnotations,
+          );
+        }
         validateGoalObjective(mode, attachmentPrompt(prompt, attachmentPaths));
         await tx.proboxAiSession.update({
           where: { id: sessionId },
@@ -1174,7 +1219,13 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           data: {
             id: turnId,
             sessionId,
-            ...protectSessionPrompt(prompt, sessionId, turnId),
+            ...protectSessionPrompt(
+              prompt,
+              sessionId,
+              turnId,
+              false,
+              layerAnnotations,
+            ),
             ...(attachmentPaths.length ? { attachmentPaths } : {}),
             inputHash,
             requestId,
@@ -1310,7 +1361,17 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       }
       let executionPrompt: string;
       try {
-        executionPrompt = sessionExecutionPrompt(turn);
+        const input = sessionExecutionInput(turn);
+        executionPrompt = layerAnnotationPrompt(
+          input.prompt,
+          await resolveSessionLayerAnnotations(
+            tx,
+            this.paths,
+            turn.requestedById ?? "",
+            session.selectedProjectId,
+            input.layerAnnotations,
+          ),
+        );
       } catch {
         await this.terminal(
           tx,
@@ -1612,10 +1673,12 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       connection: AppServerSession,
       paths: string[],
       images: string[],
+      layerContext: Awaited<ReturnType<typeof resolveSessionLayerAnnotations>>,
     ) => T,
     chatId?: bigint,
     readOnly = false,
     files?: WorkspaceAttachments,
+    layerAnnotations?: readonly LayerAnnotationInput[],
   ): Promise<Awaited<T>> {
     // Dispatch under the same lease and authority fence as interruption. Await
     // replies outside it: the event preceding a reply may need this row lock.
@@ -1672,7 +1735,18 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           paths = await files.save(session.cwd);
           images = await nativeAttachmentImages(session.cwd, paths);
         }
-        const result = Promise.resolve(action(connection, paths, images)).then(
+        const layerContext = layerAnnotations?.length
+          ? await resolveSessionLayerAnnotations(
+              tx,
+              this.paths,
+              actorId,
+              session.selectedProjectId,
+              layerAnnotations,
+            )
+          : [];
+        const result = Promise.resolve(
+          action(connection, paths, images, layerContext),
+        ).then(
           (value) => ({ ok: true as const, value }),
           () => ({ ok: false as const }),
         );
@@ -1697,9 +1771,12 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     requestId: string,
     chatId?: bigint,
     attachments?: IncomingAttachment[],
+    annotations?: readonly LayerAnnotationInput[],
   ) {
     const files = new WorkspaceAttachments(attachments);
-    if (!text.length && !files.fingerprint)
+    const layerAnnotations = normalizedLayerAnnotations(annotations);
+    assertLayerAnnotationLimits(layerAnnotations, files.count);
+    if (!text.length && !files.fingerprint && !layerAnnotations.length)
       throw new BadRequestException("Include a prompt or an attachment");
     let dispatched = false;
     try {
@@ -1707,9 +1784,10 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         actorId,
         sessionId,
         turnId,
-        async (connection, paths, images) => {
+        async (connection, paths, images, layerContext) => {
+          const input = layerAnnotationPrompt(text, layerContext);
           const reply = files.fingerprint
-            ? connection.steer(text, requestId, {
+            ? connection.steer(input, requestId, {
                 paths,
                 images,
                 fingerprint: files.fingerprint,
@@ -1717,7 +1795,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
                   dispatched = true;
                 },
               })
-            : connection.steer(text, requestId);
+            : connection.steer(input, requestId);
           if (!reply)
             throw new ConflictException("The turn is not ready for steering");
           await reply;
@@ -1726,6 +1804,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         chatId,
         false,
         files,
+        layerAnnotations,
       );
     } finally {
       if (!dispatched) await files.discard();
@@ -1996,6 +2075,28 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             now,
           );
           return false;
+        }
+        if (t.encryptedPrompt?.startsWith("v2.")) {
+          try {
+            await resolveSessionLayerAnnotations(
+              tx,
+              this.paths,
+              t.requestedById ?? "",
+              s.selectedProjectId,
+              sessionExecutionInput(t).layerAnnotations,
+            );
+          } catch {
+            await this.terminal(
+              tx,
+              s,
+              turnId,
+              "FAILED",
+              "NOT_STARTED",
+              "INPUT_UNAVAILABLE",
+              now,
+            );
+            return false;
+          }
         }
         return true;
       } catch (error) {

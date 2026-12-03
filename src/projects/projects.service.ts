@@ -2,6 +2,7 @@ import {
   deletionRequestResponse,
   deletionAuditResponse,
 } from "./project-deletion-contracts";
+import { projectReadAccess } from "../authorization/project-read-access";
 import {
   DurableFileDeletion,
   fileEvidence,
@@ -1958,10 +1959,8 @@ export class ProjectsService {
       actor.workspaceId,
       projectId,
     );
-    const sensitive =
-      hasPermission(actor, Permissions.PROJECTS_READ_ALL) ||
-      project.members.some((member) => member.userId === actor.id);
-    if (!sensitive && !project.readAccessEnabled)
+    const { sensitive, allowed } = projectReadAccess(actor, project);
+    if (!allowed)
       throw new ForbiddenException("You do not have access to this project");
     return { project, sensitive };
   }

@@ -116,6 +116,10 @@ export class WorkspaceAttachments {
   private directory?: string;
   readonly fingerprint: string | undefined;
 
+  get count() {
+    return this.incoming.length;
+  }
+
   constructor(private readonly incoming: readonly IncomingAttachment[] = []) {
     if (incoming.length > SESSION_ATTACHMENT_COUNT)
       throw new BadRequestException("Attach up to 10 files per message.");

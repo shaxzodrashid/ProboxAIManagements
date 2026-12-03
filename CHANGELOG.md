@@ -1,5 +1,14 @@
 # Backend changelog
 
+## 0.4.13 — PSD layer annotations
+
+- Read revision-pinned layer inspections and accept structured review notes
+  in managed sessions using the existing project Files permissions.
+- Upgrade the hosted Image Editor runtime to emit portable inspection bundles.
+  The rollout uses the existing database schema.
+
+See the [app2 deployment commands](Docs/release-0.4.13-rollout.md).
+
 ## 0.4.12 — app2 preflight compatibility with older Python
 
 The worker launcher test reads the mock's recorded arguments in the tuple

@@ -211,6 +211,19 @@ case "$command_name" in
       cd -- "$candidate"
       env -i PATH="$PATH" HOME="$HOME" "$node" "${node_env_args[@]}" "$candidate/node_modules/prisma/build/index.js" migrate status --schema "$candidate/prisma/schema.prisma"
     ) >>"$operation_log" 2>&1 || die "Database migration status is not ready; use the explicit operator migration policy. Inspect private log $operation_log"
+    if [[ ${PROBOX_DEPLOY_REQUIRE_IDLE:-0} == 1 ]]; then
+      (
+        cd -- "$candidate"
+        env -i PATH="$PATH" HOME="$HOME" "$node" "${node_env_args[@]}" -e '
+          const { PrismaClient } = require("@prisma/client");
+          const db = new PrismaClient();
+          db.proboxAiTurn.count({ where: { status: { in: ["QUEUED", "RUNNING"] } } })
+            .then(n => { console.log("Pending or active turns:", n); if (n) process.exitCode = 1; })
+            .catch(() => { console.error("Could not check for active turns"); process.exitCode = 2; })
+            .finally(() => db.$disconnect());
+        '
+      ) >>"$operation_log" 2>&1 || die "Active turns or an unavailable turn check. Existing service untouched. Inspect private log $operation_log"
+    fi
     [[ "$(git -C "$repo" rev-parse HEAD)" = "$base" && -z "$(git -C "$repo" status --porcelain --untracked-files=all)" ]] || die 'Source checkout changed during preparation; service untouched' 2
     git -C "$repo" merge --ff-only "$revision" >>"$operation_log" 2>&1 || die "Fast-forward update failed; service untouched. Inspect private log $operation_log"
     log "Prepared stable release $release_version at $revision; switching backend"

@@ -10,8 +10,9 @@ import {
   Min,
   MinLength,
 } from "class-validator";
+import { LayerAnnotationFields } from "./layer-annotations";
 
-export class SteerTurnDto {
+export class SteerTurnDto extends LayerAnnotationFields {
   @ApiProperty({ format: "uuid" })
   @IsUUID("4")
   requestId!: string;
