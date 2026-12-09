@@ -40,6 +40,7 @@ export function workerInputPath(host: string) {
 export interface LaunchOptions {
   cwd?: string;
   writable?: boolean;
+  managedInputs?: string;
   imageEditorWorkspace?: boolean;
   env?: NodeJS.ProcessEnv;
   entrypoint?: string;
@@ -146,7 +147,7 @@ export class PluginWorker {
         options.imageEditorWorkspace && directory !== "/workspace"
           ? [directory, "/workspace"]
           : [directory];
-      for (const target of targets)
+      for (const target of targets) {
         flags.push(
           "--mount",
           "type=bind,source=" +
@@ -155,6 +156,22 @@ export class PluginWorker {
             target +
             (options.writable ? "" : ",readonly"),
         );
+        if (options.managedInputs) {
+          if (
+            !isAbsolute(options.managedInputs) ||
+            options.managedInputs.includes(",")
+          )
+            throw workerUnavailable();
+          flags.push(
+            "--mount",
+            "type=bind,source=" +
+              options.managedInputs +
+              ",target=" +
+              target +
+              "/inputs,readonly",
+          );
+        }
+      }
     }
     flags.push("--entrypoint", options.entrypoint ?? "codex", image, ...args);
     return { bin: "docker", args: flags, env, container: name };

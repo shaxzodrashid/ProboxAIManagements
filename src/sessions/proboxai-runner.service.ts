@@ -7,6 +7,7 @@ import {
   type ProcessCommand,
 } from "../plugins/plugin-worker";
 import { stageWorkerInput } from "../plugins/worker-input";
+import { workspacePaths } from "../library/library-workspace";
 import { prepareEditorWorkspace } from "../plugins/worker-workspace";
 import type { PluginActor } from "../plugins/plugin-types";
 import {
@@ -51,6 +52,7 @@ import {
 } from "./session-permissions";
 
 export interface RunnerOptions {
+  managedWorkspaceId?: string;
   archiveToDatabase?: boolean;
   sessionId: string;
   turnId?: string;
@@ -113,7 +115,17 @@ export class ProboxAiRunner implements OnModuleDestroy {
       `${options.sessionId}:${options.turnId ?? ""}`,
       "NOT_STARTED",
     );
-    this.assertSafeCwd(options.cwd);
+    const managed = options.managedWorkspaceId
+      ? workspacePaths(options.managedWorkspaceId)
+      : null;
+    if (managed) {
+      if (
+        managed.work !== options.cwd ||
+        options.sandbox === "danger-full-access" ||
+        options.permissionMode === "full-access"
+      )
+        throw new Error("Invalid managed workspace");
+    } else this.assertSafeCwd(options.cwd);
     const bin = process.env.PROBOXAI_BIN ?? "proboxai";
     const selectedSandbox = resolveSessionSandbox(options.sandbox);
     const sandbox = options.mode === "plan" ? "read-only" : selectedSandbox;
@@ -147,10 +159,12 @@ export class ProboxAiRunner implements OnModuleDestroy {
       ? undefined
       : await this.archivePath(options.sessionId);
     if (options.beforeSpawn && !(await options.beforeSpawn())) return -1;
-    const directory = await this.paths.executionDirectory(
-      options.cwd,
-      sandbox !== "read-only",
-    );
+    const directory = managed
+      ? { valid: true, normalizedPath: managed.work }
+      : await this.paths.executionDirectory(
+          options.cwd,
+          sandbox !== "read-only",
+        );
     if (!directory.valid || directory.normalizedPath !== options.cwd)
       throw new Error("Runner working directory is unavailable");
     const attachments = options.attachmentPaths?.length
@@ -180,6 +194,10 @@ export class ProboxAiRunner implements OnModuleDestroy {
     const projectEditor =
       profile?.installs.some((p) => p.selector === imageEditorSelector) ??
       false;
+    if (managed && (!profile || !projectEditor))
+      throw new Error(
+        "Managed sessions require an isolated project Image Editor worker",
+      );
     // A project installation owns the server and its approval rules during pilot rollout.
     const pilotEditor = projectEditor
       ? undefined
@@ -216,7 +234,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
               catalog.path,
             );
           } catch (error) {
-            if (requestsImageEditor(options.prompt)) throw error;
+            if (managed || requestsImageEditor(options.prompt)) throw error;
             await onEvent({
               type: "runner.stderr",
               payload: {
@@ -237,6 +255,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
             cwd: options.cwd,
             writable: sandbox !== "read-only",
             imageEditorWorkspace: projectEditor,
+            ...(managed ? { managedInputs: managed.inputs } : {}),
             mounts: [
               catalog.path,
               ...(pilotEditor && process.env.PROBOXAI_IMAGE_EDITOR_PILOT_STAGE

@@ -1104,6 +1104,7 @@ model TaskDeadlineAudit {
 }
 
 model Project {
+  libraryEntries            LibraryEntry[]
   pluginProfiles            ProjectPluginMaterialization[]
   plugins                   ProjectPlugin[]
   articleReviews            ArticleReview[]
@@ -1589,6 +1590,8 @@ model TemplateObjectCleanup {
 }
 
 model ProboxAiSession {
+  managedWorkspaceId        String?           @unique
+  libraryBinding            LibraryBinding?
   permissionMode            String?           @db.VarChar(32)
   pluginProfile             String?
   creationRequestId         String?
@@ -1825,4 +1828,201 @@ model ManagedModel {
   thinkingBudgets           Json?
 
   @@id([providerId, id])
+}
+
+model LibraryEntry {
+  id           String            @id @default(uuid())
+  projectId    String
+  project      Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  parentId     String?
+  parent       LibraryEntry?     @relation("LibraryTree", fields: [projectId, parentId], references: [projectId, id], onDelete: NoAction)
+  children     LibraryEntry[]    @relation("LibraryTree")
+  kind         String
+  name         String
+  nameKey      String
+  ancestors    String[]          @default([])
+  trashedAt    DateTime?
+  trashDepth   Int               @default(0)
+  archived     Boolean           @default(false)
+  ownerId      String
+  status       String            @default("active")
+  language     String            @default("")
+  channel      String            @default("")
+  assetType    String            @default("")
+  tags         String[]          @default([])
+  brief        String            @default("")
+  originalPath String?
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @default(now()) @updatedAt
+  revisions    LibraryRevision[] @relation("LibraryFile")
+  drafts       LibraryRevision[] @relation("LibraryJobDraft")
+  sessions     LibraryBinding[]
+  slots        LibrarySlot[]
+  intents      LibraryIntent[]
+
+  @@unique([projectId, id])
+  @@index([projectId, parentId, trashDepth, nameKey, id])
+  @@index([projectId, kind, trashDepth, status, updatedAt, id])
+  @@index([ancestors], type: Gin)
+}
+
+model LibraryRevision {
+  id            String            @id
+  projectId     String
+  entryId       String
+  file          LibraryEntry      @relation("LibraryFile", fields: [projectId, entryId], references: [projectId, id], onDelete: Cascade)
+  jobId         String?
+  job           LibraryEntry?     @relation("LibraryJobDraft", fields: [projectId, jobId], references: [projectId, id], onDelete: NoAction)
+  sessionId     String?
+  requestedName String
+  sha256        String            @db.Char(64)
+  size          Int
+  objectKey     String            @unique
+  authorId      String
+  createdAt     DateTime          @default(now())
+  inputs        LibraryInput[]
+  slots         LibrarySlot[]
+  approvals     LibraryApproval[]
+
+  @@unique([projectId, id])
+  @@unique([projectId, jobId, id])
+  @@index([projectId, entryId, createdAt, id])
+  @@index([projectId, jobId, createdAt, id])
+}
+
+model LibraryBinding {
+  sessionId  String          @id
+  session    ProboxAiSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  projectId  String
+  jobId      String
+  job        LibraryEntry    @relation(fields: [projectId, jobId], references: [projectId, id], onDelete: NoAction)
+  generation Int             @default(0)
+  checkpoint Json?
+  expiresAt  DateTime
+  inputs     LibraryInput[]
+
+  @@unique([projectId, sessionId])
+  @@unique([projectId, jobId, sessionId])
+  @@index([projectId, jobId])
+}
+
+model LibraryInput {
+  inspectionRevisionId String?
+  notes                Json            @default("[]")
+  projectId            String
+  sessionId            String
+  revisionId           String
+  session              LibraryBinding  @relation(fields: [projectId, sessionId], references: [projectId, sessionId], onDelete: Cascade)
+  revision             LibraryRevision @relation(fields: [projectId, revisionId], references: [projectId, id], onDelete: Restrict)
+
+  @@id([sessionId, revisionId])
+}
+
+model LibraryIntent {
+  originalPath String?
+  id           String       @id @default(uuid())
+  projectId    String
+  folderId     String
+  folder       LibraryEntry @relation(fields: [projectId, folderId], references: [projectId, id], onDelete: NoAction)
+  actorId      String
+  requestId    String
+  fingerprint  String
+  fileId       String?
+  sessionId    String?
+  generation   Int?
+  relativePath String?
+  name         String
+  sha256       String
+  size         Int
+  state        String       @default("pending")
+  expiresAt    DateTime
+
+  @@unique([projectId, actorId, requestId])
+  @@index([state, expiresAt])
+}
+
+model LibrarySlot {
+  projectId  String
+  jobId      String
+  job        LibraryEntry    @relation(fields: [projectId, jobId], references: [projectId, id], onDelete: NoAction)
+  slot       String
+  version    Int
+  revisionId String
+  revision   LibraryRevision @relation(fields: [projectId, jobId, revisionId], references: [projectId, jobId, id], onDelete: Restrict)
+  actorId    String
+  approvedAt DateTime        @default(now())
+
+  @@id([projectId, jobId, slot])
+}
+
+model LibraryApproval {
+  projectId  String
+  actorId    String
+  requestId  String
+  jobId      String
+  slot       String
+  revisionId String
+  revision   LibraryRevision @relation(fields: [projectId, jobId, revisionId], references: [projectId, jobId, id], onDelete: Restrict)
+  version    Int
+  createdAt  DateTime        @default(now())
+
+  @@id([projectId, actorId, requestId])
+  @@unique([projectId, jobId, slot, version])
+}
+
+model LibraryEvent {
+  id          String    @id @default(uuid())
+  projectId   String
+  entryId     String
+  actorId     String
+  action      String
+  detail      Json
+  createdAt   DateTime  @default(now())
+  processedAt DateTime?
+  attempts    Int       @default(0)
+  retryAt     DateTime  @default(now())
+
+  @@index([processedAt, retryAt, createdAt])
+  @@index([projectId, entryId, createdAt])
+}
+
+model LibraryPreview {
+  revisionId String  @id
+  state      String
+  objectKey  String?
+}
+
+model LibraryNote {
+  id         String   @id @default(uuid())
+  projectId  String
+  revisionId String
+  layerId    String
+  note       String
+  actorId    String
+  createdAt  DateTime @default(now())
+
+  @@index([projectId, revisionId, createdAt])
+}
+
+model LibraryReference {
+  projectId  String
+  jobId      String
+  kind       String
+  resourceId String
+  actorId    String
+  createdAt  DateTime @default(now())
+
+  @@id([projectId, jobId, kind, resourceId])
+}
+
+model LibraryInspection {
+  revisionId  String @id
+  projectId   String
+  manifestId  String
+  previewId   String
+  mapId       String
+  manifestSha String
+  layers      Json
+
+  @@unique([projectId, revisionId])
 }

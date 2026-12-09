@@ -1,5 +1,9 @@
 # Backend changelog
 
+## 0.4.14 — Managed project library
+
+Adds managed folders, private job workspaces, pinned PSD inputs and revision approvals. Apply the additive library migration before switching the API. The existing Image Editor worker image is reused. See the [library runbook](Docs/managed-project-library.md).
+
 ## 0.4.13 — PSD layer annotations
 
 - Read revision-pinned layer inspections and accept structured review notes

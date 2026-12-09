@@ -1,5 +1,7 @@
 import { ACTIVE_PROVIDERS, PROVIDER_NAMES } from "./model-catalog.service";
 import {
+  IsArray,
+  ArrayMaxSize,
   IsIn,
   IsOptional,
   ValidateIf,
@@ -40,6 +42,23 @@ class SessionPermissionInputDto extends LayerAnnotationFields {
 }
 
 export class CreateSessionDto extends SessionPermissionInputDto {
+  @ApiPropertyOptional({
+    format: "uuid",
+    description: "Stable managed job. Mutually exclusive with cwd.",
+  })
+  @ValidateIf((_o, value) => value !== undefined)
+  @IsUUID("4")
+  jobId?: string;
+  @ApiPropertyOptional({
+    type: [String],
+    maxItems: 10,
+    description: "Exact immutable source revision IDs.",
+  })
+  @ValidateIf((_o, value) => value !== undefined)
+  @IsArray()
+  @ArrayMaxSize(10)
+  @IsUUID("4", { each: true })
+  inputRevisionIds?: string[];
   @ApiPropertyOptional({ enum: ["default", "plan", "goal"] })
   @IsOptional()
   @IsIn(["default", "plan", "goal"])

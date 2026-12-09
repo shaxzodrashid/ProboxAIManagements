@@ -76,7 +76,7 @@ export class TemplateStorageService {
     return true;
   }
 
-  private s3() {
+  protected s3() {
     if (this.client) return this.client;
     const endpoint = process.env.MINIO_ENDPOINT ?? "http://127.0.0.1:9000";
     const accessKeyId = process.env.MINIO_ACCESS_KEY;
@@ -94,7 +94,7 @@ export class TemplateStorageService {
     return this.client;
   }
 
-  private ensureBucket() {
+  protected ensureBucket() {
     if (!this.bucketReady)
       this.bucketReady = this.initializeBucket().catch((error) => {
         this.bucketReady = undefined;

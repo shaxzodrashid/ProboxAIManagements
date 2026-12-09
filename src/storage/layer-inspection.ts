@@ -146,7 +146,7 @@ export async function readInspection(
     if (sha256(bytes) !== revision) return { status: "unavailable" };
     const json = asObject(JSON.parse(bytes.toString("utf8")));
     if (json.schema_version !== 1) return { status: "unsupported" };
-    const manifest = parseManifest(json);
+    const manifest = parseInspectionManifest(json);
     if (!manifest) return { status: "unavailable" };
     if (
       !revisionId &&
@@ -217,7 +217,7 @@ export async function readInspectionAsset(
   }
 }
 
-function parseManifest(
+export function parseInspectionManifest(
   input: Record<string, unknown>,
 ): InspectionManifest | null {
   const width = natural(input.width);

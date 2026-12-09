@@ -425,6 +425,8 @@ requirement and a separate review.
 
 ## Projects
 
+[Managed project folders and the Marketing library](Docs/managed-project-library.md) covers job folders, pinned inputs, private Session workspaces, draft approvals and verified archive imports.
+
 Frontend integration: [Projects APIs](Docs/frontend/projects.md), including
 permissions, request/response examples, lifecycle handling, outcome recovery, and
 the current browser transport boundary.

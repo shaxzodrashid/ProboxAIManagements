@@ -1,3 +1,5 @@
+import { LibrarySessions } from "../library/library-sessions.service";
+import { workspacePaths } from "../library/library-workspace";
 import { pluginProfileMismatch } from "../plugins/plugin-types";
 import {
   BadRequestException,
@@ -117,6 +119,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     private readonly liveEvents: SessionEventsService,
     private readonly modelCatalog: ModelCatalogService,
     private readonly paths: WorkspacePathPolicy = new WorkspacePathPolicy(),
+    private readonly library?: LibrarySessions,
   ) {}
 
   list(actor: AuthenticatedUser, query: SessionListQueryDto) {
@@ -390,6 +393,14 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         ? {}
         : { projectId: dto.projectId.toLowerCase() }),
       ...(dto.cwd === undefined ? {} : { cwd: dto.cwd }),
+      ...(dto.jobId === undefined ? {} : { jobId: dto.jobId.toLowerCase() }),
+      ...(dto.inputRevisionIds === undefined
+        ? {}
+        : {
+            inputRevisionIds: dto.inputRevisionIds
+              .map((id) => id.toLowerCase())
+              .sort(),
+          }),
       ...(dto.mode === "plan" || dto.mode === "goal" ? { mode: dto.mode } : {}),
       ...(dto.providerId === undefined ? {} : { providerId: dto.providerId }),
       ...(dto.model === undefined ? {} : { model: dto.model }),
@@ -471,6 +482,20 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     files = new WorkspaceAttachments(),
   ) {
     validateGoalObjective(dto.mode, dto.prompt);
+    if (dto.inputRevisionIds && !dto.jobId)
+      throw new BadRequestException("Pinned inputs require a managed job");
+    if (
+      dto.jobId &&
+      (!dto.projectId ||
+        dto.cwd !== undefined ||
+        dto.sandbox === "danger-full-access" ||
+        dto.permissionMode === "full-access" ||
+        files.count ||
+        dto.layerAnnotations?.length)
+    )
+      throw new BadRequestException(
+        "Managed jobs use pinned revision inputs and a private bounded workspace",
+      );
     const layerAnnotations = dto.layerAnnotations ?? [];
     assertLayerAnnotationLimits(layerAnnotations, files.count, dto.mode);
     const explicitSelection =
@@ -544,6 +569,14 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
               throw new ConflictException(
                 "Creation intent already has different input",
               );
+            if (prior.managedWorkspaceId)
+              await this.library!.check(
+                tx,
+                actorId,
+                prior.selectedProjectId!,
+                prior.id,
+                false,
+              );
             return { session: prior, turn: null, created: false };
           }
         }
@@ -559,16 +592,28 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
                 dto.reasoningEffort,
               )
             : await personalSessionSelection(tx, this.modelCatalog, actorId));
-        const cwd = this.requireValidDirectory(
-          await this.executionValidation(
+        const managedWorkspaceId = dto.jobId ? randomUUID() : null;
+        if (dto.jobId)
+          await this.library!.validateNew(
             tx,
             actorId,
-            dto.taskId,
             dto.projectId,
-            dto.cwd,
-            sandbox,
-          ),
-        );
+            task.id,
+            dto.jobId,
+            dto.inputRevisionIds ?? [],
+          );
+        const cwd = managedWorkspaceId
+          ? workspacePaths(managedWorkspaceId).work
+          : this.requireValidDirectory(
+              await this.executionValidation(
+                tx,
+                actorId,
+                dto.taskId,
+                dto.projectId,
+                dto.cwd,
+                sandbox,
+              ),
+            );
         if (start && layerAnnotations.length) {
           await resolveSessionLayerAnnotations(
             tx,
@@ -611,6 +656,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             creatorId: actorId,
             cwd,
             selectedProjectId: dto.projectId ?? null,
+            ...(managedWorkspaceId ? { managedWorkspaceId } : {}),
             sandbox,
             permissionMode: dto.permissionMode,
             ...sessionModelFields(selection),
@@ -623,6 +669,15 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             stopConfirmation: "NOT_STARTED",
           },
         });
+        if (dto.jobId)
+          await this.library!.bind(
+            tx,
+            actorId,
+            dto.projectId!,
+            sessionId,
+            dto.jobId,
+            dto.inputRevisionIds ?? [],
+          );
         const turn = start
           ? await tx.proboxAiTurn.create({
               data: {
@@ -1041,6 +1096,25 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
               "Session management is no longer available",
             );
         }
+        if (session.managedWorkspaceId) {
+          if (
+            !actorId ||
+            sandbox === "danger-full-access" ||
+            permissionMode === "full-access" ||
+            files.count ||
+            layerAnnotations.length
+          )
+            throw new BadRequestException(
+              "Use a bounded workspace and pinned revision inputs",
+            );
+          await this.library!.check(
+            tx,
+            actorId,
+            session.selectedProjectId!,
+            sessionId,
+            true,
+          );
+        }
         if (telegram) {
           const binding = await tx.telegramSession.findFirst({
             where: { sessionId, userId: actorId, chatId: telegram.chatId },
@@ -1336,15 +1410,46 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         );
         return null;
       }
-      const directory = await this.launchDirectory(
-        tx,
-        turn.requestedById ?? "",
-        session.taskId,
-        session.selectedProjectId ?? undefined,
-        session.cwd,
-        session.sandbox,
-        turn.executionPermission ?? "sessions.manage",
-      );
+      let managedGeneration: number | undefined;
+      if (session.managedWorkspaceId) {
+        try {
+          managedGeneration = (
+            await this.library!.claim(
+              tx,
+              turn.requestedById!,
+              session.selectedProjectId!,
+              sessionId,
+            )
+          ).generation;
+        } catch (err) {
+          if (!(err instanceof HttpException)) throw err;
+          await this.terminal(
+            tx,
+            session,
+            turnId,
+            "FAILED",
+            "NOT_STARTED",
+            "MANAGED_DESTINATION_UNAVAILABLE",
+            now,
+          );
+          return null;
+        }
+      }
+      const directory = session.managedWorkspaceId
+        ? {
+            valid: true,
+            normalizedPath: workspacePaths(session.managedWorkspaceId).work,
+            reason: null,
+          }
+        : await this.launchDirectory(
+            tx,
+            turn.requestedById ?? "",
+            session.taskId,
+            session.selectedProjectId ?? undefined,
+            session.cwd,
+            session.sandbox,
+            turn.executionPermission ?? "sessions.manage",
+          );
       if (!directory.valid || directory.normalizedPath !== session.cwd) {
         await this.terminal(
           tx,
@@ -1405,10 +1510,13 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         turn,
         executionPrompt,
         mode,
+        managedGeneration,
       };
     });
     if (!claimed) return;
-    const { session, turn, executionPrompt, mode } = claimed;
+    const { session, turn, executionPrompt, mode, managedGeneration } = claimed;
+    let managedCheckpoint: Prisma.InputJsonObject | undefined;
+    let managedFailure: string | null = null;
     let failed = false;
     let code = -1;
     const heartbeat = setInterval(() => {
@@ -1418,6 +1526,21 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     }, 10000);
     heartbeat.unref();
     try {
+      let managedPrompt = executionPrompt;
+      if (session.managedWorkspaceId) {
+        managedFailure = "WORKSPACE_UNAVAILABLE_RESTART_FROM_PINNED_INPUTS";
+        const inputs = await this.library!.prepare(
+          turn.requestedById!,
+          session.selectedProjectId!,
+          sessionId,
+          session.managedWorkspaceId,
+          managedGeneration!,
+        );
+        managedPrompt +=
+          "\n\nRead-only pinned inputs (workspace-relative paths): " +
+          JSON.stringify(inputs);
+        managedFailure = "MANAGED_RUNNER_UNAVAILABLE";
+      }
       code = await this.runner.start(
         {
           sessionId,
@@ -1426,7 +1549,10 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           cwd: session.cwd,
           sandbox: session.sandbox as
             "read-only" | "workspace-write" | "danger-full-access",
-          prompt: executionPrompt,
+          prompt: managedPrompt,
+          ...(session.managedWorkspaceId
+            ? { managedWorkspaceId: session.managedWorkspaceId }
+            : {}),
           ...(turn.attachmentPaths?.length
             ? { attachmentPaths: turn.attachmentPaths }
             : {}),
@@ -1459,6 +1585,17 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           await this.recordEvent(sessionId, turnId, event);
         },
       );
+      if (
+        session.managedWorkspaceId &&
+        this.runner.stopObservation?.(sessionId, turnId) ===
+          "LOCAL_EXIT_OBSERVED"
+      ) {
+        managedFailure = "CHECKPOINT_UNAVAILABLE_RESTART_FROM_PINNED_INPUTS";
+        managedCheckpoint = await this.library!.snapshot(
+          session.managedWorkspaceId,
+        );
+        managedFailure = null;
+      }
     } catch {
       failed = true;
       await this.recordEvent(sessionId, turnId, {
@@ -1490,6 +1627,13 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       const observation =
         this.runner.stopObservation?.(sessionId, turnId) ??
         (code >= 0 ? "LOCAL_EXIT_OBSERVED" : "STOP_UNCONFIRMED");
+      if (managedCheckpoint)
+        await this.library!.finish(
+          tx,
+          sessionId,
+          managedGeneration!,
+          managedCheckpoint,
+        );
       await this.terminal(
         tx,
         current,
@@ -1500,7 +1644,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             ? "COMPLETED"
             : "FAILED",
         observation,
-        null,
+        managedFailure,
         now,
       );
     });
@@ -1716,6 +1860,13 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         const connection = this.runner.connection?.(sessionId, turnId);
         if (!connection)
           throw new ConflictException("The requested live turn is unavailable");
+        if (
+          session.managedWorkspaceId &&
+          (files?.count || layerAnnotations?.length)
+        )
+          throw new BadRequestException(
+            "Use revision-pinned inputs for managed sessions",
+          );
         let paths: string[] = [];
         let images: string[] = [];
         if (files?.fingerprint) {
@@ -2055,15 +2206,28 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           t.executionPermission ?? "sessions.manage",
           tx,
         );
-        const directory = await this.executionValidation(
-          tx,
-          t.requestedById ?? "",
-          s.taskId,
-          s.selectedProjectId ?? undefined,
-          s.cwd,
-          s.sandbox,
-          t.executionPermission ?? "sessions.manage",
-        );
+        if (s.managedWorkspaceId)
+          await this.library!.check(
+            tx,
+            t.requestedById!,
+            s.selectedProjectId!,
+            sessionId,
+            true,
+          );
+        const directory = s.managedWorkspaceId
+          ? {
+              valid: true,
+              normalizedPath: workspacePaths(s.managedWorkspaceId).work,
+            }
+          : await this.executionValidation(
+              tx,
+              t.requestedById ?? "",
+              s.taskId,
+              s.selectedProjectId ?? undefined,
+              s.cwd,
+              s.sandbox,
+              t.executionPermission ?? "sessions.manage",
+            );
         if (!directory.valid || directory.normalizedPath !== s.cwd) {
           await this.terminal(
             tx,
@@ -2136,6 +2300,32 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       ) {
         this.runner.abort?.(sessionId, turnId);
         return;
+      }
+      if (s.managedWorkspaceId) {
+        try {
+          await this.assertManager(
+            t.requestedById!,
+            sessionId,
+            t.executionPermission ?? "sessions.manage",
+            tx,
+          );
+        } catch {
+          this.runner.abort?.(sessionId, turnId);
+          await tx.libraryBinding.updateMany({
+            where: { sessionId },
+            data: { generation: { increment: 1 }, checkpoint: Prisma.DbNull },
+          });
+          await this.terminal(
+            tx,
+            s,
+            turnId,
+            "INTERRUPTED",
+            "STOP_UNCONFIRMED",
+            "AUTHORIZATION_LOST",
+            now,
+          );
+          return;
+        }
       }
       if (
         s.interruptRequestedAt &&
@@ -2797,6 +2987,14 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       )
     )
       throw new ForbiddenException("Session access is no longer available");
+    if (session.managedWorkspaceId)
+      await this.library!.check(
+        tx,
+        actorId,
+        session.selectedProjectId!,
+        sessionId,
+        false,
+      );
     return session;
   }
 }

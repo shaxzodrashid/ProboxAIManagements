@@ -10,6 +10,11 @@ export default tseslint.config(
   prettier,
   { files: ["scripts/**/*.mjs"], languageOptions: { globals: globals.node } },
   {
+    files: ["scripts/**/*.cjs"],
+    languageOptions: { globals: globals.node, sourceType: "commonjs" },
+    rules: { "@typescript-eslint/no-require-imports": "off" },
+  },
+  {
     files: ["src/**/*.ts", "test/**/*.ts", "prisma/**/*.ts"],
     languageOptions: {
       globals: { ...globals.node, ...globals.jest },

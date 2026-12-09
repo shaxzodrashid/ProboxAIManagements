@@ -114,7 +114,40 @@ export async function listSessions(
         const asOf = cursor?.asOf ?? clock!.now.toISOString();
         if (new Date(asOf) > clock!.now)
           throw new BadRequestException("Invalid session list cursor");
+        const grants = new Set(
+          current.roleAssignments.flatMap((r) =>
+            r.role.permissions.map((p) => p.permissionKey),
+          ),
+        );
+        // Keep task-board and manager selection below. The managed-only predicate prevents
+        // unfiltered history from exposing retained work after a project access change.
+        const managedVisibility: Prisma.ProboxAiSessionWhereInput =
+          grants.has("projects.files.read") &&
+          grants.has("projects.files.write")
+            ? {
+                OR: [
+                  { managedWorkspaceId: null },
+                  {
+                    creatorId: actor.id,
+                    libraryBinding: {
+                      job: {
+                        project: {
+                          workspaceId: actor.workspaceId,
+                          status: "READY",
+                          archivedAt: null,
+                          department: { status: "ACTIVE" },
+                          ...(grants.has("projects.manage-all")
+                            ? {}
+                            : { members: { some: { userId: actor.id } } }),
+                        },
+                      },
+                    },
+                  },
+                ],
+              }
+            : { managedWorkspaceId: null };
         const where: Prisma.ProboxAiSessionWhereInput = {
+          AND: [managedVisibility],
           workspaceId: actor.workspaceId,
           task: {
             workspaceId: actor.workspaceId,

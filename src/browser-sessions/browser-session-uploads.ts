@@ -9,6 +9,10 @@ export function sessionAttachmentRoute(method: string, path: string) {
     method === "POST" &&
     (path === "sessions" ||
       path === "sessions/creations" ||
-      turnUpload.test(path))
+      turnUpload.test(path) ||
+      new RegExp(
+        "^projects/" + uuid + "/library/intents/" + uuid + "/bytes$",
+        "i",
+      ).test(path))
   );
 }

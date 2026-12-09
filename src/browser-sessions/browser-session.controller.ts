@@ -135,6 +135,17 @@ const catalogItem =
   /^admin\/model-catalog\/providers\/(?:openai|anthropic|deepmind|amazon-bedrock(?:-runtime)?)\/models\/[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
 
 export function browserProxyAllowed(method: string, path: string) {
+  const library = `projects/${id}/library`;
+  const libraryRoutes: Record<string, string> = {
+    GET: `(?:/recovery|/choices|/entries(?:/${id})?|/operations/${id}|/revisions/${id}(?:/download|/preview|/notes|/inspection)?)?`,
+    POST: `(?:/entries|/intents(?:/${id}/(?:bytes|save))?|/jobs/${id}/(?:approvals|references)|/revisions/${id}/(?:notes|inspection)|/sessions/${id}/(?:exports|inputs))?`,
+    PATCH: `/entries/${id}`,
+  };
+  if (
+    libraryRoutes[method] &&
+    new RegExp("^" + library + libraryRoutes[method] + "$").test(path)
+  )
+    return true;
   const plugins = `projects/${id}/plugins`;
   const dependency = "[A-Za-z0-9_.~-]{1,256}";
   const routes: Record<string, string> = {
@@ -484,6 +495,7 @@ export class BrowserSessionController {
       for (const key of [
         "content-type",
         "x-content-type-options",
+        "content-disposition",
         "retry-after",
         "etag",
       ]) {

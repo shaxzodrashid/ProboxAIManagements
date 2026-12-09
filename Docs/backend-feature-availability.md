@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.4.13**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.4.14**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -45,6 +45,7 @@ Available since refers to the first tracked Git release containing this bounded 
 | Image Editor project root access, installation defaults and sandboxed plugin shells   | 0.4.10          | supported  | [Contract](../Docs/project-plugins.md)                         |
 | Image Editor tool readiness for turns that request it                                 | 0.4.9           | supported  | [Contract](../Docs/project-plugins.md)                         |
 | Bounded initialization event recovery                                                 | 0.2.0-dev.1     | supported  | [Contract](../Docs/initialization-event-readback-contracts.md) |
+| Project library, revision approvals and isolated job workspaces                       | 0.4.14          | supported  | [Contract](../Docs/managed-project-library.md)                 |
 | Installation-wide model and reasoning effort management with a shared Codex catalog   | 0.3.8           | supported  | [Contract](../Docs/MODEL_PROVIDER_SESSION_MANAGEMENT.md)       |
 | Isolated plugin shells on hosts that deny private procfs mounts                       | 0.4.11          | supported  | [Contract](../Docs/release-0.4.11-rollout.md)                  |
 | Profile audiences, directed contacts and private aliases                              | 0.2.0-dev.1     | supported  | [Contract](../Docs/profile-picker-contracts.md)                |
@@ -96,6 +97,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.4.14**: `refs/tags/v0.4.14`, production, not-deployed.
 - **0.4.13**: `refs/tags/v0.4.13`, production, not-deployed.
 - **0.4.12**: `refs/tags/v0.4.12`, production, not-deployed.
 - **0.4.11**: `refs/tags/v0.4.11`, production, not-deployed.
