@@ -65,6 +65,8 @@ export class ProjectTrashItemResponseDto {
   restoredAt!: string | null;
   @ApiProperty({ type: String, format: "date-time", nullable: true })
   purgedAt!: string | null;
+  @ApiProperty({ enum: ["available", "expired", "unavailable", "review"] })
+  restoreAvailability!: "available" | "expired" | "unavailable" | "review";
 }
 
 export class ProjectTrashRestoredResponseDto {
@@ -508,12 +510,29 @@ export class ProjectFileEntryDto {
   })
   size!: number | null;
   @ApiProperty({ type: String, format: "date-time" }) updatedAt!: string;
+  @ApiPropertyOptional({
+    enum: [true],
+    description:
+      "A PSD or its companion directory, which the browser keeps together for inspection.",
+  })
+  inspectionBundle?: true;
+}
+
+export class ProjectFileCapabilitiesDto {
+  @ApiProperty() write!: boolean;
+  @ApiProperty() manageTrash!: boolean;
+  @ApiProperty() trashFiles!: boolean;
+  @ApiProperty() trashFolders!: boolean;
+  @ApiProperty() addProtection!: boolean;
+  @ApiProperty() editProtection!: boolean;
 }
 
 export class ProjectFileListResponseDto {
   @ApiProperty({ example: "src" }) path!: string;
   @ApiProperty({ type: ProjectFileEntryDto, isArray: true })
   files!: ProjectFileEntryDto[];
+  @ApiProperty({ type: ProjectFileCapabilitiesDto })
+  capabilities!: ProjectFileCapabilitiesDto;
 }
 
 export class UploadedProjectFileResponseDto {

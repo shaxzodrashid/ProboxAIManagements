@@ -53,6 +53,12 @@ class InstallPluginDto {
   @Length(1, 256)
   expectedVersion?: string;
 }
+class UpdatePluginDto {
+  @ApiProperty({ example: "0.9.3+probox.1" })
+  @IsString()
+  @Length(1, 256)
+  expectedVersion!: string;
+}
 class ConnectPluginDto {
   @ApiPropertyOptional({
     description:
@@ -152,6 +158,17 @@ export class ProjectPluginsController {
     @Body() body: InstallPluginDto,
   ) {
     return this.plugins.add(actor(p, u), body.selector, body.expectedVersion);
+  }
+  @Put(":installationId/version")
+  @RequirePermissions(Permissions.PROJECTS_UPDATE)
+  @ApiOperation({ summary: "Update a managed project plugin in place" })
+  update(
+    @Param("projectId", ParseUUIDPipe) p: string,
+    @CurrentUser() u: AuthenticatedUser,
+    @Param("installationId", ParseUUIDPipe) id: string,
+    @Body() body: UpdatePluginDto,
+  ) {
+    return this.plugins.update(actor(p, u), id, body.expectedVersion);
   }
   @Delete(":installationId")
   @HttpCode(204)

@@ -1,5 +1,22 @@
 # Backend changelog
 
+## 0.4.15 — Project Files, Trash and managed plugin updates
+
+- Project Files supports authenticated image, PDF, video and text previews.
+  Video previews and original downloads support byte ranges. The browser
+  also has access to existing file operations and their authorized readback.
+- File listings expose allowed actions and flag PSDs with inspection companions.
+  Trash reports restore availability and keeps files recoverable when their
+  original folder is missing.
+- Project managers can update a managed Image Editor package when the worker
+  publishes a newer compatible version. Updates preserve the installation ID,
+  approvals and connections.
+- Updates NestJS, Swagger, and HTTP parsing dependencies within their current
+  major versions, including fixes for proxy address handling and file uploads.
+
+The database schema and worker image are unchanged from v0.4.14.
+See the [app2 rollout and acceptance checks](Docs/release-0.4.15-rollout.md).
+
 ## 0.4.14 — Managed project library
 
 Adds managed folders, private job workspaces, pinned PSD inputs and revision approvals. Apply the additive library migration before switching the API. The existing Image Editor worker image is reused. See the [library runbook](Docs/managed-project-library.md).

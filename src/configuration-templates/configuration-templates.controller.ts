@@ -202,7 +202,7 @@ export class ConfigurationTemplatesController {
   @RequirePermissions(Permissions.TEMPLATES_MANAGE)
   @UseInterceptors(
     EffectiveFileInterceptor(() => ({
-      limits: { fileSize: ConfigurationTemplatesService.maxFileBytes() + 1 },
+      limits: { fileSize: ConfigurationTemplatesService.maxFileBytes() },
       storage: diskStorage({
         destination: (_request, _file, callback) => {
           const directory =

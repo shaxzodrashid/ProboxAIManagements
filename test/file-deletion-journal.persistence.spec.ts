@@ -663,6 +663,56 @@ const deferred = () => {
       expect((await outcome(item.id)).executions).toEqual([]);
       expect(await fs.readFile(source, "utf8")).toBe("original");
     });
+    it("keeps a file recoverable if its original parent is missing", async () => {
+      const parent = path.join(directory, "original");
+      const relative = "original/item.txt";
+      await fs.mkdir(parent);
+      await fs.writeFile(path.join(parent, "item.txt"), "recoverable content");
+      const deleted = (await service.deleteFile(
+        actor(),
+        projectId,
+        relative,
+        randomUUID(),
+      )) as { trashId: string };
+      await fs.rmdir(parent);
+      await expect(
+        service.restoreTrash(actor(), projectId, deleted.trashId),
+      ).rejects.toMatchObject({
+        response: { code: "FILE_RESTORE_PARENT_MISSING" },
+      });
+      expect(await outcome(deleted.trashId)).toMatchObject({
+        status: "ACTIVE",
+        nextAction: "NONE",
+        executions: [],
+      });
+      await fs.mkdir(parent);
+      await expect(
+        service.restoreTrash(actor(), projectId, deleted.trashId),
+      ).resolves.toEqual({ restored: true, path: relative });
+      expect(await fs.readFile(path.join(parent, "item.txt"), "utf8")).toBe(
+        "recoverable content",
+      );
+    });
+
+    it("identifies an inspection PSD and its matching companion in the directory", async () => {
+      await fs.writeFile(
+        path.join(directory, "design.psd"),
+        "isolated fixture",
+      );
+      await fs.mkdir(path.join(directory, "design.psd.layers"));
+      await fs.writeFile(
+        path.join(directory, "standalone.psd"),
+        "isolated fixture",
+      );
+      const { files } = await service.listFiles(actor(), projectId);
+      expect(
+        files
+          .filter((item) => item.inspectionBundle)
+          .map((item) => item.name)
+          .sort(),
+      ).toEqual(["design.psd", "design.psd.layers"]);
+    });
+
     it("separate restore workers publish exactly once and retain completed readback", async () => {
       const { item, target } = await trashFixture();
       const entered = deferred(),

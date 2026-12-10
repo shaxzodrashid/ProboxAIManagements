@@ -78,6 +78,11 @@ import {
   ConfirmProjectDeletionDto,
 } from "./projects.dto";
 import { ProjectsService } from "./projects.service";
+import type { Response } from "express";
+import {
+  projectFileDisposition,
+  readProjectFilePreview,
+} from "./project-file-preview";
 import {
   ProtectedFileTypeResponseDto,
   ProtectedFileTypeRemovedResponseDto,
@@ -368,7 +373,7 @@ export class ProjectsController {
   @RequirePermissions(Permissions.PROJECT_FILES_WRITE)
   @UseInterceptors(
     EffectiveFileInterceptor(() => ({
-      limits: { fileSize: ProjectsService.maxUploadBytes() + 1 },
+      limits: { fileSize: ProjectsService.maxUploadBytes() },
     })),
   )
   @ApiOperation({
@@ -823,19 +828,61 @@ export class ProjectsController {
     @Param("id") id: string,
     @Query("path") relativePath: string,
     @Res()
-    response: {
-      setHeader(name: string, value: string | number): void;
-      status(code: number): unknown;
-      sendFile(path: string): void;
-    },
+    response: Response,
   ) {
     const file = await this.projects.downloadFile(user, id, relativePath);
+    response.setHeader("Cache-Control", "no-store");
+    response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("Content-Type", "application/octet-stream");
     response.setHeader(
       "Content-Disposition",
-      `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+      projectFileDisposition("attachment", file.name),
     );
-    response.sendFile(file.path);
+    response.sendFile(file.path, { dotfiles: "allow", cacheControl: false });
+  }
+
+  @Get(":id/files/preview")
+  @RequirePermissions(Permissions.PROJECT_FILES_READ)
+  @ApiOperation({
+    summary: "Preview supported project file content",
+    description:
+      "Returns a raster image, PDF, MP4, WebM, or up to 256 KiB of UTF-8 text after checking its signature or encoding. Text is served as plain text. Binary responses support byte ranges. HEAD returns the same content headers without the bytes.",
+  })
+  @ApiParam({ name: "id", format: "uuid" })
+  @ApiQuery({
+    name: "path",
+    required: true,
+    description: "Project-relative file path.",
+  })
+  @ApiOkResponse({
+    description: "Preview content with its verified media type.",
+  })
+  @ApiResponse({ status: 206, description: "Requested byte range." })
+  @ApiResponse({
+    status: 415,
+    description: "Preview is unavailable for the requested file.",
+  })
+  @ApiAuthenticationErrors()
+  @ApiResourceErrors()
+  @ApiValidationErrors()
+  async preview(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param("id") id: string,
+    @Query("path") relativePath: string,
+    @Res() response: Response,
+  ) {
+    const file = await this.projects.downloadFile(user, id, relativePath);
+    const preview = await readProjectFilePreview(file);
+    response.setHeader("Cache-Control", "no-store");
+    response.setHeader("X-Content-Type-Options", "nosniff");
+    response.setHeader("Content-Type", preview.type);
+    response.setHeader(
+      "Content-Disposition",
+      projectFileDisposition("inline", file.name),
+    );
+    if (preview.text !== undefined) response.send(preview.text);
+    else
+      response.sendFile(file.path, { dotfiles: "allow", cacheControl: false });
   }
 }
 

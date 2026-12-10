@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.4.15",
+      "gitRef": "refs/tags/v0.4.15",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.4.14",
       "gitRef": "refs/tags/v0.4.14",
       "channel": "production",
@@ -840,6 +846,20 @@
       "since": "0.4.14",
       "state": "supported",
       "contract": "Docs/managed-project-library.md"
+    },
+    {
+      "id": "browser-project-file-operations",
+      "title": "Project file previews, browser file operations and Trash restore availability",
+      "since": "0.4.15",
+      "state": "supported",
+      "contract": "Docs/release-0.4.15-rollout.md"
+    },
+    {
+      "id": "managed-image-editor-package-updates",
+      "title": "In-place updates for a managed Image Editor Marketplace package",
+      "since": "0.4.15",
+      "state": "supported",
+      "contract": "Docs/project-plugins.md"
     }
   ]
 }

@@ -8,28 +8,33 @@ Open **Settings → Installation → Plugins**, select the project, open **Marke
 
 The hosted package includes the editor skills and the managed editing runtime. A writable session can register `/workspace`, edit layers and export PNG, JPEG and PSD files at the project root or inside an existing writable subdirectory. Installing the local Image Editor approves its tools by default. Project managers can still require a prompt or deny a server or tool. This also applies to existing installations with no explicit rule. Read-only and Plan sessions keep the project mounted read-only. The hosted edition supports deterministic editing. When migrating an existing pilot to project installations, retire the previous `PROBOXAI_IMAGE_EDITOR_PILOT_ENABLED` setting so selecting and removing packages in Settings controls access.
 
+Project managers can open **Installed → Image Editor → About → Update** when the worker publishes a newer Marketplace package. An update preserves the installation ID, approvals, and connection records. The new package must declare the same connections. Members' worker profiles adopt the verified package the next time they use it. A runtime-only rollout does not advertise an update.
+
 Select Image Editor from the `$` menu in the prompt, or explicitly ask the session to use Image Editor. The session checks tool readiness in its own Codex thread before starting that turn. If the editor fails to start, the turn shows an Image Editor error. Other turns can continue while that server is unavailable.
 
 ## API
 
 Prefix the following paths with `/api/v1/projects/{projectId}/plugins`. Authenticate with the existing bearer API or use the same-origin `/api/v1/browser/api` gateway and its CSRF token.
 
-| Method and path                                         | Result                                                                                                                               |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `GET /catalog`                                          | Available catalog selectors, install and auth policies, project installation IDs                                                     |
-| `GET /catalog/{selector}`                               | Package description, skills, apps, MCP servers, hooks, templates and scheduled task declarations                                     |
-| `PUT /` with `{"selector":"name@marketplace"}`          | Idempotent installation, inventory and installation ID                                                                               |
-| `GET /`                                                 | Project installs, project tool policies and the calling user's configured connections                                                |
-| `GET /{installationId}/capabilities`                    | Skills, onboarding skill, hooks, hosted apps/templates, schedules, MCP tools, resources and resource templates visible to the caller |
-| `POST /account/login`                                   | Actor-private ChatGPT device sign-in instructions for eligible hosted catalogs and connectors                                        |
-| `POST /{installationId}/connections/{dependency}`       | Start OAuth, return hosted consent, report public access or verify and store credentials                                             |
-| `GET /attempts/{id}`                                    | The initiating user's attempt status and expiry                                                                                      |
-| `POST /attempts/{id}/complete` with `{"receipt":"..."}` | Finish direct OAuth after the browser redirect                                                                                       |
-| `DELETE /{installationId}/connections/{dependency}`     | Disconnect the caller's local grant or return the upstream management action for a hosted app                                        |
-| `PUT /{installationId}/approvals`                       | Replace the project's rules for a package                                                                                            |
-| `DELETE /{installationId}`                              | Remove the project's installation and fixed credential records                                                                       |
+| Method and path                                                             | Result                                                                                                                               |
+| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET /catalog`                                                              | Available catalog selectors, install and auth policies, project installation IDs                                                     |
+| `GET /catalog/{selector}`                                                   | Package description, skills, apps, MCP servers, hooks, templates and scheduled task declarations                                     |
+| `PUT /` with `{"selector":"name@marketplace"}`                              | Idempotent installation, inventory and installation ID                                                                               |
+| `GET /`                                                                     | Project installs, project tool policies and the calling user's configured connections                                                |
+| `GET /{installationId}/capabilities`                                        | Skills, onboarding skill, hooks, hosted apps/templates, schedules, MCP tools, resources and resource templates visible to the caller |
+| `POST /account/login`                                                       | Actor-private ChatGPT device sign-in instructions for eligible hosted catalogs and connectors                                        |
+| `POST /{installationId}/connections/{dependency}`                           | Start OAuth, return hosted consent, report public access or verify and store credentials                                             |
+| `GET /attempts/{id}`                                                        | The initiating user's attempt status and expiry                                                                                      |
+| `POST /attempts/{id}/complete` with `{"receipt":"..."}`                     | Finish direct OAuth after the browser redirect                                                                                       |
+| `DELETE /{installationId}/connections/{dependency}`                         | Disconnect the caller's local grant or return the upstream management action for a hosted app                                        |
+| `PUT /{installationId}/approvals`                                           | Replace the project's rules for a package                                                                                            |
+| `PUT /{installationId}/version` with `{"expectedVersion":"0.9.3+probox.1"}` | Update the installed managed Image Editor package in place and return `{ "version": "0.9.3+probox.1" }`                              |
+| `DELETE /{installationId}`                                                  | Remove the project's installation and fixed credential records                                                                       |
 
 Use the server or hosted app ID from `inventory.dependencies`. Read a dependency's `kind` before collecting credentials. Bearer and custom-header connections accept `{"credentials":{"value":"..."}}`. Basic accepts `username` and `password` under `credentials`. Environment-based plugins accept their declared variable names under `credentials`. Secret values never appear in API responses. For hosted apps, return to the connection endpoint after upstream consent to check callability. The user's native Codex account determines remote catalog entitlement and connector availability.
+
+Use `updateVersion` from the installed Image Editor's catalog entry as the update request's `expectedVersion`. A `null` value means there is no newer release. An omitted field means update availability is unknown or unsupported. An obsolete target or an incompatible set of connections returns `409`. Retrying a successful update returns the same version.
 
 For direct or mixed OAuth, open the returned authorization URL in the user's browser. Codex handles client registration, PKCE, issuer validation, token exchange and refresh. The provider redirects to the exact HTTPS callback, including the server-specific suffix when present. The public callback returns a one-time receipt to that browser. Submit it to the authenticated completion endpoint as the original user. Polling the operation cannot reveal the receipt. The backend keeps the verifier-owning process alive for up to five minutes. Route start, callback, status and completion to the same service instance. Restarting the service expires pending attempts; start a new attempt. Exclude callback queries and credential request bodies from proxy and tracing logs.
 

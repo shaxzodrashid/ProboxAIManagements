@@ -77,8 +77,12 @@ describe("file/template operation-specific OpenAPI", () => {
         "isDirectory",
         "originalPath",
         "expiresAt",
+        "restoreAvailability",
       ]),
     );
+    expect(
+      s.ProjectTrashItemResponseDto.properties.restoreAvailability.enum,
+    ).toEqual(["available", "expired", "unavailable", "review"]);
     expect(s.ProjectTrashItemResponseDto.properties.status.enum).toEqual(
       Object.values(ProjectFileTrashStatus),
     );

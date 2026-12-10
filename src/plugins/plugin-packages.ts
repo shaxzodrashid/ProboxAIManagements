@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import { PluginWorker } from "./plugin-worker";
 import {
   Dependency,
+  imageEditorSelector,
   Inventory,
   PluginActor,
   selectorPattern,
@@ -16,15 +17,22 @@ import {
 
 // Executed by Node inside the private management container. Only declarations are
 // returned. File contents, command arguments and literal header values stay inside.
-function inspectPackage(rootInput: string) {
+const managedImageEditorRoot = "/opt/probox/marketplaces/image-editor";
+
+function inspectPackage(rootInput: string, publishedRoot?: string) {
   const fs: typeof import("node:fs") = require("node:fs");
   const path: typeof import("node:path") = require("node:path");
   const crypto: typeof import("node:crypto") = require("node:crypto");
   const root = fs.realpathSync(rootInput);
-  const cache = fs.realpathSync(
-    path.join(process.env.CODEX_HOME!, "plugins", "cache"),
-  );
-  if (!root.startsWith(cache + path.sep))
+  if (
+    publishedRoot
+      ? root !== publishedRoot
+      : !root.startsWith(
+          fs.realpathSync(
+            path.join(process.env.CODEX_HOME!, "plugins", "cache"),
+          ) + path.sep,
+        )
+  )
     throw new Error("Unexpected package path");
   const digest = crypto.createHash("sha256");
   function walk(dir: string) {
@@ -37,6 +45,8 @@ function inspectPackage(rootInput: string) {
         walk(file);
         continue;
       }
+      if (publishedRoot && !entry.isFile())
+        throw new Error("Published package contains an unsupported file");
       const resolved = fs.realpathSync(file);
       if (!resolved.startsWith(root + path.sep))
         throw new Error("External package link");
@@ -266,7 +276,7 @@ export class PluginPackages {
       expectedVersion &&
       item.version &&
       expectedVersion !== item.version &&
-      !(curated && item.installed)
+      !(item.installed && (curated || selector === imageEditorSelector))
     )
       throw operationError(
         409,
@@ -308,7 +318,44 @@ export class PluginPackages {
         "The reviewed package version changed",
         "installPlugin",
       );
-    const dependencies = checked.deps;
+    return {
+      selector,
+      version: added.version,
+      inventory: this.inventory(plugin, checked, manifestVersion),
+      remote: item.source.source === "remote",
+      packagePath: added.installedPath,
+    };
+  }
+
+  async publishedImageEditor(a: PluginActor) {
+    const checked = await this.inspect(a, managedImageEditorRoot, true);
+    return { ...checked, version: checked.manifestVersion };
+  }
+
+  async imageEditorUpdate(a: PluginActor, expectedVersion: string) {
+    const { item, plugin } = await this.detail(a, imageEditorSelector);
+    const checked = await this.publishedImageEditor(a);
+    if (
+      item.source.source !== "local" ||
+      item.installPolicy === "NOT_AVAILABLE" ||
+      plugin.summary?.availability === "DISABLED_BY_ADMIN" ||
+      checked.version !== expectedVersion
+    )
+      throw operationError(
+        409,
+        "PLUGIN_UPDATE_STALE",
+        "The reviewed update is no longer available",
+        "updatePlugin",
+      );
+    return this.inventory(plugin, checked);
+  }
+
+  private inventory(
+    plugin: Record<string, any>,
+    checked: { digest: string; deps: Dependency[] },
+    manifestVersion?: string,
+  ): Inventory {
+    const dependencies = [...checked.deps];
     for (const name of plugin.mcpServers ?? [])
       if (!dependencies.some((d) => d.name === name))
         dependencies.push({ name, kind: "discover" });
@@ -367,7 +414,7 @@ export class PluginPackages {
         "Package declares ambiguous connection identifiers",
         "installPlugin",
       );
-    const inventory: Inventory = {
+    return {
       digest: checked.digest,
       ...(manifestVersion && { manifestVersion }),
       description: plugin.description ?? null,
@@ -381,15 +428,8 @@ export class PluginPackages {
         : null,
       dependencies,
     };
-    return {
-      selector,
-      version: added.version,
-      inventory,
-      remote: item.source.source === "remote",
-      packagePath: added.installedPath,
-    };
   }
-  inspect(actor: PluginActor, installedPath: string) {
+  inspect(actor: PluginActor, installedPath: string, published = false) {
     return this.worker.json<{
       digest: string;
       deps: Dependency[];
@@ -400,8 +440,9 @@ export class PluginPackages {
         "-e",
         "console.log(JSON.stringify((" +
           inspectPackage.toString() +
-          ")(process.argv[1])))",
+          ")(process.argv[1], process.argv[2])))",
         installedPath,
+        ...(published ? [managedImageEditorRoot] : []),
       ],
       { entrypoint: "node" },
     );

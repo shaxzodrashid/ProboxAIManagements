@@ -138,9 +138,6 @@ describe("project browser allowlist", () => {
     expect(browserProxyAllowed("PUT", "users/me/profile/edit")).toBe(false);
     expect(browserProxyAllowed("GET", "users/me/profile/changes")).toBe(false);
     expect(browserProxyAllowed("POST", `projects/${id}/files`)).toBe(false);
-    expect(browserProxyAllowed("GET", `projects/${id}/files/download`)).toBe(
-      false,
-    );
   });
 });
 const integration =

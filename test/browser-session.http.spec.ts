@@ -53,7 +53,7 @@ describe("browser boundary configuration", () => {
       decryptBrowserBundle({ ...c, key: randomBytes(32) }, "session-a", value),
     ).toThrow();
   });
-  it("allowlists exact methods/routes without auth, recursive, deletion or file proxies", () => {
+  it("allowlists exact methods and routes without forwarding arbitrary requests", () => {
     for (const path of [
       "auth/login",
       "browser/session",
@@ -69,6 +69,34 @@ describe("browser boundary configuration", () => {
     expect(browserProxyAllowed("DELETE", `sessions/${randomUUID()}`)).toBe(
       false,
     );
+  });
+  it("allows only the project Files methods used by the browser", () => {
+    const project = `projects/${randomUUID()}`;
+    const id = randomUUID();
+    for (const suffix of ["download", "preview"]) {
+      expect(browserProxyAllowed("GET", `${project}/files/${suffix}`)).toBe(
+        true,
+      );
+      expect(browserProxyAllowed("HEAD", `${project}/files/${suffix}`)).toBe(
+        true,
+      );
+      expect(browserProxyAllowed("POST", `${project}/files/${suffix}`)).toBe(
+        false,
+      );
+    }
+    expect(browserProxyAllowed("POST", `${project}/files/upload`)).toBe(true);
+    expect(browserProxyAllowed("POST", `${project}/files/move`)).toBe(true);
+    expect(browserProxyAllowed("POST", `${project}/files/delete`)).toBe(true);
+    expect(browserProxyAllowed("GET", `${project}/file-operations/${id}`)).toBe(
+      true,
+    );
+    expect(browserProxyAllowed("POST", `${project}/trash/${id}/restore`)).toBe(
+      true,
+    );
+    expect(browserProxyAllowed("DELETE", `${project}/trash/${id}`)).toBe(false);
+    expect(
+      browserProxyAllowed("POST", `${project}/file-operations/${id}/reconcile`),
+    ).toBe(false);
   });
   it("allows read-only PSD inspection assets through the browser boundary", () => {
     const path = `projects/${randomUUID()}/files/layer-inspection`;

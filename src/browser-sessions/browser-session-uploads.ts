@@ -3,6 +3,7 @@ const turnUpload = new RegExp(
   `^sessions/${uuid}/turns(?:/${uuid}/steer)?$`,
   "i",
 );
+const projectUpload = new RegExp(`^projects/${uuid}/files/upload$`, "i");
 
 export function sessionAttachmentRoute(method: string, path: string) {
   return (
@@ -10,6 +11,7 @@ export function sessionAttachmentRoute(method: string, path: string) {
     (path === "sessions" ||
       path === "sessions/creations" ||
       turnUpload.test(path) ||
+      projectUpload.test(path) ||
       new RegExp(
         "^projects/" + uuid + "/library/intents/" + uuid + "/bytes$",
         "i",

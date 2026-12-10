@@ -17,6 +17,7 @@ import {
   unseal,
   profileId,
   Install,
+  imageEditorSelector,
 } from "../src/plugins/plugin-types";
 import {
   type LaunchOptions,
@@ -236,6 +237,157 @@ describe("project plugin grants", () => {
     ]);
     packages.items.mockRejectedValueOnce(new Error("catalog unavailable"));
     await expect(plugins.catalog(a)).rejects.toThrow("catalog unavailable");
+  });
+  it("updates the managed package pin without replacing the installation or its approvals", async () => {
+    const installed = {
+      ...p,
+      selector: imageEditorSelector,
+      version: "0.9.1+probox.1",
+      inventory: {
+        ...p.inventory,
+        dependencies: [{ name: "image-editor", kind: "none" }],
+      },
+    };
+    const version = "0.9.3+probox.1";
+    const inventory = { ...installed.inventory, digest: "new-digest" };
+    const update = jest.fn(async ({ data }) => Object.assign(installed, data));
+    const upsert = jest.fn();
+    let permissions = ["projects.read", "projects.update"];
+    const tx = {
+      user: {
+        findFirst: async () => ({
+          workspaceId: "team",
+          roleAssignments: [
+            {
+              role: {
+                permissions: permissions.map((permissionKey) => ({
+                  permissionKey,
+                })),
+              },
+            },
+          ],
+        }),
+      },
+      project: {
+        findFirst: async () => ({ id: a.projectId, status: "READY" }),
+      },
+      $queryRaw: async () => [],
+      projectPlugin: {
+        count: async () => 1,
+        findMany: async () => [installed],
+        findFirst: async ({
+          where,
+        }: {
+          where: { id: string; projectId: string };
+        }) =>
+          where.id === installed.id && where.projectId === a.projectId
+            ? installed
+            : null,
+        update,
+      },
+      projectPluginMaterialization: {
+        findMany: async () => [
+          {
+            installationId: p.id,
+            packagePath: "/profile/cache/0.9.1+probox.1",
+          },
+        ],
+        upsert,
+      },
+      projectPluginCredential: { findMany: async () => [] },
+      proboxAiSession: { updateMany: async () => ({ count: 1 }) },
+    };
+    const db = {
+      ...tx,
+      $transaction: (body: (value: typeof tx) => Promise<unknown>) => body(tx),
+    };
+    const packages = {
+      items: async () => [
+        {
+          pluginId: imageEditorSelector,
+          source: { source: "local" },
+          installPolicy: "AVAILABLE",
+          version: "0.9.1+probox.1",
+        },
+      ],
+      marketplaces: async () => [],
+      publishedImageEditor: async () => ({ version, digest: inventory.digest }),
+      imageEditorUpdate: jest.fn().mockResolvedValue(inventory),
+      install: jest.fn().mockResolvedValue({
+        version,
+        inventory,
+        remote: false,
+        packagePath: "/profile/cache/" + version,
+      }),
+    };
+    const worker = new PluginWorker();
+    jest.spyOn(worker, "enabled", "get").mockReturnValue(true);
+    const plugins = new ProjectPlugins(
+      db as unknown as PrismaService,
+      worker,
+      packages as unknown as PluginPackages,
+      new PluginConnections(worker),
+    );
+    await expect(plugins.catalog(a)).resolves.toEqual([
+      expect.objectContaining({
+        installationId: p.id,
+        version: "0.9.1+probox.1",
+        updateVersion: version,
+      }),
+    ]);
+    await expect(plugins.update(other, p.id, version)).rejects.toMatchObject({
+      status: 404,
+    });
+    permissions = ["projects.read"];
+    await expect(plugins.update(a, p.id, version)).rejects.toMatchObject({
+      status: 403,
+    });
+    permissions.push("projects.update");
+    packages.imageEditorUpdate.mockResolvedValueOnce({
+      ...inventory,
+      dependencies: [],
+    });
+    await expect(plugins.update(a, p.id, version)).rejects.toMatchObject({
+      response: { code: "PLUGIN_UPDATE_CONNECTIONS_CHANGED" },
+    });
+    expect(update).not.toHaveBeenCalled();
+    await expect(plugins.update(a, p.id, version)).resolves.toEqual({
+      version,
+    });
+    await expect(plugins.update(a, p.id, version)).resolves.toEqual({
+      version,
+    });
+    await expect(
+      plugins.update(a, p.id, "0.9.1+probox.1"),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith({
+      where: { id: p.id },
+      data: { version, inventory },
+    });
+    expect(installed.approvals).toEqual(p.approvals);
+    expect(packages.install).not.toHaveBeenCalled();
+    await expect(
+      plugins.session(b, "session", undefined, undefined),
+    ).resolves.toMatchObject({
+      installs: [expect.objectContaining({ id: p.id, version })],
+    });
+    expect(packages.install).toHaveBeenCalledWith(
+      b,
+      imageEditorSelector,
+      version,
+    );
+    expect(upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        update: expect.objectContaining({
+          userId: b.userId,
+          installationId: p.id,
+        }),
+      }),
+    );
+    await expect(plugins.catalog(a)).resolves.toEqual([
+      expect.objectContaining({ updateVersion: null }),
+    ]);
   });
   it("checks hosted tool callability against the requesting member's runtime", async () => {
     const hosted: Install = {
@@ -614,6 +766,7 @@ describe("project plugin grants", () => {
     expect(browserProxyAllowed("PUT", root + "/" + id + "/approvals")).toBe(
       true,
     );
+    expect(browserProxyAllowed("PUT", root + "/" + id + "/version")).toBe(true);
     expect(
       browserProxyAllowed("POST", root + "/" + id + "/connections/linear"),
     ).toBe(true);

@@ -7,12 +7,15 @@ import {
   NotFoundException,
 } from "@nestjs/common";
 import { Prisma, ProjectPlugin } from "@prisma/client";
+import { posix } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { PrismaService } from "../prisma/prisma.service";
 import { PluginConnections } from "./plugin-connections";
 import { catalogPresentation, PluginPackages } from "./plugin-packages";
 import { PluginWorker } from "./plugin-worker";
 import {
   credentialValues,
+  imageEditorSelector,
   Install,
   PluginActor,
   pluginProfileMismatch,
@@ -29,6 +32,19 @@ import {
 import { importPluginThread } from "./plugin-history";
 type Tx = Prisma.TransactionClient;
 const installView = (row: ProjectPlugin) => row as unknown as Install;
+
+function isNewerManagedVersion(installed: string, published?: string) {
+  const stableVersion = /^(\d+)\.(\d+)\.(\d+)(?:\+[a-z0-9.-]+)?$/i;
+  const current = stableVersion.exec(installed)?.slice(1).map(BigInt);
+  const next = published && stableVersion.exec(published)?.slice(1).map(BigInt);
+  if (!current || !next) return false;
+  for (const [index, part] of next.entries()) {
+    const previous = current[index];
+    if (previous === undefined) return false;
+    if (part !== previous) return part > previous;
+  }
+  return false;
+}
 @Injectable()
 export class ProjectPlugins {
   constructor(
@@ -103,7 +119,7 @@ export class ProjectPlugins {
     const [rows, items, marketplaces] = await Promise.all([
       this.db.projectPlugin.findMany({
         where: { projectId: a.projectId },
-        select: { selector: true, id: true },
+        select: { selector: true, id: true, version: true },
       }),
       this.packages.items(a),
       // Older workers can list installable selectors without interface metadata.
@@ -115,6 +131,17 @@ export class ProjectPlugins {
         market.plugins.map((plugin) => [plugin.id, plugin] as const),
       ),
     );
+    const editor = rows.find((row) => row.selector === imageEditorSelector);
+    const editorItem = items.find(
+      (item) => item.pluginId === imageEditorSelector,
+    );
+    const published =
+      editor &&
+      editorItem?.source?.source === "local" &&
+      editorItem.installPolicy !== "NOT_AVAILABLE" &&
+      summaries.get(imageEditorSelector)?.availability !== "DISABLED_BY_ADMIN"
+        ? await this.packages.publishedImageEditor(a).catch(() => undefined)
+        : undefined;
     return items.map((i) => ({
       selector: i.pluginId,
       name: i.name,
@@ -124,6 +151,16 @@ export class ProjectPlugins {
       installPolicy: i.installPolicy,
       ...catalogPresentation(summaries.get(i.pluginId)),
       installationId: installations.get(i.pluginId) ?? null,
+      ...(i.pluginId === imageEditorSelector && editor && published?.version
+        ? {
+            updateVersion: isNewerManagedVersion(
+              editor.version,
+              published.version,
+            )
+              ? published.version
+              : null,
+          }
+        : {}),
     }));
   }
   async list(a: PluginActor) {
@@ -238,6 +275,52 @@ export class ProjectPlugins {
       });
       await this.mark(tx, a, installView(row), pkg);
       return row;
+    });
+  }
+
+  async update(a: PluginActor, id: string, expectedVersion: string) {
+    return this.locked(a, true, async (tx) => {
+      const installed = await this.require(tx, a, id);
+      if (installed.selector !== imageEditorSelector)
+        throw operationError(
+          409,
+          "PLUGIN_INSTALL_DISABLED",
+          "In-place updates are unavailable for this package",
+          "updatePlugin",
+        );
+      if (installed.version === expectedVersion)
+        return { version: expectedVersion };
+      if (!isNewerManagedVersion(installed.version, expectedVersion))
+        throw operationError(
+          409,
+          "PLUGIN_UPDATE_STALE",
+          "Select a newer published package version",
+          "updatePlugin",
+        );
+      const inventory = await this.packages.imageEditorUpdate(
+        a,
+        expectedVersion,
+      );
+      if (
+        !isDeepStrictEqual(
+          installed.inventory.dependencies,
+          JSON.parse(JSON.stringify(inventory.dependencies)),
+        )
+      )
+        throw operationError(
+          409,
+          "PLUGIN_UPDATE_CONNECTIONS_CHANGED",
+          "The update changes the installed connection declarations",
+          "updatePlugin",
+        );
+      await tx.projectPlugin.update({
+        where: { id },
+        data: {
+          version: expectedVersion,
+          inventory: inventory as unknown as Prisma.InputJsonObject,
+        },
+      });
+      return { version: expectedVersion };
     });
   }
   private async mark(
@@ -358,8 +441,11 @@ export class ProjectPlugins {
       );
     for (const p of active) {
       const previous = materialized.find((m) => m.installationId === p.id);
+      const managedEditor = p.selector === imageEditorSelector;
       if (
         previous &&
+        (!managedEditor ||
+          posix.basename(previous.packagePath) === p.version) &&
         items.some(
           (i) =>
             i.pluginId === p.selector && i.installed && i.version === p.version,
@@ -377,7 +463,24 @@ export class ProjectPlugins {
           );
         continue;
       }
-      const pkg = await this.packages.install(a, p.selector);
+      if (managedEditor) {
+        const published = await this.packages.publishedImageEditor(a);
+        if (
+          published.version !== p.version ||
+          published.digest !== p.inventory.digest
+        )
+          throw operationError(
+            409,
+            "PLUGIN_PACKAGE_CHANGED",
+            "Marketplace package changed. Review the project plugin in Settings.",
+            "preparePlugin",
+          );
+      }
+      const pkg = await this.packages.install(
+        a,
+        p.selector,
+        managedEditor ? p.version : undefined,
+      );
       if (
         pkg.version !== p.version ||
         pkg.inventory.digest !== p.inventory.digest

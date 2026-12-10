@@ -517,6 +517,7 @@ if (databaseUrl) {
           "createdAt",
           "restoredAt",
           "purgedAt",
+          "restoreAvailability",
         ].sort(),
       );
       expect(trash.body[0]).toMatchObject({
@@ -524,6 +525,7 @@ if (databaseUrl) {
         status: "ACTIVE",
         restoredAt: null,
         purgedAt: null,
+        restoreAvailability: "available",
       });
       expect(
         (

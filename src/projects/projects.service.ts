@@ -10,7 +10,10 @@ import {
   findFileOperation,
 } from "./durable-file-deletion";
 import { assertCurrentManagement } from "../prisma/current-management";
-import { DurableTrashRecovery } from "./durable-trash-recovery";
+import {
+  DurableTrashRecovery,
+  fileRestoreSupported,
+} from "./durable-trash-recovery";
 import { lockWorkspace } from "../prisma/workspace-lock";
 import { readDependency } from "../prisma/read-dependency";
 import {
@@ -838,9 +841,25 @@ export class ProjectsService {
     if (!stat.isDirectory())
       throw new BadRequestException("Path is not a folder");
     const entries = await fs.readdir(target, { withFileTypes: true });
+    const comparable = (name: string) =>
+      process.platform === "win32" ? name.toLowerCase() : name;
+    const directories = new Set(
+      entries
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => comparable(entry.name)),
+    );
+    const inspectionBundle = new Set<string>();
+    for (const entry of entries) {
+      if (!entry.isFile() || !/\.psd$/i.test(entry.name)) continue;
+      const companion = comparable(entry.name + ".layers");
+      if (directories.has(companion)) {
+        inspectionBundle.add(comparable(entry.name));
+        inspectionBundle.add(companion);
+      }
+    }
     const files = await Promise.all(
       entries
-        .filter((entry) => entry.name !== ".proboxai-trash")
+        .filter((entry) => entry.name.toLowerCase() !== ".proboxai-trash")
         .map(async (entry) => {
           const entryPath = path.join(target, entry.name);
           const entryStat = await fs.lstat(entryPath);
@@ -856,10 +875,34 @@ export class ProjectsService {
                 : "file",
             size: entryStat.isFile() ? entryStat.size : null,
             updatedAt: entryStat.mtime,
+            ...(inspectionBundle.has(comparable(entry.name))
+              ? { inspectionBundle: true }
+              : {}),
           };
         }),
     );
-    return { path: toApiPath(relativePath ?? ""), files };
+    const authorized =
+      hasPermission(actor, Permissions.PROJECTS_MANAGE_ALL) ||
+      project.members.some((member) => member.userId === actor.id);
+    const canManageTrash =
+      authorized && hasPermission(actor, Permissions.PROJECT_FILES_DELETE);
+    const active = !project.archivedAt;
+    return {
+      path: toApiPath(relativePath ?? ""),
+      files,
+      capabilities: {
+        write:
+          active &&
+          authorized &&
+          hasPermission(actor, Permissions.PROJECT_FILES_WRITE),
+        manageTrash: canManageTrash,
+        trashFiles: active && canManageTrash && fileRestoreSupported(false),
+        trashFolders: active && canManageTrash && fileRestoreSupported(true),
+        addProtection: active && canManageTrash,
+        editProtection:
+          active && canManageTrash && project.creatorId === actor.id,
+      },
+    };
   }
 
   @ActiveProjectMutation(Permissions.PROJECT_FILES_WRITE)
@@ -1168,11 +1211,12 @@ export class ProjectsService {
   }
 
   async listTrash(actor: AuthenticatedUser, projectId: string) {
-    await this.assertSensitiveAccess(actor, projectId);
+    const project = await this.assertSensitiveAccess(actor, projectId);
     const items = await this.prisma.projectFileTrashItem.findMany({
       where: { projectId, status: ProjectFileTrashStatus.ACTIVE },
       orderBy: { createdAt: "desc" },
     });
+    const now = Date.now();
     return items.map((item) => ({
       id: item.id,
       projectId: item.projectId,
@@ -1184,6 +1228,16 @@ export class ProjectsService {
       createdAt: item.createdAt,
       restoredAt: item.restoredAt,
       purgedAt: item.purgedAt,
+      restoreAvailability:
+        item.recoveryToken || item.leaseOwner || item.leaseExpiresAt
+          ? "review"
+          : item.expiresAt.getTime() <= now
+            ? "expired"
+            : project.archivedAt ||
+                project.status !== ProjectStatus.READY ||
+                !fileRestoreSupported(item.isDirectory)
+              ? "unavailable"
+              : "available",
     }));
   }
 
@@ -2019,10 +2073,7 @@ export class ProjectsService {
     allowRoot: boolean,
   ) {
     const normalized = normalizeRelativePath(relativePath, allowRoot);
-    if (
-      normalized === ".proboxai-trash" ||
-      normalized.startsWith(".proboxai-trash/")
-    )
+    if (normalized.split("/", 1)[0]?.toLowerCase() === ".proboxai-trash")
       throw new NotFoundException("Project path not found");
     const projectDirectory = await this.projectDirectoryForDepartment(
       project.departmentId,

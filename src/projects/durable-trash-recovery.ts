@@ -2,6 +2,7 @@ import { ProjectFileTrashItem } from "@prisma/client";
 import { HttpException } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
+import { dirname } from "node:path";
 import { PrismaService } from "../prisma/prisma.service";
 import { operationError } from "../openapi/operation-errors";
 import { fileEvidence } from "./durable-file-deletion";
@@ -9,6 +10,12 @@ import {
   DirectoryRestorePublisher,
   WindowsDirectoryRestore,
 } from "./windows-directory-restore";
+
+export function fileRestoreSupported(isDirectory: boolean) {
+  return isDirectory
+    ? process.platform === "win32" && process.arch === "x64"
+    : ["linux", "win32"].includes(process.platform);
+}
 
 /** Claims never expire. A missing acknowledgement is not permission to replay. */
 export class DurableTrashRecovery {
@@ -154,11 +161,24 @@ export class DurableTrashRecovery {
       );
     // Node rename is never a publication primitive. Directory support is vetted
     // separately before the durable claim; regular-file handling is unchanged.
-    if (!item.isDirectory && !["linux", "win32"].includes(process.platform))
+    if (!item.isDirectory && !fileRestoreSupported(false))
       throw operationError(
         409,
         "FILE_RESTORE_UNSUPPORTED",
         "Atomic no-overwrite publication is unavailable for this item",
+        "restoreTrash",
+      );
+    const parent = await fs
+      .lstat(dirname(target))
+      .catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+        throw error;
+      });
+    if (!parent?.isDirectory())
+      throw operationError(
+        409,
+        "FILE_RESTORE_PARENT_MISSING",
+        "The original folder must exist before this item can be restored",
         "restoreTrash",
       );
     if (item.isDirectory) await this.directory.prepare(source, target);

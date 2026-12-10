@@ -135,6 +135,19 @@ const catalogItem =
   /^admin\/model-catalog\/providers\/(?:openai|anthropic|deepmind|amazon-bedrock(?:-runtime)?)\/models\/[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
 
 export function browserProxyAllowed(method: string, path: string) {
+  const projectFiles = `projects/${id}`;
+  const fileRoutes: Record<string, string> = {
+    GET: `files/(?:download|preview|upload-configuration)|trash(?:/${id})?|file-operations/${id}|protected-file-types`,
+    HEAD: `files/(?:download|preview)`,
+    POST: `folders|files/(?:upload|move|delete|delete-confirmations/${id}/confirm)|trash/${id}/restore|protected-file-types`,
+    PUT: `protected-file-types/${id}`,
+    DELETE: `protected-file-types/${id}`,
+  };
+  if (
+    fileRoutes[method] &&
+    new RegExp(`^${projectFiles}/(?:${fileRoutes[method]})$`).test(path)
+  )
+    return true;
   const library = `projects/${id}/library`;
   const libraryRoutes: Record<string, string> = {
     GET: `(?:/recovery|/choices|/entries(?:/${id})?|/operations/${id}|/revisions/${id}(?:/download|/preview|/notes|/inspection)?)?`,
@@ -150,7 +163,7 @@ export function browserProxyAllowed(method: string, path: string) {
   const dependency = "[A-Za-z0-9_.~-]{1,256}";
   const routes: Record<string, string> = {
     GET: `${plugins}(?:/catalog(?:/[a-zA-Z0-9_.-]+(?:@|%40)[a-zA-Z0-9_.-]+)?|/${id}/capabilities|/attempts/${id})?`,
-    PUT: `${plugins}(?:/${id}/approvals)?`,
+    PUT: `${plugins}(?:/${id}/(?:approvals|version))?`,
     POST: `${plugins}/(?:account/login|attempts/${id}/complete|${id}/connections/${dependency})`,
     DELETE: `${plugins}/${id}(?:/connections/${dependency})?`,
   };
@@ -399,11 +412,11 @@ export class BrowserSessionController {
       : "";
     if (!browserProxyAllowed(req.method, path)) throw new NotFoundException();
     const streaming = path.endsWith("/stream");
-    const identity = await this.sessions.authorize(
-      req,
-      req.method !== "GET",
-      res,
-    );
+    const readOnly = req.method === "GET" || req.method === "HEAD";
+    const fileContent = new RegExp(
+      `^projects/${id}/files/(?:download|preview)$`,
+    ).test(path);
+    const identity = await this.sessions.authorize(req, !readOnly, res);
     const sessionUpload =
       sessionAttachmentRoute(req.method, path) && req.is("multipart/form-data");
     const multipart = path === "users/me/avatar-uploads" || sessionUpload;
@@ -411,7 +424,7 @@ export class BrowserSessionController {
     res.on("close", () => stop.abort());
     const deadline = setTimeout(
       () => stop.abort(),
-      streaming
+      streaming || fileContent
         ? Math.max(1, identity.deadline - Date.now())
         : sessionUpload
           ? Math.max(
@@ -466,7 +479,16 @@ export class BrowserSessionController {
         if (typeof value === "string" && value.length < 1024)
           headers[key] = value;
       }
-      if (req.method !== "GET")
+      if (fileContent) {
+        headers["Accept-Encoding"] = "identity";
+        const range = req.headers.range;
+        if (
+          typeof range === "string" &&
+          /^bytes=(?:\d{1,16}-\d{0,16}|-\d{1,16})$/.test(range)
+        )
+          headers.Range = range;
+      }
+      if (!readOnly)
         headers["Content-Type"] = multipart
           ? req.headers["content-type"]!
           : "application/json";
@@ -486,7 +508,7 @@ export class BrowserSessionController {
                 body: Readable.toWeb(req) as ReadableStream<Uint8Array>,
                 duplex: "half",
               }
-            : req.method !== "GET"
+            : !readOnly
               ? { body: JSON.stringify(req.body ?? {}) }
               : {}),
         },
@@ -498,6 +520,14 @@ export class BrowserSessionController {
         "content-disposition",
         "retry-after",
         "etag",
+        ...(fileContent
+          ? [
+              "accept-ranges",
+              "content-range",
+              "content-length",
+              "last-modified",
+            ]
+          : []),
       ]) {
         const value = upstream.headers.get(key);
         if (value) res.setHeader(key, value);
