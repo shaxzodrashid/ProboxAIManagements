@@ -117,28 +117,35 @@ export class ArticlesService {
           readingOrder: current.readingOrder,
         };
         change(forest);
-        validateForest(forest);
         const key = { projectId, ownerId: actor.id };
-        const json = forest as unknown as Prisma.InputJsonValue;
-        await tx.articleDraftSpace.upsert({
-          where: { projectId_ownerId: key },
-          create: {
-            ...key,
-            projectRefId: projectId,
-            ownerRefId: actor.id,
-            revision: revision + 1,
-            forest: json,
-          },
-          update: { revision: revision + 1, forest: json },
-        });
-        await tx.articleDraftRevision.create({
-          data: { ...key, revision: revision + 1, forest: json },
-        });
+        await persistForest(tx, key, forest, revision + 1);
         return { ...forest, revision: revision + 1 };
       });
     } catch (error) {
       databaseOperationError(error, "articleDrafts");
     }
+  }
+  // Internal broker has already locked the workspace and authorized articles.create.
+  static async appendEmployeeDraft(
+    tx: Prisma.TransactionClient,
+    projectId: string,
+    ownerId: string,
+    employeeAuthorId: string,
+    employeeAuthorName: string,
+    article: { id: string; title: string; text: string },
+  ) {
+    const key = { projectId, ownerId };
+    const current = await tx.articleDraftSpace.findUnique({
+      where: { projectId_ownerId: key },
+    });
+    const forest = current ? decodeForest(current.forest, true) : emptyForest();
+    forest.articles.push({ ...article, parentId: null });
+    forest.readingOrder.push(article.id);
+    await persistForest(tx, key, forest, (current?.revision ?? 0) + 1, {
+      employeeAuthorId,
+      employeeAuthorName,
+    });
+    return article.id;
   }
   create(
     actor: AuthenticatedUser,
@@ -225,4 +232,29 @@ export class ArticlesService {
       },
     );
   }
+}
+
+async function persistForest(
+  tx: Prisma.TransactionClient,
+  key: { projectId: string; ownerId: string },
+  forest: DraftForest,
+  revision: number,
+  attribution?: { employeeAuthorId: string; employeeAuthorName: string },
+) {
+  validateForest(forest);
+  const json = forest as unknown as Prisma.InputJsonValue;
+  await tx.articleDraftSpace.upsert({
+    where: { projectId_ownerId: key },
+    create: {
+      ...key,
+      projectRefId: key.projectId,
+      ownerRefId: key.ownerId,
+      revision,
+      forest: json,
+    },
+    update: { revision, forest: json },
+  });
+  await tx.articleDraftRevision.create({
+    data: { ...key, revision, forest: json, ...attribution },
+  });
 }

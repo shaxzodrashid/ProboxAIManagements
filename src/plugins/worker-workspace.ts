@@ -51,6 +51,7 @@ export async function prepareEditorWorkspace(
   cwd: string,
   writable: boolean,
   apiOwnedFile: string,
+  employee?: { image: string; network: string },
 ) {
   const endpoint =
     process.env.PROBOXAI_PLUGIN_DOCKER_HOST ?? process.env.DOCKER_HOST;
@@ -67,7 +68,11 @@ export async function prepareEditorWorkspace(
             "worker-identity",
             workerInputPath(apiOwnedFile),
           ],
-          { entrypoint: "/bin/sh", mounts: [apiOwnedFile] },
+          {
+            entrypoint: "/bin/sh",
+            mounts: [apiOwnedFile],
+            ...(employee ? { employee } : {}),
+          },
         ),
         process.geteuid!(),
       )
@@ -103,7 +108,13 @@ export async function prepareEditorWorkspace(
           ? 'test -r . && test -x . && d=$(mktemp -d /workspace/.proboxai-write-XXXXXXXX) && rmdir -- "$d"'
           : "test -r /workspace && test -x /workspace",
       ],
-      { entrypoint: "/bin/sh", cwd, writable, imageEditorWorkspace: true },
+      {
+        entrypoint: "/bin/sh",
+        cwd,
+        writable,
+        imageEditorWorkspace: true,
+        ...(employee ? { employee } : {}),
+      },
     );
   } catch {
     throw new Error(

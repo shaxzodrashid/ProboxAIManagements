@@ -3,6 +3,7 @@ import { ArticlesModule } from "./articles/articles.module";
 import { ConfigModule } from "@nestjs/config";
 import { PrismaModule } from "./prisma/prisma.module";
 import { SessionsModule } from "./sessions/sessions.module";
+import { EmployeesModule } from "./employees/employees.module";
 import { HealthController } from "./health.controller";
 import { TelegramModule } from "./telegram/telegram.module";
 import { AuthModule } from "./auth/auth.module";
@@ -32,6 +33,7 @@ import { BrowserSessionModule } from "./browser-sessions/browser-session.module"
     DepartmentsModule,
     ConfigurationTemplatesModule,
     SessionsModule,
+    EmployeesModule,
     GroupsModule,
   ],
   controllers: [HealthController],

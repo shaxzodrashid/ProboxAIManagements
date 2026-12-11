@@ -1,5 +1,16 @@
 # Backend changelog
 
+## 0.4.16 — Project Employee
+
+- Project members with the new `employees.manage-own` permission can manage a
+  personal employee, send briefs, review proposed work and schedule follow-ups.
+- Employees can search authorized project sources, create private drafts and
+  request approval for project tasks and managed specialist Sessions.
+- Apply the Project Employee migration before switching the API. The migration
+  registers the permission and preserves existing role grants. Model access and
+  specialist Sessions require installation configuration. See the
+  [Project Employee operator guide](Docs/project-employee.md).
+
 ## 0.4.15 — Project Files, Trash and managed plugin updates
 
 - Project Files supports authenticated image, PDF, video and text previews.

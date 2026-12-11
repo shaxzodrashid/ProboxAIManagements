@@ -468,6 +468,7 @@ export class AppServerSession {
       fingerprint: string;
       onDispatch: () => void;
     },
+    expectedNativeTurn?: string,
   ) {
     const saved = this.steering.get(requestId);
     if (saved) {
@@ -478,6 +479,7 @@ export class AppServerSession {
     const turn = this.active.get(this.root);
     if (
       !turn ||
+      (expectedNativeTurn !== undefined && turn !== expectedNativeTurn) ||
       this.requestedStop ||
       this.closing ||
       this.steering.size >= 256

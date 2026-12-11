@@ -38,6 +38,7 @@ export function workerInputPath(host: string) {
     : host;
 }
 export interface LaunchOptions {
+  employee?: { image: string; network: string };
   cwd?: string;
   writable?: boolean;
   managedInputs?: string;
@@ -71,7 +72,7 @@ export class PluginWorker {
     args: string[],
     options: LaunchOptions = {},
   ): ProcessCommand {
-    const image = process.env.PROBOXAI_PLUGIN_IMAGE;
+    const image = options.employee?.image ?? process.env.PROBOXAI_PLUGIN_IMAGE;
     if (!image || image.startsWith("-")) throw workerUnavailable();
     const name = "probox-plugin-" + randomUUID();
     const profile = "probox-plugin-" + profileId(actor);
@@ -88,8 +89,18 @@ export class PluginWorker {
       "--pids-limit=512",
       "--tmpfs",
       "/tmp:rw,nosuid,nodev",
-      "--mount",
-      "type=volume,source=" + profile + ",target=/profile",
+      ...(options.employee
+        ? [
+            "--network",
+            options.employee.network,
+            "--memory",
+            "1g",
+            "--cpus",
+            "1",
+            "--tmpfs",
+            "/profile:rw,nosuid,nodev,size=128m",
+          ]
+        : ["--mount", "type=volume,source=" + profile + ",target=/profile"]),
       "--env",
       "HOME=/profile",
       "--env",

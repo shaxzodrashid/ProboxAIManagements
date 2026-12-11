@@ -211,12 +211,14 @@ model ArticleDraftSpace {
 
 // Retained for preservation only; no history disclosure or restore API.
 model ArticleDraftRevision {
-  projectId String
-  ownerId   String
-  revision  Int
-  forest    Json
-  createdAt DateTime          @default(now())
-  space     ArticleDraftSpace @relation(fields: [projectId, ownerId], references: [projectId, ownerId], onDelete: Restrict)
+  employeeAuthorId   String?
+  employeeAuthorName String?
+  projectId          String
+  ownerId            String
+  revision           Int
+  forest             Json
+  createdAt          DateTime          @default(now())
+  space              ArticleDraftSpace @relation(fields: [projectId, ownerId], references: [projectId, ownerId], onDelete: Restrict)
 
   @@id([projectId, ownerId, revision])
 }
@@ -389,6 +391,7 @@ enum TemplateObjectCleanupStatus {
 }
 
 model Workspace {
+  employeeBudgets            EmployeeWorkspaceBudget[]
   taskCreations              TaskCreationReceipt[]
   projectCreationSubmissions ProjectCreationSubmission[]
   authorizationRevision      Int                                 @default(0)
@@ -464,6 +467,7 @@ model TelegramSession {
 }
 
 model User {
+  projectEmployees          ProjectEmployee[]
   pluginCredentials         ProjectPluginCredential[]
   authRevokedAt             DateTime?
   articleDraftSpaces        ArticleDraftSpace[]
@@ -958,28 +962,30 @@ model BrowserSession {
 }
 
 model Task {
-  creationReceipt TaskCreationReceipt?
-  humanState      TaskHumanState?
-  assignees       TaskAssignee[]
-  checklist       TaskChecklistItem[]
-  comments        TaskComment[]
-  deadline        TaskDeadline?
-  boardEntry      TaskBoardEntry?
-  sharedEntries   TaskSharedBoardEntry[]
-  id              String                 @id @default(uuid())
-  workspaceId     String
-  workspace       Workspace              @relation(fields: [workspaceId], references: [id])
-  title           String
-  description     String
-  criteria        String?
-  status          TaskStatus             @default(QUEUED)
-  creatorId       String
-  creator         User                   @relation("taskCreator", fields: [creatorId], references: [id])
-  managerId       String
-  manager         User                   @relation("taskManager", fields: [managerId], references: [id])
-  createdAt       DateTime               @default(now())
-  updatedAt       DateTime               @updatedAt
-  sessions        ProboxAiSession[]
+  employeeAuthorId   String?
+  employeeAuthorName String?
+  creationReceipt    TaskCreationReceipt?
+  humanState         TaskHumanState?
+  assignees          TaskAssignee[]
+  checklist          TaskChecklistItem[]
+  comments           TaskComment[]
+  deadline           TaskDeadline?
+  boardEntry         TaskBoardEntry?
+  sharedEntries      TaskSharedBoardEntry[]
+  id                 String                 @id @default(uuid())
+  workspaceId        String
+  workspace          Workspace              @relation(fields: [workspaceId], references: [id])
+  title              String
+  description        String
+  criteria           String?
+  status             TaskStatus             @default(QUEUED)
+  creatorId          String
+  creator            User                   @relation("taskCreator", fields: [creatorId], references: [id])
+  managerId          String
+  manager            User                   @relation("taskManager", fields: [managerId], references: [id])
+  createdAt          DateTime               @default(now())
+  updatedAt          DateTime               @updatedAt
+  sessions           ProboxAiSession[]
 
   @@index([workspaceId, status])
   @@index([managerId, status])
@@ -1104,6 +1110,7 @@ model TaskDeadlineAudit {
 }
 
 model Project {
+  employees                 ProjectEmployee[]
   libraryEntries            LibraryEntry[]
   pluginProfiles            ProjectPluginMaterialization[]
   plugins                   ProjectPlugin[]
@@ -1139,6 +1146,7 @@ model Project {
   updatedAt                 DateTime                          @updatedAt
 
   @@unique([departmentId, directoryName])
+  @@unique([id, workspaceId])
   @@index([workspaceId, updatedAt])
   @@index([departmentId, status, updatedAt])
 }
@@ -1590,6 +1598,8 @@ model TemplateObjectCleanup {
 }
 
 model ProboxAiSession {
+  employeeWorkId            String?           @unique
+  employeeAuthorName        String?
   managedWorkspaceId        String?           @unique
   libraryBinding            LibraryBinding?
   permissionMode            String?           @db.VarChar(32)
@@ -2025,4 +2035,160 @@ model LibraryInspection {
   layers      Json
 
   @@unique([projectId, revisionId])
+}
+
+model ProjectEmployee {
+  id           String             @id @default(uuid())
+  workspaceId  String
+  projectId    String
+  ownerId      String
+  name         String             @db.VarChar(80)
+  mandate      String
+  capabilities String[]           @default([])
+  maxCalls     Int                @default(12)
+  dailyCalls   Int                @default(50)
+  budgetDay    String             @default("")
+  spentToday   Int                @default(0)
+  paused       Boolean            @default(false)
+  revision     Int                @default(1)
+  createdAt    DateTime           @default(now()) @db.Timestamptz(3)
+  project      Project            @relation(fields: [projectId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+  owner        User               @relation(fields: [ownerId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+  topics       EmployeeTopic[]
+  schedules    EmployeeSchedule[]
+
+  @@unique([projectId, ownerId])
+}
+
+model EmployeeTopic {
+  id         String            @id @default(uuid())
+  employeeId String
+  title      String
+  createdAt  DateTime          @default(now()) @db.Timestamptz(3)
+  employee   ProjectEmployee   @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  messages   EmployeeMessage[]
+  runs       EmployeeRun[]
+
+  @@index([employeeId, createdAt])
+}
+
+model EmployeeMessage {
+  resultWorkId String?
+  resultWork   EmployeeWork? @relation(fields: [resultWorkId], references: [id], onDelete: SetNull)
+  timezone     String        @default("UTC")
+  id           String        @id @default(uuid())
+  topicId      String
+  sequence     Int           @unique @default(autoincrement())
+  role         String
+  authorName   String
+  text         String
+  replyToId    String?
+  requestKey   String        @unique
+  inputHash    String?
+  createdAt    DateTime      @default(now()) @db.Timestamptz(3)
+  topic        EmployeeTopic @relation(fields: [topicId], references: [id], onDelete: Cascade)
+  run          EmployeeRun?
+
+  @@index([topicId, sequence])
+}
+
+model EmployeeRun {
+  id             String          @id @default(uuid())
+  topicId        String
+  messageId      String          @unique
+  initiativeId   String
+  revision       Int
+  policyRevision Int
+  status         String          @default("queued")
+  calls          Int             @default(0)
+  limit          Int
+  createdAt      DateTime        @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime        @updatedAt @db.Timestamptz(3)
+  topic          EmployeeTopic   @relation(fields: [topicId], references: [id], onDelete: Cascade)
+  message        EmployeeMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  work           EmployeeWork[]
+
+  @@unique([initiativeId, revision])
+  @@index([topicId, createdAt])
+}
+
+model EmployeeWork {
+  contextMessageIds String[]              @default([])
+  notices           EmployeeMessage[]
+  interactions      EmployeeInteraction[]
+  id                String                @id @default(uuid())
+  target            Json?
+  runId             String
+  key               String
+  kind              String
+  title             String
+  instruction       String
+  dependencies      String[]              @default([])
+  state             String                @default("queued")
+  fence             Int                   @default(0)
+  attempts          Int                   @default(0)
+  leaseUntil        DateTime?             @db.Timestamptz(3)
+  dueAt             DateTime              @default(now()) @db.Timestamptz(3)
+  model             String?
+  inputTokens       Int?
+  outputTokens      Int?
+  result            String?
+  sourceRefs        Json?
+  artifactId        String?
+  digest            String?
+  decision          String?
+  reviewerId        String?
+  reviewedAt        DateTime?             @db.Timestamptz(3)
+  createdAt         DateTime              @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime              @updatedAt @db.Timestamptz(3)
+  run               EmployeeRun           @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@unique([runId, key])
+  @@index([state, dueAt, leaseUntil])
+}
+
+model EmployeeSchedule {
+  // Nominal UTC occurrence is part of the durable inbox key.
+  id              String          @id @default(uuid())
+  employeeId      String
+  brief           String
+  nextAt          DateTime        @db.Timestamptz(3)
+  intervalMinutes Int?
+  timezone        String
+  enabled         Boolean         @default(true)
+  inputHash       String
+  employee        ProjectEmployee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([enabled, nextAt])
+}
+
+model EmployeeInteraction {
+  id           String       @id
+  workId       String
+  sessionId    String
+  turnId       String
+  nativeTurnId String
+  revision     Int
+  version      Int          @default(1)
+  kind         String
+  questions    Json
+  summary      String?
+  fingerprint  String
+  expiresAt    DateTime     @db.Timestamptz(3)
+  state        String
+  disposition  String?
+  answers      Json?
+  actorId      String?
+  work         EmployeeWork @relation(fields: [workId], references: [id], onDelete: Cascade)
+
+  @@index([workId, state, expiresAt])
+}
+
+model EmployeeWorkspaceBudget {
+  workspaceId String
+  day         String    @db.VarChar(10)
+  reserved    Int       @default(0)
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@id([workspaceId, day])
 }

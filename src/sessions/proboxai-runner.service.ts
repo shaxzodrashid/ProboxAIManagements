@@ -1,5 +1,6 @@
 import { Injectable, OnModuleDestroy, Optional } from "@nestjs/common";
 import { ProjectPlugins } from "../plugins/project-plugins.service";
+import { employeeExecutor } from "../employees/employee-session-policy";
 import {
   configArgs,
   workerDirectory,
@@ -52,6 +53,7 @@ import {
 } from "./session-permissions";
 
 export interface RunnerOptions {
+  employeeExecution?: boolean;
   managedWorkspaceId?: string;
   archiveToDatabase?: boolean;
   sessionId: string;
@@ -118,6 +120,19 @@ export class ProboxAiRunner implements OnModuleDestroy {
     const managed = options.managedWorkspaceId
       ? workspacePaths(options.managedWorkspaceId)
       : null;
+    const employee = options.employeeExecution ? employeeExecutor() : null;
+    if (
+      options.employeeExecution &&
+      (!employee ||
+        !managed ||
+        options.pluginActor ||
+        options.pluginProfile ||
+        options.imageEditorActor ||
+        !this.plugins ||
+        options.model !== employee.model ||
+        options.permissionMode !== "ask-for-approval")
+    )
+      throw new Error("Employee executor unavailable");
     if (managed) {
       if (
         managed.work !== options.cwd ||
@@ -194,14 +209,15 @@ export class ProboxAiRunner implements OnModuleDestroy {
     const projectEditor =
       profile?.installs.some((p) => p.selector === imageEditorSelector) ??
       false;
-    if (managed && (!profile || !projectEditor))
+    if (managed && !employee && (!profile || !projectEditor))
       throw new Error(
         "Managed sessions require an isolated project Image Editor worker",
       );
     // A project installation owns the server and its approval rules during pilot rollout.
-    const pilotEditor = projectEditor
-      ? undefined
-      : await imageEditorPilotOverride({ ...options, sandbox });
+    const pilotEditor =
+      projectEditor || employee
+        ? undefined
+        : await imageEditorPilotOverride({ ...options, sandbox });
     if (pilotEditor) args.push("-c", pilotEditor);
     // Native goals persist the user's objective verbatim after trimming.
     const prompt =
@@ -283,6 +299,51 @@ export class ProboxAiRunner implements OnModuleDestroy {
           },
         );
       }
+      if (employee && managed) {
+        if (!options.beforeSpawn || !(await options.beforeSpawn())) return -1;
+        const workerActor = {
+          projectId: options.sessionId,
+          userId: options.sessionId,
+        };
+        await prepareEditorWorkspace(
+          this.plugins!.worker,
+          workerActor,
+          managed.work,
+          true,
+          managed.work,
+          employee,
+        );
+        if (!(await options.beforeSpawn())) return -1;
+        // Fresh profile, no connector volume, user credentials or host fallback. The dedicated
+        // network routes only to the installation's metered Responses gateway.
+        const gatedArgs = [
+          ...args,
+          "-c",
+          'model_provider="employee_gateway"',
+          "-c",
+          'model_providers.employee_gateway.name="Project Employee"',
+          "-c",
+          "model_providers.employee_gateway.base_url=" +
+            JSON.stringify(employee.endpoint),
+          "-c",
+          'model_providers.employee_gateway.wire_api="responses"',
+          "-c",
+          "model_providers.employee_gateway.http_headers=" +
+            '{"X-Probox-Session"=' +
+            JSON.stringify(options.sessionId) +
+            ',"X-Probox-Turn"=' +
+            JSON.stringify(options.turnId) +
+            "}",
+          "-c",
+          "features.multi_agent_v2=false",
+        ];
+        command = this.plugins!.worker.command(workerActor, gatedArgs, {
+          employee,
+          cwd: managed.work,
+          writable: true,
+          managedInputs: managed.inputs,
+        });
+      }
       child = spawn(command?.bin ?? bin, command?.args ?? args, {
         stdio: "pipe",
         shell: false,
@@ -326,6 +387,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
       child,
       {
         ...options,
+        ...(employee ? { providerId: "employee_gateway" } : {}),
         prompt,
         attachments,
         imageEditor:

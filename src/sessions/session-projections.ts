@@ -16,6 +16,9 @@ export function sessionResponse(s: ProboxAiSession, viewerId: string) {
       viewerId,
     ),
     creatorId: s.creatorId,
+    ...(s.employeeWorkId
+      ? { employee: { workId: s.employeeWorkId, name: s.employeeAuthorName } }
+      : {}),
     status: s.status,
     recoveryReason: s.recoveryReason,
     stopConfirmation: s.stopConfirmation,

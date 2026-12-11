@@ -99,6 +99,15 @@ const liveSessionRoutes: Record<string, RegExp> = {
   DELETE: new RegExp(`^${sessionTurn}/goal$`),
 };
 const projectTask = `projects/${id}/tasks/${id}`;
+const employee = `projects/${id}/employee`;
+const employeeRoutes: Record<string, RegExp> = {
+  GET: new RegExp(`^${employee}(?:/search|/messages/${id})?$`),
+  PUT: new RegExp(`^${employee}$`),
+  POST: new RegExp(
+    `^${employee}/(?:messages|schedules|work/${id}/decisions|runs/${id}/control|interactions/${id}/answer)$`,
+  ),
+  DELETE: new RegExp(`^${employee}/schedules/${id}$`),
+};
 const board = `projects/${id}/task-board`;
 const taskDeadline = `tasks/${id}/deadline`;
 const taskRoutes: Record<string, string[]> = {
@@ -135,6 +144,7 @@ const catalogItem =
   /^admin\/model-catalog\/providers\/(?:openai|anthropic|deepmind|amazon-bedrock(?:-runtime)?)\/models\/[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
 
 export function browserProxyAllowed(method: string, path: string) {
+  if (employeeRoutes[method]?.test(path)) return true;
   const projectFiles = `projects/${id}`;
   const fileRoutes: Record<string, string> = {
     GET: `files/(?:download|preview|upload-configuration)|trash(?:/${id})?|file-operations/${id}|protected-file-types`,

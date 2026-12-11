@@ -12,6 +12,8 @@ export const humanTaskSelection = {
   title: true,
   description: true,
   creatorId: true,
+  employeeAuthorId: true,
+  employeeAuthorName: true,
   createdAt: true,
   updatedAt: true,
   humanState: {
@@ -103,6 +105,15 @@ export function humanTaskSnapshot(
     title: task.title,
     description: task.description,
     ownerId: task.creatorId,
+    ...(task.employeeAuthorId
+      ? {
+          author: {
+            kind: "project_employee",
+            id: task.employeeAuthorId,
+            name: task.employeeAuthorName,
+          },
+        }
+      : {}),
     statusId: task.boardEntry!.statusId,
     position: task.boardEntry!.position,
     revision: task.humanState?.revision ?? 0,

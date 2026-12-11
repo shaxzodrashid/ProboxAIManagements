@@ -1,4 +1,5 @@
 export const Permissions = {
+  EMPLOYEES_MANAGE_OWN: "employees.manage-own",
   ARTICLES_CREATE: "articles.create",
   ARTICLES_EDIT: "articles.edit",
   AUTHORIZATION_READ: "authorization.read",
@@ -48,6 +49,12 @@ export const PermissionDefinitions: ReadonlyArray<{
   description: string;
   category: string;
 }> = [
+  permission(
+    Permissions.EMPLOYEES_MANAGE_OWN,
+    "Manage personal project employees",
+    "Delegate eligible work in a joined project and manage only your own employee.",
+    "Agents",
+  ),
   permission(
     Permissions.ARTICLES_CREATE,
     "Create private article drafts",
@@ -318,6 +325,7 @@ export const TaskManagerPermissionKeys: readonly PermissionKey[] = [
   Permissions.TASK_WORKFLOW_MOVE,
 ];
 export const ExplicitGrantPermissionKeys: readonly PermissionKey[] = [
+  Permissions.EMPLOYEES_MANAGE_OWN,
   Permissions.ARTICLES_CREATE,
   Permissions.ARTICLES_EDIT,
   ...TaskManagerPermissionKeys,

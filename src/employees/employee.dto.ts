@@ -1,0 +1,165 @@
+import {
+  ArrayMaxSize,
+  ArrayUnique,
+  IsArray,
+  IsBoolean,
+  IsDateString,
+  IsIn,
+  IsInt,
+  IsObject,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Length,
+  Max,
+  Min,
+  Matches,
+  ValidateIf,
+} from "class-validator";
+import { capabilities, Capability } from "./employee-contract";
+import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
+
+export class EmployeeSettingsDto {
+  @IsInt()
+  @Min(0)
+  @Max(2147483646)
+  @ApiProperty({
+    minimum: 0,
+    description: "Zero creates a mandate; updates require its current revision",
+  })
+  expectedRevision!: number;
+  @IsString()
+  @Length(1, 80)
+  @Matches(/\S/)
+  @ApiProperty({ minLength: 1, maxLength: 80 })
+  name!: string;
+  @IsString()
+  @Length(1, 2000)
+  @Matches(/\S/)
+  @ApiProperty({ minLength: 1, maxLength: 2000 })
+  mandate!: string;
+  @IsArray()
+  @ArrayUnique()
+  @ArrayMaxSize(6)
+  @IsIn(capabilities, { each: true })
+  @ApiProperty({ enum: [...capabilities], isArray: true, maxItems: 6 })
+  capabilities!: Capability[];
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  @ApiProperty({ minimum: 1, maximum: 100 })
+  maxCalls!: number;
+  @IsInt()
+  @Min(1)
+  @Max(1000)
+  @ApiProperty({ minimum: 1, maximum: 1000 })
+  dailyCalls!: number;
+  @IsBoolean() @ApiProperty({ type: Boolean }) paused!: boolean;
+}
+export class EmployeeMessageDto {
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsString()
+  @Length(1, 80)
+  @ApiPropertyOptional({ example: "Asia/Tashkent", maxLength: 80 })
+  timezone?: string;
+  @IsUUID("4")
+  @ApiProperty({ format: "uuid", description: "Stable UUIDv4 for this intent" })
+  requestId!: string;
+  @IsString()
+  @Length(1, 8000)
+  @Matches(/\S/)
+  @ApiProperty({ minLength: 1, maxLength: 8000 })
+  text!: string;
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsUUID("4")
+  @ApiPropertyOptional({ format: "uuid" })
+  replyToId?: string;
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsUUID("4")
+  @ApiPropertyOptional({ format: "uuid" })
+  reviseRunId?: string;
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsInt()
+  @Min(1)
+  @ApiPropertyOptional({ minimum: 1 })
+  expectedRevision?: number;
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsArray()
+  @ArrayUnique()
+  @ArrayMaxSize(8)
+  @Matches(/^[a-z][a-z0-9_-]{0,39}$/, { each: true })
+  @ApiPropertyOptional({ type: [String], maxItems: 8 })
+  impactKeys?: string[];
+}
+export class EmployeeDecisionDto {
+  @IsInt() @Min(0) @ApiProperty({ minimum: 0 }) expectedFence!: number;
+  @IsInt() @Min(1) @ApiProperty({ minimum: 1 }) expectedRevision!: number;
+  @IsIn(["approve", "deny", "answer"])
+  @ApiProperty({ enum: ["approve", "deny", "answer"] })
+  decision!: "approve" | "deny" | "answer";
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsString()
+  @Length(1, 3000)
+  @ApiPropertyOptional({ minLength: 1, maxLength: 3000 })
+  answer?: string;
+}
+export class EmployeeRunControlDto {
+  @IsInt() @Min(1) @ApiProperty({ minimum: 1 }) expectedRevision!: number;
+  @IsIn(["cancel", "retry"])
+  @ApiProperty({ enum: ["cancel", "retry"] })
+  action!: "cancel" | "retry";
+}
+export class EmployeeSearchDto {
+  @IsOptional()
+  @IsString()
+  @Length(1, 80)
+  @ApiPropertyOptional({ example: "Asia/Tashkent", maxLength: 80 })
+  timezone?: string;
+  @IsString()
+  @Length(1, 180)
+  @ApiProperty({ minLength: 1, maxLength: 180 })
+  q!: string;
+  @IsOptional()
+  @IsIn(["message", "decision", "task", "article", "draft", "file"])
+  @ApiPropertyOptional({
+    enum: ["message", "decision", "task", "article", "draft", "file"],
+  })
+  type?: string;
+  @IsOptional()
+  @IsDateString()
+  @ApiPropertyOptional({ format: "date-time" })
+  since?: string;
+  @IsOptional()
+  @IsDateString()
+  @ApiPropertyOptional({ format: "date-time" })
+  until?: string;
+}
+export class EmployeeScheduleDto {
+  @IsUUID("4")
+  @ApiProperty({ format: "uuid", description: "Stable UUIDv4 for this intent" })
+  requestId!: string;
+  @IsString()
+  @Length(1, 8000)
+  @Matches(/\S/)
+  @ApiProperty({ minLength: 1, maxLength: 8000 })
+  brief!: string;
+  @IsDateString() @ApiProperty({ format: "date-time" }) nextAt!: string;
+  @IsOptional()
+  @IsInt()
+  @Min(15)
+  @Max(525600)
+  @ApiPropertyOptional({ minimum: 15, maximum: 525600 })
+  intervalMinutes?: number;
+  @IsString()
+  @Length(1, 80)
+  @ApiProperty({ example: "Asia/Tashkent", maxLength: 80 })
+  timezone!: string;
+}
+
+export class EmployeeInteractionDto {
+  @IsInt() @Min(1) @ApiProperty({ minimum: 1 }) expectedVersion!: number;
+  @IsInt() @Min(1) @ApiProperty({ minimum: 1 }) expectedRevision!: number;
+  @IsObject()
+  @ApiProperty({ type: "object", additionalProperties: { type: "string" } })
+  answers!: Record<string, string>;
+}

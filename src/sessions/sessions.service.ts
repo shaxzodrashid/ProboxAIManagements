@@ -2,6 +2,18 @@ import { LibrarySessions } from "../library/library-sessions.service";
 import { workspacePaths } from "../library/library-workspace";
 import { pluginProfileMismatch } from "../plugins/plugin-types";
 import {
+  captureInteraction,
+  claimInteraction,
+  interactionKey,
+  questionsOf,
+  validateAnswers,
+} from "../employees/employee-interactions";
+import {
+  employeeExecutor,
+  employeeSessionAuthority,
+  sessionTarget,
+} from "../employees/employee-session-policy";
+import {
   BadRequestException,
   ConflictException,
   HttpException,
@@ -354,6 +366,33 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       );
     return result;
   }
+  async startEmployeeSession(workId: string, fence: number) {
+    const config = employeeExecutor();
+    if (!config)
+      throw new ServiceUnavailableException("EMPLOYEE_EXECUTOR_UNAVAILABLE");
+    const { step, e, target } = await this.prisma.$transaction((tx) =>
+      employeeSessionAuthority(tx, workId, undefined, fence),
+    );
+    const dto = {
+      ...target,
+      projectId: e.projectId,
+      model: config.model,
+      providerId: "openai",
+      sandbox: "workspace-write" as const,
+      permissionMode: "ask-for-approval" as const,
+      prompt: step.instruction,
+    };
+    const inputHash = createHash("sha256")
+      .update(JSON.stringify([workId, dto]))
+      .digest("hex");
+    const result = await this.acceptCreation(e.ownerId, dto, true, {
+      requestId: workId,
+      inputHash,
+      workspaceId: e.workspaceId,
+      employee: { workId, fence },
+    });
+    return result.creationReceipt!;
+  }
   async submitCreation(
     actor: AuthenticatedUser,
     dto: KeyedCreateSessionDto,
@@ -478,7 +517,12 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     actorId: string,
     dto: CreateSessionDto,
     start: boolean,
-    creation?: { requestId: string; inputHash: string; workspaceId: string },
+    creation?: {
+      requestId: string;
+      inputHash: string;
+      workspaceId: string;
+      employee?: { workId: string; fence: number };
+    },
     files = new WorkspaceAttachments(),
   ) {
     validateGoalObjective(dto.mode, dto.prompt);
@@ -513,6 +557,29 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         await tx.$queryRaw`SELECT w.id FROM "Workspace" w JOIN "Task" t ON t."workspaceId" = w.id WHERE t.id = ${dto.taskId} FOR UPDATE OF w`;
         await tx.$queryRaw`SELECT id FROM "Task" WHERE id = ${dto.taskId} FOR UPDATE`;
         const now = await this.databaseNow(tx);
+        const employee = creation?.employee
+          ? await employeeSessionAuthority(
+              tx,
+              creation.employee.workId,
+              undefined,
+              creation.employee.fence,
+            )
+          : null;
+        if (
+          employee &&
+          (employee.e.ownerId !== actorId ||
+            employee.e.projectId !== dto.projectId ||
+            employee.step.instruction !== dto.prompt ||
+            JSON.stringify(employee.target) !==
+              JSON.stringify(
+                sessionTarget({
+                  taskId: dto.taskId,
+                  jobId: dto.jobId,
+                  inputRevisionIds: dto.inputRevisionIds,
+                }),
+              ))
+        )
+          throw new ForbiddenException("Employee assignment changed");
         const task = await tx.task.findUnique({ where: { id: dto.taskId } });
         if (!task) throw new NotFoundException("Task not found");
         const actor = await tx.user.findUnique({
@@ -642,6 +709,12 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         const session = await tx.proboxAiSession.create({
           data: {
             id: sessionId,
+            ...(employee
+              ? {
+                  employeeWorkId: employee.step.id,
+                  employeeAuthorName: employee.e.name,
+                }
+              : {}),
             ...(creation
               ? {
                   creationRequestId: creation.requestId,
@@ -669,6 +742,11 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             stopConfirmation: "NOT_STARTED",
           },
         });
+        if (employee)
+          await tx.employeeWork.update({
+            where: { id: employee.step.id },
+            data: { artifactId: sessionId },
+          });
         if (dto.jobId)
           await this.library!.bind(
             tx,
@@ -742,6 +820,9 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     try {
       const rows = await this.prisma.proboxAiSession.findMany({
         where: {
+          ...(process.env.PROBOXAI_EMPLOYEE_PROCESS_ONLY === "true"
+            ? { employeeWorkId: { not: null } }
+            : {}),
           OR: [
             {
               creationRequestId: { not: null },
@@ -1055,6 +1136,10 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           include: { task: true },
         });
         if (!session) throw new NotFoundException("Session not found");
+        if (session.employeeWorkId)
+          throw new ConflictException(
+            "Continue through the project employee to preserve its mandate",
+          );
         if (actorId) {
           const actor = await tx.user.findUnique({
             where: { id: actorId },
@@ -1387,6 +1472,12 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       )
         return null;
       try {
+        if (session.employeeWorkId)
+          await employeeSessionAuthority(
+            tx,
+            session.employeeWorkId,
+            session.id,
+          );
         await this.assertManager(
           turn.requestedById ?? "",
           sessionId,
@@ -1557,6 +1648,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             ? { attachmentPaths: turn.attachmentPaths }
             : {}),
           archiveToDatabase: !!session.creationRequestId,
+          employeeExecution: !!session.employeeWorkId,
           permissionMode: storedPermissionMode(session.permissionMode),
           model: session.effectiveModel ?? session.model ?? undefined,
           ...(mode ? { mode } : {}),
@@ -1565,14 +1657,18 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           threadId: session.codexThreadId ?? undefined,
           pluginProfile: session.pluginProfile ?? undefined,
           pluginActor:
-            session.selectedProjectId && turn.requestedById
+            !session.employeeWorkId &&
+            session.selectedProjectId &&
+            turn.requestedById
               ? {
                   projectId: session.selectedProjectId,
                   userId: turn.requestedById,
                 }
               : undefined,
           imageEditorActor:
-            session.selectedProjectId && turn.requestedById
+            !session.employeeWorkId &&
+            session.selectedProjectId &&
+            turn.requestedById
               ? {
                   projectId: session.selectedProjectId,
                   userId: turn.requestedById,
@@ -1835,6 +1931,10 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           readOnly ? "sessions.read" : "sessions.manage",
           tx,
         );
+        if (session.employeeWorkId && !readOnly)
+          throw new ConflictException(
+            "Use the project employee inbox for this specialist's instructions and decisions",
+          );
         if (
           chatId !== undefined &&
           !(await tx.telegramSession.findFirst({
@@ -2200,6 +2300,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       )
         return false;
       try {
+        if (s.employeeWorkId)
+          await employeeSessionAuthority(tx, s.employeeWorkId, s.id);
         await this.assertManager(
           t.requestedById ?? "",
           sessionId,
@@ -2284,7 +2386,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     });
   }
   private async renewLease(sessionId: string, turnId: string) {
-    await this.prisma.$transaction(async (tx) => {
+    const dispatch = await this.prisma.$transaction(async (tx) => {
       await this.lockRun(tx, sessionId);
       const now = await this.databaseNow(tx);
       const s = await tx.proboxAiSession.findUnique({
@@ -2303,6 +2405,21 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       }
       if (s.managedWorkspaceId) {
         try {
+          if (s.employeeWorkId) {
+            await employeeSessionAuthority(tx, s.employeeWorkId, s.id);
+            await this.library!.check(
+              tx,
+              t.requestedById!,
+              s.selectedProjectId!,
+              s.id,
+              true,
+            );
+            if (
+              !t.executionStartedAt ||
+              now.getTime() - t.executionStartedAt.getTime() > 15 * 60000
+            )
+              throw new ForbiddenException("Employee Session time limit");
+          }
           await this.assertManager(
             t.requestedById!,
             sessionId,
@@ -2353,7 +2470,120 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         where: { id: sessionId },
         data: { runLeaseExpiresAt: new Date(now.getTime() + 60000) },
       });
+      if (s.employeeWorkId)
+        return claimInteraction(tx, s.employeeWorkId, sessionId, turnId);
     });
+    if (dispatch?.kind === "steer") {
+      // Commit dispatching first. A crash before the ACK leaves an uncertain intent, never a blind resend.
+      const sent = await this.prisma.$transaction(async (tx) => {
+        await this.lockRun(tx, sessionId);
+        const { step, grants } = await employeeSessionAuthority(
+          tx,
+          dispatch.workId,
+          sessionId,
+        );
+        const turn = await tx.proboxAiTurn.findFirst({
+          where: {
+            id: turnId,
+            sessionId,
+            status: "RUNNING",
+            codexTurnId: dispatch.nativeTurnId,
+            session: {
+              runOwner: this.owner,
+              runLeaseExpiresAt: { gt: new Date() },
+              interruptRequestedAt: null,
+            },
+          },
+        });
+        const current = await tx.employeeInteraction.findUnique({
+          where: { id: dispatch.id },
+        });
+        const connection = this.runner.connection?.(sessionId, turnId);
+        if (
+          !turn ||
+          !connection ||
+          !grants.has("sessions.manage") ||
+          current?.state !== "dispatching" ||
+          step.run.revision !== dispatch.revision ||
+          !dispatch.summary ||
+          dispatch.expiresAt <= new Date()
+        )
+          return null;
+        const receive = connection.steer(
+          dispatch.summary,
+          dispatch.id,
+          undefined,
+          dispatch.nativeTurnId,
+        );
+        return receive
+          ? {
+              receipt: receive.then(
+                () => true,
+                () => false,
+              ),
+            }
+          : null;
+      });
+      const acknowledged = sent ? await sent.receipt : false;
+      await this.prisma.employeeInteraction.updateMany({
+        where: { id: dispatch.id, state: "dispatching" },
+        data: {
+          state: acknowledged
+            ? "acknowledged"
+            : sent
+              ? "needs_verification"
+              : "expired",
+          version: { increment: 1 },
+        },
+      });
+      return;
+    }
+    if (dispatch)
+      await this.prisma.$transaction(async (tx) => {
+        await this.lockRun(tx, sessionId);
+        const current = await tx.proboxAiSession.findUnique({
+          where: { id: sessionId },
+        });
+        const connection = this.runner.connection?.(sessionId, turnId);
+        const live = connection
+          ?.getInteractions()
+          .find((i) => i.id === dispatch.id);
+        let sent = false;
+        if (
+          current?.runOwner === this.owner &&
+          current.status === "RUNNING" &&
+          current.runLeaseExpiresAt &&
+          current.runLeaseExpiresAt > new Date() &&
+          !current.interruptRequestedAt &&
+          live &&
+          dispatch.expiresAt > new Date() &&
+          interactionKey(live) === dispatch.fingerprint
+        ) {
+          const { grants } = await employeeSessionAuthority(
+            tx,
+            dispatch.workId,
+            sessionId,
+          );
+          if (!grants.has("sessions.manage"))
+            throw new ForbiddenException(
+              "Employee interaction authority changed",
+            );
+          const reply =
+            dispatch.disposition === "answer"
+              ? {
+                  answers: validateAnswers(
+                    questionsOf(dispatch.questions),
+                    dispatch.answers,
+                  ),
+                }
+              : { decision: "decline" as const };
+          sent = !!connection?.reply(dispatch.id, reply);
+        }
+        await tx.employeeInteraction.updateMany({
+          where: { id: dispatch.id, state: "dispatching" },
+          data: { state: sent ? "sent" : "expired" },
+        });
+      });
   }
   async onModuleInit() {
     await this.reconcileExpiredRuns().catch(() =>
@@ -2375,7 +2605,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     try {
       const rows = await this.prisma.$queryRaw<
         Array<{ id: string }>
-      >`SELECT s.id FROM "ProboxAiSession" s WHERE s.status IN ('QUEUED','RUNNING') AND (s."runLeaseExpiresAt" IS NULL OR s."runLeaseExpiresAt" <= clock_timestamp()) AND (s.status = 'RUNNING' OR EXISTS (SELECT 1 FROM "ProboxAiTurn" t WHERE t."sessionId" = s.id AND t.status IN ('QUEUED','RUNNING'))) LIMIT 100`;
+      >`SELECT s.id FROM "ProboxAiSession" s WHERE (${process.env.PROBOXAI_EMPLOYEE_PROCESS_ONLY !== "true"} OR s."employeeWorkId" IS NOT NULL) AND s.status IN ('QUEUED','RUNNING') AND (s."runLeaseExpiresAt" IS NULL OR s."runLeaseExpiresAt" <= clock_timestamp()) AND (s.status = 'RUNNING' OR EXISTS (SELECT 1 FROM "ProboxAiTurn" t WHERE t."sessionId" = s.id AND t.status IN ('QUEUED','RUNNING'))) LIMIT 100`;
       for (const row of rows)
         await this.prisma.$transaction(async (tx) => {
           await this.lockRun(tx, row.id);
@@ -2495,6 +2725,32 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       )
         throw new ConflictException("Run ownership was lost");
       const archived = archiveRunnerEvent(event);
+      if (s.employeeWorkId && turnId && typeof event.payload.id === "string") {
+        if (event.type === "interaction.requested") {
+          const live = this.runner
+            .connection?.(sessionId, turnId)
+            ?.getInteractions()
+            .find((i) => i.id === event.payload.id);
+          if (live)
+            await captureInteraction(
+              tx,
+              s.employeeWorkId,
+              sessionId,
+              turnId,
+              live,
+            );
+        } else if (event.type === "interaction.resolved") {
+          await tx.employeeInteraction.updateMany({
+            where: {
+              id: event.payload.id,
+              sessionId,
+              turnId,
+              workId: s.employeeWorkId,
+            },
+            data: { state: "resolved", version: { increment: 1 } },
+          });
+        }
+      }
       const recorded = await appendSessionEvent(
         tx,
         sessionId,

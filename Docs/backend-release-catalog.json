@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.4.16",
+      "gitRef": "refs/tags/v0.4.16",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.4.15",
       "gitRef": "refs/tags/v0.4.15",
       "channel": "production",
@@ -860,6 +866,13 @@
       "since": "0.4.15",
       "state": "supported",
       "contract": "Docs/project-plugins.md"
+    },
+    {
+      "id": "project-employee",
+      "title": "Personal project employee, delegated work, reviews and schedules",
+      "since": "0.4.16",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
     }
   ]
 }
