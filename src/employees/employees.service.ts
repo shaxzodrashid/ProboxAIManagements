@@ -36,7 +36,7 @@ import {
 } from "./employee-runs";
 import { fingerprint, validTimezone } from "./employee-contract";
 import { searchSources, sourceRefs, type SearchHit } from "./employee-search";
-import { EmployeeModel } from "./employee-model";
+import { EmployeeModelCatalog } from "./employee-model-catalog";
 import {
   employeeExecutor,
   employeeSessionAuthority,
@@ -59,10 +59,7 @@ const messageView = (m: EmployeeMessage) => ({
 });
 @Injectable()
 export class EmployeesService {
-  constructor(
-    private readonly db: PrismaService,
-    private readonly model: EmployeeModel,
-  ) {}
+  constructor(private readonly db: PrismaService) {}
   private async projectRuns(
     tx: Tx,
     e: ProjectEmployee,
@@ -208,7 +205,7 @@ export class EmployeesService {
           where: { projectId_ownerId: { projectId: p, ownerId: actor.id } },
         });
         const runtime = {
-          planner: this.model.available(),
+          ...(await EmployeeModelCatalog.load(tx)).runtime(e),
           sessions: Boolean(employeeExecutor()),
         };
         if (!e) {
@@ -337,9 +334,33 @@ export class EmployeesService {
         });
       if (dto.expectedRevision !== (old?.revision ?? 0))
         throw new ConflictException("Employee settings changed");
+      const catalog = await EmployeeModelCatalog.load(tx);
+      const defaults = catalog.defaults();
+      const plannerModel =
+        dto.plannerModel ?? old?.plannerModel ?? defaults.plannerModel;
+      const workerModel =
+        dto.workerModel !== undefined
+          ? dto.workerModel
+          : old?.plannerModel
+            ? old.workerModel
+            : dto.plannerModel
+              ? null
+              : defaults.workerModel;
+      const selected = catalog.resolve({ plannerModel, workerModel });
+      // Still allow pausing or removing a broken selection after catalog retirement.
+      if (
+        (plannerModel &&
+          plannerModel !== old?.plannerModel &&
+          !selected.planner) ||
+        (workerModel && workerModel !== old?.workerModel && !selected.worker) ||
+        (workerModel && !plannerModel)
+      )
+        throw new ConflictException("Employee model is unavailable");
       const { expectedRevision: _expectedRevision, ...fields } = dto;
       const data = {
         ...fields,
+        plannerModel,
+        workerModel,
         name: fields.name.trim(),
         mandate: fields.mandate.trim(),
         capabilities: [...fields.capabilities].sort(),
@@ -376,6 +397,16 @@ export class EmployeesService {
           where: { run: active, state: "leased" },
           data: { state: "queued", fence: { increment: 1 }, leaseUntil: null },
         });
+        if (!e.paused) {
+          await tx.employeeWork.updateMany({
+            where: {
+              run: active,
+              state: "queued",
+              result: { in: ["MODEL_UNCONFIGURED", "DAILY_BUDGET_EXHAUSTED"] },
+            },
+            data: { dueAt: new Date() },
+          });
+        }
         await tx.employeeWork.updateMany({
           where: {
             run: active,
@@ -647,6 +678,9 @@ export class EmployeesService {
               "MODEL_UNCONFIGURED",
               "MODEL_UNAVAILABLE",
               "MODEL_RESPONSE_INVALID",
+              "MODEL_AUTH_FAILED",
+              "MODEL_RATE_LIMITED",
+              "MODEL_REQUEST_REJECTED",
               "DEPENDENCY_UNAVAILABLE",
               "CALL_BUDGET_EXHAUSTED",
               "EMPLOYEE_EXECUTOR_UNAVAILABLE",

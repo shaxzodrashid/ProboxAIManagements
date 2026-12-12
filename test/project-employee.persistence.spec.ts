@@ -637,6 +637,46 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       ),
     ).toBe(true);
   });
+  it("resumes a daily capacity wait without releasing the initiative limit or spending calls while parked", async () => {
+    plan = { answer: "Resumed after the UTC limit reset." };
+    const day = new Date().toISOString().slice(0, 10);
+    const current = (await api().get(root).expect(200)).body.employee;
+    await db.projectEmployee.update({
+      where: { id: current.id },
+      data: { budgetDay: day, spentToday: settings.dailyCalls },
+    });
+    const item = await brief("Daily capacity test");
+    await drain();
+    const step = await db.employeeWork.findFirstOrThrow({
+      where: { runId: item.runId },
+    });
+    expect(step).toMatchObject({
+      state: "queued",
+      result: "DAILY_BUDGET_EXHAUSTED",
+      attempts: 0,
+    });
+    expect(step.dueAt.getTime()).toBe(
+      Date.parse(day + "T00:00:00Z") + 86400000,
+    );
+    expect(await worker.one()).toBe(false);
+    await db.projectEmployee.update({
+      where: { id: current.id },
+      data: { budgetDay: "2000-01-01" },
+    });
+    await db.employeeWork.update({
+      where: { id: step.id },
+      data: { dueAt: new Date(0) },
+    });
+    await drain();
+    expect(
+      await db.employeeRun.findUnique({ where: { id: item.runId } }),
+    ).toMatchObject({ status: "completed", calls: 1 });
+    expect(
+      await db.employeeMessage.count({
+        where: { replyToId: item.messageId, role: "employee" },
+      }),
+    ).toBe(1);
+  });
   it("denies unmandated work and caps concurrent specialist reservations", async () => {
     let settingsView = (await api().get(root)).body.employee;
     await api()
@@ -1116,9 +1156,9 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       connections.clear();
     }
   }, 45000);
-  it("completes an admitted brief in a separate worker process with no browser connection", async () => {
-    plan = { answer: "Offline handoff completed." };
-    const item = await brief("Continue after disconnect");
+  async function withWorker(
+    check: (child: ReturnType<typeof spawn>) => Promise<void>,
+  ) {
     const child = spawn(
       process.execPath,
       [
@@ -1141,6 +1181,16 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       child.once("error", fail);
     });
     try {
+      await check(child);
+    } finally {
+      child.kill("SIGTERM");
+      await exit;
+    }
+  }
+  it("completes an admitted brief in a separate worker process with no browser connection", async () => {
+    plan = { answer: "Offline handoff completed." };
+    const item = await brief("Continue after disconnect");
+    await withWorker(async (child) => {
       for (let i = 0; i < 200; i++) {
         if (
           await db.employeeMessage.count({
@@ -1164,15 +1214,130 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         }),
       ).toBe(1);
       expect(child.exitCode).toBeNull();
-    } finally {
-      child.kill("SIGTERM");
-      await exit;
-    }
+    });
   }, 40000);
+  (process.env.EMPLOYEE_LIVE_MODEL ? it : it.skip)(
+    "live scheduled delivery from a separate worker with synthetic inputs",
+    async () => {
+      const plannerModel = process.env.EMPLOYEE_LIVE_MODEL!;
+      delete process.env.PROBOXAI_EMPLOYEE_MODEL_URL;
+      delete process.env.PROBOXAI_EMPLOYEE_PLANNER_MODEL;
+      const current = (await api().get(root).expect(200)).body.employee;
+      await api()
+        .put(root)
+        .send({
+          ...settings,
+          capabilities: ["analysis"],
+          expectedRevision: current.revision,
+          maxCalls: 2,
+          dailyCalls: 2,
+          plannerModel,
+          workerModel: null,
+        })
+        .expect(200);
+      const requestId = uuid();
+      const marker = "REPORT-" + requestId.slice(0, 8);
+      await api()
+        .post(root + "/schedules")
+        .send({
+          requestId,
+          timezone: "Asia/Tashkent",
+          nextAt: new Date(Date.now() + 1500).toISOString(),
+          brief:
+            "Plan exactly one private analysis step with no dependencies. Have it deliver a one-sentence report containing " +
+            marker +
+            " and the total number of orders in two synthetic batches of 7 and 12. Use digits for the total.",
+        })
+        .expect(201);
+      // No client or API polling during execution. Only observe the isolated test DB.
+      await withWorker(async (child) => {
+        for (let i = 0; i < 220; i++) {
+          const run = await db.employeeRun.findFirst({
+            where: { message: { role: "schedule" } },
+            include: { work: true },
+          });
+          if (run && ["blocked", "completed", "waiting"].includes(run.status)) {
+            if (run.status !== "completed")
+              throw new Error(
+                "Live worker " +
+                  run.status +
+                  " " +
+                  run.work
+                    .map(
+                      (w) =>
+                        w.kind +
+                        "/" +
+                        w.state +
+                        (/^[A-Z_]+$/.test(w.result ?? "")
+                          ? "/" + w.result
+                          : ""),
+                    )
+                    .join(", "),
+              );
+            expect(run.calls).toBe(2);
+            expect(run.work.map((w) => w.kind).sort()).toEqual([
+              "analysis",
+              "plan",
+            ]);
+            expect(
+              run.work.every(
+                (w) =>
+                  w.model === plannerModel &&
+                  w.state === "done" &&
+                  (w.outputTokens ?? 0) > 0,
+              ),
+            ).toBe(true);
+            return;
+          }
+          if (child.exitCode !== null)
+            throw new Error("Dedicated worker exited before delivery");
+          await delay(1000);
+        }
+        throw new Error("Timed out waiting for a scheduled report");
+      });
+      const view = (await api().get(root).expect(200)).body;
+      const reports = view.messages.filter((m: any) => m.role === "employee");
+      expect(reports).toHaveLength(1);
+      expect(reports[0].text).toContain(marker);
+      expect(reports[0].text).toMatch(/\b19\b/);
+      expect(view.schedules).toHaveLength(0);
+      expect(captures).toHaveLength(0);
+    },
+    240000,
+  );
   (process.env.EMPLOYEE_BROWSER_CHECKOUT ? it : it.skip)(
     "serves the settings and inbox journey through Chrome",
     async () => {
       plan = { answer: "Confirmed browser fixture." };
+      const priorEnv = process.env;
+      process.env = {
+        ...priorEnv,
+        OPENAI_API_KEY: "synthetic-o",
+        ANTHROPIC_API_KEY: "synthetic-a",
+        GEMINI_API_KEY: "synthetic-g",
+      };
+      delete process.env.PROBOXAI_EMPLOYEE_MODEL_URL;
+      delete process.env.PROBOXAI_EMPLOYEE_PLANNER_MODEL;
+      const transport = jest
+        .spyOn(global, "fetch")
+        .mockImplementation(async (url, init) => {
+          if (
+            String(url) !== "https://api.openai.com/v1/responses" ||
+            !init?.body
+          )
+            return new Response(null, { status: 400 });
+          const input = JSON.parse(String(init.body)).input;
+          captures.push(JSON.parse(input));
+          return Response.json({
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                content: [{ type: "output_text", text: JSON.stringify(plan) }],
+              },
+            ],
+          });
+        });
       await app.listen(0, "127.0.0.1");
       const timer = setInterval(() => {
         void worker.tick();
@@ -1196,8 +1361,11 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           },
         );
         expect(result.stdout).toContain("Chrome passed");
+        expect(transport).toHaveBeenCalled();
       } finally {
         clearInterval(timer);
+        transport.mockRestore();
+        process.env = priorEnv;
       }
     },
     115000,
@@ -1223,6 +1391,38 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       where: { id: dto.requestId },
       data: { nextAt: new Date(Date.now() - 1000) },
     });
+    const gateway = process.env.PROBOXAI_EMPLOYEE_MODEL_URL!;
+    process.env.PROBOXAI_EMPLOYEE_MODEL_URL = "http://invalid.example";
+    try {
+      await worker.tick();
+      const run = await db.employeeRun.findFirstOrThrow({
+        where: { message: { role: "schedule" } },
+        include: { work: true },
+      });
+      expect(run).toMatchObject({
+        status: "queued",
+        calls: 0,
+        work: [{ state: "queued", attempts: 0, result: "MODEL_UNCONFIGURED" }],
+      });
+      await db.employeeSchedule.update({
+        where: { id: dto.requestId },
+        data: { nextAt: new Date(Date.now() - 2000) },
+      });
+      await worker.tick();
+      expect(
+        await db.employeeMessage.count({ where: { role: "schedule" } }),
+      ).toBe(1);
+      await db.employeeWork.update({
+        where: { id: run.work[0]!.id },
+        data: { dueAt: new Date(0) },
+      });
+    } finally {
+      process.env.PROBOXAI_EMPLOYEE_MODEL_URL = gateway;
+    }
+    await drain();
+    expect(
+      await db.employeeMessage.count({ where: { text: "Scheduled result." } }),
+    ).toBe(1);
     await Promise.all([
       worker.tick(),
       new EmployeeWorker(
@@ -1234,7 +1434,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     await drain();
     expect(
       await db.employeeMessage.count({ where: { role: "schedule" } }),
-    ).toBe(1);
+    ).toBe(2);
     await api()
       .delete(root + "/schedules/" + dto.requestId)
       .expect(200);
@@ -1252,5 +1452,132 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       .query({ q: "pricing" })
       .expect(404);
     await api().get(root).expect(404);
+  });
+  it("saves native routes, rejects injected endpoints, and retries only the failed stage after model repair", async () => {
+    const priorEnv = process.env;
+    process.env = {
+      ...priorEnv,
+      OPENAI_API_KEY: "synthetic-o",
+      ANTHROPIC_API_KEY: "synthetic-a",
+      GEMINI_API_KEY: "synthetic-g",
+    };
+    delete process.env.PROBOXAI_EMPLOYEE_MODEL_URL;
+    delete process.env.PROBOXAI_EMPLOYEE_PLANNER_MODEL;
+    const requestAsPeer = () => api().get(root).set("x-peer", "1").expect(200);
+    const put = (data: Record<string, unknown>) =>
+      api().put(root).set("x-peer", "1").send(data);
+    const plannerModel = "openai:gpt-5.2";
+    const workerModel = "anthropic:claude-haiku-4-5-20251001";
+    const transport = jest
+      .spyOn(global, "fetch")
+      .mockImplementation(async (url) => {
+        if (String(url) === "https://api.openai.com/v1/responses")
+          return Response.json({
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                content: [
+                  {
+                    type: "output_text",
+                    text: JSON.stringify({
+                      steps: [fixtureStep("analysis", "report")],
+                    }),
+                  },
+                ],
+              },
+            ],
+          });
+        if (String(url) === "https://api.anthropic.com/v1/messages")
+          return new Response("synthetic-a", { status: 401 });
+        if (
+          String(url).startsWith("https://generativelanguage.googleapis.com/")
+        )
+          return Response.json({
+            candidates: [
+              {
+                finishReason: "STOP",
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        text: "Recovered synthetic report",
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+        throw new Error("Unexpected endpoint");
+      });
+    try {
+      const before = (await requestAsPeer()).body;
+      const input = {
+        ...settings,
+        expectedRevision: before.employee?.revision ?? 0,
+        plannerModel,
+        workerModel,
+      };
+      await put({ ...input, modelUrl: "https://other.invalid" }).expect(400);
+      await put({ ...input, plannerModel: "openai:missing" }).expect(409);
+      await put({ ...input, plannerModel: "deepmind:../invalid" }).expect(400);
+      const saved = (await put(input).expect(200)).body;
+      expect(saved).toMatchObject({ plannerModel, workerModel });
+      expect((await requestAsPeer()).body.runtime).toMatchObject({
+        planner: true,
+        plannerModel,
+        workerModel,
+      });
+      const item = (
+        await api()
+          .post(root + "/messages")
+          .set("x-peer", "1")
+          .send({ requestId: uuid(), text: "Make a report" })
+          .expect(201)
+      ).body;
+      await drain();
+      const view = (await requestAsPeer()).body;
+      expect(JSON.stringify(view)).not.toContain("synthetic-a");
+      const blocked = view.runs.find((r: any) => r.id === item.runId);
+      expect(blocked).toMatchObject({ status: "blocked", calls: 2 });
+      expect(
+        blocked.work.find((w: any) => w.kind === "analysis"),
+      ).toMatchObject({ model: workerModel, result: "MODEL_AUTH_FAILED" });
+      expect(transport).toHaveBeenCalledTimes(2);
+      const repaired = "deepmind:gemini-3.5-flash-lite";
+      await put({
+        ...input,
+        expectedRevision: saved.revision,
+        workerModel: repaired,
+      }).expect(200);
+      await api()
+        .post(root + "/runs/" + item.runId + "/control")
+        .set("x-peer", "1")
+        .send({ action: "retry", expectedRevision: 1 })
+        .expect(201);
+      await drain();
+      const done = (await requestAsPeer()).body;
+      expect(done.runs.find((r: any) => r.id === item.runId)).toMatchObject({
+        status: "completed",
+        calls: 3,
+      });
+      expect(
+        done.messages.filter((m: any) => m.replyToId === item.messageId),
+      ).toMatchObject([{ text: "Recovered synthetic report" }]);
+      expect(transport).toHaveBeenCalledTimes(3);
+      delete process.env.GEMINI_API_KEY;
+      const unavailable = (await requestAsPeer()).body;
+      expect(unavailable.runtime.planner).toBe(false);
+      expect(unavailable.employee.workerModel).toBe(repaired);
+      expect(
+        unavailable.runtime.models.some(
+          (m: any) => m.providerId === "deepmind",
+        ),
+      ).toBe(false);
+    } finally {
+      transport.mockRestore();
+      process.env = priorEnv;
+    }
   });
 });

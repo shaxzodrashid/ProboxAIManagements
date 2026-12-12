@@ -1,5 +1,16 @@
 # Backend changelog
 
+## 0.4.17 — Shared models for project employees
+
+- Agents can use the server's OpenAI, Anthropic and Google DeepMind keys with
+  independent planning and writing models from the shared catalog.
+- Scheduled runs wait for missing configuration and daily budget resets.
+  Authentication errors stop for review and retries keep successful work.
+- Apply the additive employee model migration before switching the API.
+  Existing gateways remain supported. The optional coding Sessions executor
+  still requires separate isolation. See the [operator guide](Docs/project-employee.md)
+  and [app2 cutover script](deploy/app2-release-0.4.17.sh).
+
 ## 0.4.16 — Project Employee
 
 - Project members with the new `employees.manage-own` permission can manage a

@@ -1,6 +1,6 @@
 {
   "name": "proboxai",
-  "version": "0.4.16",
+  "version": "0.4.17",
   "packageManager": "pnpm@10.13.1",
   "private": true,
   "description": "ProboxAI programmatic coding-session control plane",
@@ -23,6 +23,7 @@
     "prepare": "husky",
     "test": "jest",
     "test:employee": "node scripts/test-project-employee.mjs",
+    "check:employee": "node scripts/check-employee-models.mjs",
     "test:watch": "jest --watch",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",

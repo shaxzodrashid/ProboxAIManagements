@@ -2044,6 +2044,8 @@ model ProjectEmployee {
   ownerId      String
   name         String             @db.VarChar(80)
   mandate      String
+  plannerModel String?
+  workerModel  String?
   capabilities String[]           @default([])
   maxCalls     Int                @default(12)
   dailyCalls   Int                @default(50)

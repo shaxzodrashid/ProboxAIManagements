@@ -85,6 +85,8 @@ export function employeeSettings(e: ProjectEmployee) {
     projectId: e.projectId,
     name: e.name,
     mandate: e.mandate,
+    plannerModel: e.plannerModel,
+    workerModel: e.workerModel,
     capabilities: e.capabilities,
     maxCalls: e.maxCalls,
     dailyCalls: e.dailyCalls,

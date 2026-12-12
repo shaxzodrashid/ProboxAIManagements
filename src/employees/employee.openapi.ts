@@ -39,6 +39,8 @@ export const settingsResponse = object({
   projectId: id,
   name: string,
   mandate: string,
+  plannerModel: nullable(string),
+  workerModel: nullable(string),
   capabilities: array(string),
   maxCalls: integer,
   dailyCalls: integer,
@@ -101,7 +103,20 @@ const schedule = object({
 });
 export const inboxResponse = object({
   employee: nullable(settingsResponse),
-  runtime: object({ planner: bool, sessions: bool }),
+  runtime: object({
+    planner: bool,
+    sessions: bool,
+    plannerModel: nullable(string),
+    workerModel: nullable(string),
+    models: array(
+      object({
+        key: string,
+        displayName: string,
+        providerId: string,
+        providerName: string,
+      }),
+    ),
+  }),
   messages: array(message),
   runs: array(run),
   schedules: array(schedule),

@@ -20,6 +20,7 @@ import {
   reviewTask,
 } from "./employee-effects";
 import { EmployeeModel, EmployeeModelError } from "./employee-model";
+import { EmployeeModelCatalog, ModelRoute } from "./employee-model-catalog";
 import {
   admit,
   notice,
@@ -44,7 +45,7 @@ type Claim = { id: string; fence: number; workspaceId: string };
 type Job =
   | {
       context: unknown;
-      model: string;
+      model: ModelRoute;
       kind: "plan" | "analysis";
       refs: SourceRef[];
     }
@@ -118,25 +119,37 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     );
   }
   private async wakeSchedule() {
-    // Select first, then take the same workspace lock as pause, reschedule and revoke.
-    const candidate = await this.db.employeeSchedule.findFirst({
-      where: {
-        enabled: true,
-        nextAt: { lte: new Date() },
-        employee: { paused: false },
-      },
-      orderBy: { nextAt: "asc" },
-      include: { employee: true },
-    });
+    // Coalesce missed occurrences while a previous run of this schedule still
+    // needs attention. A broken key must not fill all 40 open initiative slots.
+    const [candidate] = await this.db.$queryRaw<
+      { id: string; workspaceId: string; nextAt: Date }[]
+    >`
+      SELECT s.id,e."workspaceId",s."nextAt"
+      FROM "EmployeeSchedule" s JOIN "ProjectEmployee" e ON e.id=s."employeeId"
+      WHERE s.enabled AND NOT e.paused AND s."nextAt" <= clock_timestamp()
+        AND NOT EXISTS (
+          SELECT 1 FROM "EmployeeMessage" m JOIN "EmployeeRun" r ON r."messageId"=m.id
+          WHERE m.role='schedule' AND starts_with(m."requestKey",e.id||':schedule:'||s.id||':')
+            AND r.status NOT IN ('completed','cancelled','superseded')
+        )
+        AND (SELECT count(*) FROM "EmployeeRun" r JOIN "EmployeeTopic" t ON t.id=r."topicId"
+          WHERE t."employeeId"=e.id AND r.status NOT IN ('completed','cancelled','superseded','stopping','needs_verification')) < 40
+      ORDER BY s."nextAt",s.id LIMIT 1`;
     if (!candidate) return;
     await this.db.$transaction(async (tx) => {
-      await lockWorkspace(tx, candidate.employee.workspaceId);
+      await lockWorkspace(tx, candidate.workspaceId);
       const s = await tx.employeeSchedule.findUnique({
         where: { id: candidate.id },
         include: { employee: true },
       });
       const now = Date.now();
-      if (!s || !s.enabled || s.employee.paused || s.nextAt.getTime() > now)
+      if (
+        !s ||
+        !s.enabled ||
+        s.employee.paused ||
+        s.nextAt.getTime() > now ||
+        s.nextAt.getTime() !== candidate.nextAt.getTime()
+      )
         return;
       try {
         await employeeAccess(
@@ -144,13 +157,6 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           ownerOf(s.employee),
           s.employee.projectId,
           true,
-        );
-        await admit(
-          tx,
-          s.employee,
-          { requestId: s.id, text: s.brief, timezone: s.timezone },
-          "schedule",
-          "schedule:" + s.id + ":" + s.nextAt.toISOString(),
         );
       } catch (err) {
         if (!(err instanceof HttpException)) throw err;
@@ -160,6 +166,13 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         });
         return;
       }
+      await admit(
+        tx,
+        s.employee,
+        { requestId: s.id, text: s.brief, timezone: s.timezone },
+        "schedule",
+        "schedule:" + s.id + ":" + s.nextAt.toISOString(),
+      );
       const period = (s.intervalMinutes ?? 0) * 60000;
       await tx.employeeSchedule.update({
         where: { id: s.id },
@@ -212,7 +225,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       const rows = await tx.$queryRaw<
         { id: string; workspaceId: string }[]
       >`SELECT w.id,e."workspaceId" FROM "EmployeeWork" w JOIN "EmployeeRun" r ON r.id=w."runId" JOIN "EmployeeTopic" t ON t.id=r."topicId" JOIN "ProjectEmployee" e ON e.id=t."employeeId"
-        WHERE NOT e.paused AND r.status NOT IN ('completed','cancelled','superseded') AND r."policyRevision"=e.revision
+        WHERE NOT e.paused AND r.status NOT IN ('completed','cancelled','superseded','stopping','needs_verification') AND r."policyRevision"=e.revision
         AND ((w.state='queued' AND w."dueAt"<=clock_timestamp()) OR (w.state='leased' AND w."leaseUntil"<=clock_timestamp()))
         AND NOT EXISTS (SELECT 1 FROM unnest(w.dependencies) k WHERE NOT EXISTS (SELECT 1 FROM "EmployeeWork" d WHERE d."runId"=r.id AND d.key=k AND d.state='done'))
         ORDER BY w."dueAt", w."createdAt", w.id FOR UPDATE OF w SKIP LOCKED LIMIT 1`;
@@ -299,13 +312,21 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     if (
       !Number.isSafeInteger(cap) ||
       cap < 1 ||
-      (workspace?.reserved ?? 0) >= cap ||
-      s.run.calls >= Math.min(s.run.limit, e.maxCalls) ||
-      used >= e.dailyCalls
+      s.run.calls >= Math.min(s.run.limit, e.maxCalls)
     ) {
       await this.settle(tx, s, e, {
         state: "blocked",
         result: "CALL_BUDGET_EXHAUSTED",
+      });
+      return false;
+    }
+    if ((workspace?.reserved ?? 0) >= cap || used >= e.dailyCalls) {
+      // A daily ceiling recovers on its own. A per-initiative ceiling above
+      // needs an explicit decision and must survive a change of UTC date.
+      await this.settle(tx, s, e, {
+        state: "queued",
+        result: "DAILY_BUDGET_EXHAUSTED",
+        dueAt: new Date(Date.parse(day + "T00:00:00Z") + 86400000),
       });
       return false;
     }
@@ -324,7 +345,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     });
     await tx.employeeWork.update({
       where: { id: s.id },
-      data: { model, attempts: { increment: 1 } },
+      data: { model, attempts: { increment: 1 }, result: null },
     });
     return true;
   }
@@ -503,11 +524,42 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       });
       return;
     }
-    const kind = s.kind === "plan" ? "plan" : "analysis",
-      model = this.models.route(kind);
-    if (!model || !this.models.available())
-      throw new EmployeeModelError("MODEL_UNCONFIGURED");
-    if (!(await this.reserve(tx, s, e, model))) return;
+    const kind = s.kind === "plan" ? "plan" : "analysis";
+    const catalog = await EmployeeModelCatalog.load(tx);
+    const { planner, worker } = catalog.resolve(e);
+    const model = kind === "plan" ? planner : worker;
+    if (!model || (!e.plannerModel && (!planner || !worker))) {
+      // Keep accepted work durable during installation or key rotation. Don't
+      // reserve a call, consume retry attempts, or require a manual replay.
+      await this.settle(tx, s, e, {
+        state: "queued",
+        result: "MODEL_UNCONFIGURED",
+        dueAt: new Date(Date.now() + 30000),
+      });
+      return;
+    }
+    if (!(await this.reserve(tx, s, e, model.key))) return;
+    if (!e.plannerModel && model.providerId !== "gateway") {
+      await tx.projectEmployee.update({
+        where: { id: e.id },
+        data: catalog.defaults(),
+      });
+    }
+    const capabilities = e.capabilities.filter((c) =>
+      c === "session"
+        ? !!employeeExecutor() &&
+          [
+            "sessions.create",
+            "sessions.read",
+            "projects.files.read",
+            "projects.files.write",
+          ].every((p) => grants.has(p))
+        : c === "task"
+          ? grants.has("tasks.create")
+          : c === "draft"
+            ? grants.has("articles.create")
+            : true,
+    );
     const transcript = await topicContext(tx, s.run);
     await tx.employeeWork.update({
       where: { id: s.id },
@@ -541,7 +593,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       model,
       refs,
       context: {
-        ...(kind === "plan"
+        ...(kind === "plan" && capabilities.includes("session")
           ? {
               sessionTargetSchema: {
                 taskId: "existing project task UUID",
@@ -550,13 +602,21 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
               },
               sessionInstructions:
                 "For a session supply this target field, only with IDs established by the owner. Ask a question if IDs are missing.",
+            }
+          : {}),
+        ...(kind === "plan" && capabilities.includes("design_review")
+          ? {
               designReviewInstructions:
                 "For design_review use target {url} with the owner's exact versioned Figma frame link. The owner reviews it and the broker records the decision; do not claim Figma was changed.",
             }
           : {}),
         name: e.name,
         mandate: e.mandate,
-        capabilities: e.capabilities,
+        capabilities,
+        remainingCalls: Math.max(
+          0,
+          Math.min(s.run.limit, e.maxCalls) - s.run.calls - 1,
+        ),
         now: new Date().toISOString(),
         timezone: s.run.message.timezone,
         revision: s.run.revision,
@@ -571,6 +631,8 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           artifactId: d.artifactId,
         })),
         sources: sources.map((x) => ({
+          type: x.type,
+          at: x.at,
           id: x.id,
           version: x.version,
           title: x.title,
@@ -657,7 +719,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
                   },
                 });
               }
-              if (plan.steps.length > 1)
+              if (plan.steps.length > 1 || plan.steps[0]?.kind === "search")
                 await tx.employeeWork.create({
                   data: {
                     runId: s.runId,
@@ -744,7 +806,13 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             s.artifactId && s.kind === "session"
               ? "SESSION_NEEDS_VERIFICATION"
               : safeFailure(err),
-          dueAt: new Date(Date.now() + Math.min(60000, 2000 * 2 ** s.attempts)),
+          dueAt: new Date(
+            Date.now() +
+              Math.max(
+                err instanceof EmployeeModelError ? err.retryAfterMs : 0,
+                Math.min(60000, 2000 * 2 ** s.attempts),
+              ),
+          ),
         });
       });
     } finally {

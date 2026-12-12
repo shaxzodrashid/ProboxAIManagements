@@ -6,6 +6,23 @@ import { join, dirname, resolve } from "node:path";
 import { createServer } from "node:net";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
+const live = process.argv[2] === "--live" ? process.argv[3] : undefined;
+const providers = {
+  openai: "OPENAI_API_KEY",
+  anthropic: "ANTHROPIC_API_KEY",
+  deepmind: "GEMINI_API_KEY",
+};
+if (
+  process.argv.length > 2 &&
+  (!live ||
+    !/^(openai|anthropic|deepmind):[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(
+      live,
+    ))
+)
+  throw new Error("Usage: pnpm test:employee [--live provider:model]");
+const credential = live && providers[live.split(":")[0]];
+if (credential && !process.env[credential]?.trim())
+  throw new Error(credential + " is missing");
 const socket = createServer();
 await new Promise((ok, fail) => {
   socket.once("error", fail);
@@ -41,6 +58,16 @@ const env = {
   PROBOXAI_EMPLOYEE_SESSION_MODEL: "fixture-specialist",
   CODEX_PROVIDER_CATALOG: join(dir, "models.json"),
 };
+// Fixture runs must never inherit live credentials or an operator gateway.
+for (const key of Object.keys(env))
+  if (
+    /^PROBOXAI_EMPLOYEE_(MODEL_|PLANNER_|WORKER_MODEL|PROVIDER|WORKSPACE_)/.test(
+      key,
+    ) ||
+    Object.values(providers).includes(key) ||
+    key === "EMPLOYEE_LIVE_MODEL"
+  )
+    delete env[key];
 function run(bin, args, stdio = "inherit") {
   const r = spawnSync(bin, args, {
     env,
@@ -115,10 +142,15 @@ try {
     ["ignore", "ignore", "inherit"],
   );
   env.EMPLOYEE_TEST_DATABASE_URL = env.DATABASE_URL;
+  if (live) {
+    env.EMPLOYEE_LIVE_MODEL = live;
+    env[credential] = process.env[credential];
+  }
   run(process.execPath, [
     require.resolve("jest/bin/jest"),
     "--runInBand",
     "test/project-employee.persistence.spec.ts",
+    ...(live ? ["--testNamePattern", "live scheduled delivery"] : []),
   ]);
 } finally {
   if (running) run("pg_ctl", ["-D", data, "-m", "fast", "-w", "stop"]);

@@ -17,6 +17,7 @@ import {
   ValidateIf,
 } from "class-validator";
 import { capabilities, Capability } from "./employee-contract";
+import { nativeModelPattern } from "./employee-model-catalog";
 import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
 
 export class EmployeeSettingsDto {
@@ -38,6 +39,22 @@ export class EmployeeSettingsDto {
   @Matches(/\S/)
   @ApiProperty({ minLength: 1, maxLength: 2000 })
   mandate!: string;
+  @ValidateIf((_o, v) => v !== undefined)
+  @Matches(nativeModelPattern)
+  @ApiPropertyOptional({
+    pattern: nativeModelPattern.source,
+    description: "Qualified catalog key from runtime.models",
+  })
+  plannerModel?: string;
+  @ValidateIf((_o, v) => v !== undefined && v !== null)
+  @Matches(nativeModelPattern)
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    pattern: nativeModelPattern.source,
+    description: "Null uses the planning model",
+  })
+  workerModel?: string | null;
   @IsArray()
   @ArrayUnique()
   @ArrayMaxSize(6)

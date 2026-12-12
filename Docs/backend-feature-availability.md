@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.4.16**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.4.17**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -55,6 +55,7 @@ Available since refers to the first tracked Git release containing this bounded 
 | Archive retention and member-only human task reads                                    | 0.2.0-dev.1     | supported  | [Contract](../Docs/project-archive-human-task-contracts.md)    |
 | Durable project creation outcome and retry readback                                   | 0.2.0-dev.1     | supported  | [Contract](../Docs/project-creation-readback-contracts.md)     |
 | Personal project employee, delegated work, reviews and schedules                      | 0.4.16          | supported  | [Contract](../Docs/project-employee.md)                        |
+| Project employee planning and writing with shared provider credentials                | 0.4.17          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Setup enqueue failure reconciliation                                                  | 0.2.0-dev.1     | supported  | [Contract](../Docs/project-enqueue-recovery-contracts.md)      |
 | Project-scoped Image Editor installation and workspace-bound editing                  | 0.4.6           | supported  | [Contract](../Docs/project-plugins.md)                         |
 | Project list member names and audience-authorized read-all photos                     | 0.3.5           | supported  | [Contract](../Docs/frontend/projects.md)                       |
@@ -100,6 +101,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.4.17**: `refs/tags/v0.4.17`, production, not-deployed.
 - **0.4.16**: `refs/tags/v0.4.16`, production, not-deployed.
 - **0.4.15**: `refs/tags/v0.4.15`, production, not-deployed.
 - **0.4.14**: `refs/tags/v0.4.14`, production, not-deployed.

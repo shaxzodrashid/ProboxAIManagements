@@ -1,0 +1,262 @@
+import { EmployeeModel } from "../src/employees/employee-model";
+import {
+  EmployeeModelCatalog,
+  ModelRoute,
+} from "../src/employees/employee-model-catalog";
+import type { Tx } from "../src/employees/employee-access";
+
+const credentials = {
+  OPENAI_API_KEY: "synthetic-openai",
+  ANTHROPIC_API_KEY: "synthetic-claude",
+  GEMINI_API_KEY: "synthetic-gemini",
+};
+const rows = [
+  {
+    providerId: "openai",
+    id: "o",
+    displayName: "OpenAI fixture",
+    maxOutputTokens: 4096,
+  },
+  {
+    providerId: "anthropic",
+    id: "a",
+    displayName: "Claude fixture",
+    maxOutputTokens: 2048,
+  },
+  {
+    providerId: "deepmind",
+    id: "g",
+    displayName: "Gemini fixture",
+    maxOutputTokens: 3500,
+  },
+];
+const db = {
+  managedModel: {
+    findMany: jest.fn(async () =>
+      rows.filter(
+        (r) => r.providerId !== "deepmind" || !!process.env.GEMINI_API_KEY,
+      ),
+    ),
+  },
+} as unknown as Pick<Tx, "managedModel">;
+const model = new EmployeeModel();
+const original = process.env;
+const signal = new AbortController().signal;
+const context = { message: "Synthetic private request" };
+const result = JSON.stringify({ answer: "Received." });
+const response = {
+  openai: {
+    status: "completed",
+    output: [
+      { type: "reasoning" },
+      { type: "message", content: [{ type: "output_text", text: result }] },
+    ],
+    usage: { input_tokens: 25, output_tokens: 9 },
+  },
+  anthropic: {
+    stop_reason: "end_turn",
+    content: [
+      { type: "thinking" },
+      { type: "text", text: "```json\n" + result + "\n```" },
+    ],
+    usage: { input_tokens: 25, output_tokens: 9 },
+  },
+  deepmind: {
+    candidates: [
+      {
+        finishReason: "STOP",
+        content: {
+          parts: [{ thought: true, text: "private" }, { text: result }],
+        },
+      },
+    ],
+    usageMetadata: {
+      promptTokenCount: 25,
+      candidatesTokenCount: 5,
+      thoughtsTokenCount: 4,
+    },
+  },
+};
+
+beforeEach(() => {
+  process.env = { ...credentials };
+  jest
+    .spyOn(global, "fetch")
+    .mockRejectedValue(new Error("Network calls forbidden in unit tests"));
+});
+afterEach(() => {
+  process.env = original;
+  jest.restoreAllMocks();
+});
+async function route(provider: string) {
+  const catalog = await EmployeeModelCatalog.load(db);
+  return catalog.models.find((m) => m.providerId === provider)!;
+}
+it.each([
+  [
+    "openai",
+    "https://api.openai.com/v1/responses",
+    "authorization",
+    "Bearer synthetic-openai",
+  ],
+  [
+    "anthropic",
+    "https://api.anthropic.com/v1/messages",
+    "x-api-key",
+    "synthetic-claude",
+  ],
+  [
+    "deepmind",
+    "https://generativelanguage.googleapis.com/v1beta/models/g:generateContent",
+    "x-goog-api-key",
+    "synthetic-gemini",
+  ],
+] as const)(
+  "uses only the selected shared key and normalizes %s output",
+  async (provider, url, header, expected) => {
+    const mock = jest.mocked(fetch);
+    mock.mockResolvedValueOnce(Response.json(response[provider]));
+    expect(
+      await model.generate("plan", await route(provider), context, signal),
+    ).toEqual({
+      value: { answer: "Received." },
+      inputTokens: 25,
+      outputTokens: 9,
+    });
+    expect(mock).toHaveBeenCalledTimes(1);
+    const [endpoint, init] = mock.mock.calls[0]!;
+    expect(endpoint).toBe(url);
+    expect(init).toMatchObject({ method: "POST", redirect: "error" });
+    const headers = new Headers(init!.headers);
+    expect(headers.get(header)).toBe(expected);
+    const body = JSON.parse(String(init!.body));
+    expect(JSON.stringify(body)).toContain(context.message);
+    for (const secret of Object.values(credentials)) {
+      expect(String(init!.body)).not.toContain(secret);
+      if (!expected.includes(secret))
+        expect(JSON.stringify(init!.headers)).not.toContain(secret);
+    }
+    if (provider === "openai")
+      expect(body).toMatchObject({
+        model: "o",
+        store: false,
+        max_output_tokens: 3500,
+        text: { format: { type: "json_object" } },
+      });
+    if (provider === "anthropic") {
+      expect(headers.get("anthropic-version")).toBe("2023-06-01");
+      expect(body).toMatchObject({
+        model: "a",
+        max_tokens: 2048,
+        messages: [{ role: "user", content: JSON.stringify(context) }],
+      });
+    }
+    if (provider === "deepmind")
+      expect(body.generationConfig).toEqual({
+        responseMimeType: "application/json",
+        maxOutputTokens: 3500,
+      });
+  },
+);
+it("keeps a saved provider pinned across key removal and never sends native credentials to a custom URL", async () => {
+  const catalog = await EmployeeModelCatalog.load(db);
+  const saved = catalog.defaults();
+  expect(saved).toEqual({ plannerModel: "deepmind:g", workerModel: null });
+  expect(
+    catalog.resolve({ ...saved, workerModel: "anthropic:a" }).worker
+      ?.providerId,
+  ).toBe("anthropic");
+  delete process.env.GEMINI_API_KEY;
+  const next = await EmployeeModelCatalog.load(db);
+  expect(next.runtime(saved)).toMatchObject({
+    planner: false,
+    plannerModel: "deepmind:g",
+  });
+  await expect(
+    model.generate("plan", catalog.resolve(saved).planner!, context, signal),
+  ).rejects.toMatchObject({ code: "MODEL_UNCONFIGURED" });
+  expect(fetch).not.toHaveBeenCalled();
+  process.env.PROBOXAI_EMPLOYEE_PLANNER_MODEL = "custom";
+  process.env.PROBOXAI_EMPLOYEE_MODEL_URL = "http://gateway.invalid/v1";
+  expect((await EmployeeModelCatalog.load(db)).runtime(null).planner).toBe(
+    false,
+  );
+  process.env.PROBOXAI_EMPLOYEE_MODEL_URL = "https://gateway.invalid/v1";
+  const gateway = await EmployeeModelCatalog.load(db);
+  expect(gateway.resolve(saved).planner).toBeNull();
+  jest.mocked(fetch).mockResolvedValueOnce(
+    Response.json({
+      choices: [{ finish_reason: "stop", message: { content: result } }],
+    }),
+  );
+  await model.generate("plan", gateway.resolve().planner!, context, signal);
+  const headers = new Headers(jest.mocked(fetch).mock.calls[0]![1]!.headers);
+  expect([...headers.keys()]).toEqual(["content-type"]);
+});
+it.each([
+  [401, "MODEL_AUTH_FAILED", false],
+  [403, "MODEL_AUTH_FAILED", false],
+  [400, "MODEL_REQUEST_REJECTED", false],
+  [429, "MODEL_RATE_LIMITED", true],
+  [503, "MODEL_UNAVAILABLE", true],
+] as const)(
+  "classifies HTTP %i without leaking provider details or switching providers",
+  async (status, code, retryable) => {
+    jest.mocked(fetch).mockResolvedValueOnce(
+      new Response("private provider details", {
+        status,
+        headers: { "Retry-After": "120" },
+      }),
+    );
+    await expect(
+      model.generate("plan", await route("openai"), context, signal),
+    ).rejects.toMatchObject({
+      code,
+      message: code,
+      retryable,
+      retryAfterMs: status === 429 ? 120000 : 0,
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  },
+);
+it.each([
+  ["openai", { ...response.openai, status: "incomplete" }],
+  ["anthropic", { ...response.anthropic, stop_reason: "max_tokens" }],
+  [
+    "deepmind",
+    { ...response.deepmind, promptFeedback: { blockReason: "SAFETY" } },
+  ],
+  [
+    "openai",
+    {
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          content: [
+            {
+              type: "output_text",
+              text: JSON.stringify({ steps: [{ kind: "arbitrary" }] }),
+            },
+          ],
+        },
+      ],
+    },
+  ],
+  [
+    "anthropic",
+    {
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: "x".repeat(129000) }],
+    },
+  ],
+] as const)(
+  "rejects malformed, truncated or blocked %s responses",
+  async (provider, payload) => {
+    const r: ModelRoute = await route(provider);
+    jest.mocked(fetch).mockResolvedValueOnce(Response.json(payload));
+    await expect(
+      model.generate("plan", r, context, signal),
+    ).rejects.toMatchObject({ code: "MODEL_RESPONSE_INVALID" });
+  },
+);
