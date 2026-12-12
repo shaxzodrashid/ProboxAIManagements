@@ -44,6 +44,7 @@ export const settingsResponse = object({
   capabilities: array(string),
   maxCalls: integer,
   dailyCalls: integer,
+  autonomous: bool,
   paused: bool,
   revision: integer,
 });
@@ -62,7 +63,15 @@ const interaction = object({
   expiresAt: date,
   disposition: nullable(string),
 });
-const target = object({ taskId: id, jobId: id, inputRevisionIds: array(id) });
+const target = object(
+  {
+    taskId: string,
+    jobId: string,
+    inputRevisionIds: array(id),
+    plugin: { type: "string", enum: ["image-editor", "video"] },
+  },
+  ["taskId", "jobId", "inputRevisionIds"],
+);
 const work = object({
   id,
   key: string,
@@ -73,6 +82,8 @@ const work = object({
   dependencies: array(string),
   model: nullable(string),
   result: nullable(string),
+  attempts: integer,
+  retryAt: nullable(date),
   target: nullable(target),
   destination: nullable(string),
   designUrl: nullable(string),
@@ -102,10 +113,13 @@ const schedule = object({
   timezone: string,
 });
 export const inboxResponse = object({
+  version: string,
   employee: nullable(settingsResponse),
   runtime: object({
     planner: bool,
     sessions: bool,
+    alwaysOn: bool,
+    sessionTools: array(string),
     plannerModel: nullable(string),
     workerModel: nullable(string),
     models: array(
@@ -121,6 +135,12 @@ export const inboxResponse = object({
   runs: array(run),
   schedules: array(schedule),
 });
+export const conditionalInboxResponse: SchemaObject = {
+  oneOf: [
+    inboxResponse,
+    object({ version: string, unchanged: { type: "boolean", enum: [true] } }),
+  ],
+};
 export const acceptanceResponse = object({
   messageId: id,
   topicId: id,

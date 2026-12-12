@@ -281,7 +281,12 @@ export class LibraryAssets {
       true,
     );
   }
-  async save(a: string, p: string, id: string) {
+  async save(
+    a: string,
+    p: string,
+    id: string,
+    beforeCommit?: (tx: Tx, intent: LibraryIntent) => Promise<void>,
+  ) {
     const prepare = (tx: Tx) => this.intent(tx, a, p, id);
     const i = await this.catalog.scope(
       a,
@@ -326,6 +331,7 @@ export class LibraryAssets {
         }
         if (cur.sessionId)
           await this.fence(tx, a, p, cur.sessionId, cur.generation!, false);
+        if (beforeCommit) await beforeCommit(tx, cur);
         const dest = await entry(tx, p, cur.folderId, true);
         if (dest.trashDepth)
           return receipt(

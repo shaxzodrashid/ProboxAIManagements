@@ -32,9 +32,9 @@ export function validatePlan(value: unknown): Plan {
     throw invalid();
   const p = value as Record<string, unknown>;
   if (Object.keys(p).length !== 1) throw invalid();
-  if (plain(p.answer, 6000)) return { answer: p.answer.trim() };
-  if (!Array.isArray(p.steps) || p.steps.length < 1 || p.steps.length > 8)
-    throw invalid();
+  if (plain(p.answer, 100000) && !p.answer.includes("\0"))
+    return { answer: p.answer.trim() };
+  if (!Array.isArray(p.steps) || p.steps.length < 1) throw invalid();
   const known = new Set<string>();
   const steps: PlanStep[] = [];
   for (const s of p.steps) {
@@ -61,7 +61,8 @@ export function validatePlan(value: unknown): Plan {
       !plain(s.title, 160) ||
       !plain(s.instruction, 6000) ||
       !Array.isArray(s.dependencies) ||
-      s.dependencies.length > 7 ||
+      s.title.includes("\0") ||
+      s.instruction.includes("\0") ||
       new Set(s.dependencies).size !== s.dependencies.length ||
       !s.dependencies.every(
         (k: unknown) => typeof k === "string" && known.has(k),
@@ -75,7 +76,9 @@ export function validatePlan(value: unknown): Plan {
       title: s.title.trim(),
       instruction: s.instruction.trim(),
       dependencies: s.dependencies,
-      ...(s.kind === "session" ? { target: sessionTarget(s.target) } : {}),
+      ...(s.kind === "session"
+        ? { target: sessionTarget(s.target, true) }
+        : {}),
       ...(s.kind === "design_review" ? { target: designTarget(s.target) } : {}),
     });
   }

@@ -16,6 +16,6 @@ import { LibraryController } from "./library.controller";
     LibraryStorage,
     LibraryWorker,
   ],
-  exports: [LibrarySessions, LibraryCatalog],
+  exports: [LibrarySessions, LibraryCatalog, LibraryAssets],
 })
 export class LibraryModule {}

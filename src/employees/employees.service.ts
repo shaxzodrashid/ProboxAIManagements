@@ -35,7 +35,12 @@ import {
   stoppedRuns,
 } from "./employee-runs";
 import { fingerprint, validTimezone } from "./employee-contract";
-import { searchSources, sourceRefs, type SearchHit } from "./employee-search";
+import {
+  searchSources,
+  sourceRefs,
+  type SearchHit,
+  type SourceRef,
+} from "./employee-search";
 import { EmployeeModelCatalog } from "./employee-model-catalog";
 import {
   employeeExecutor,
@@ -45,6 +50,10 @@ import {
 import { questionsOf, validateAnswers } from "./employee-interactions";
 import { EmployeeInteractionDto } from "./employee.dto";
 import { reviewTask } from "./employee-effects";
+import { approveAssignment } from "./employee-delegation";
+import { employeeTools } from "./employee-tools";
+import { checkedMedia } from "./employee-output";
+import { sessionTarget } from "./employee-session-policy";
 import { designTarget } from "./employee-design-review";
 
 const messageView = (m: EmployeeMessage) => ({
@@ -60,18 +69,19 @@ const messageView = (m: EmployeeMessage) => ({
 @Injectable()
 export class EmployeesService {
   constructor(private readonly db: PrismaService) {}
-  private async projectRuns(
+  // Share evidence only inside one authorized, repeatable-read snapshot.
+  // Two revisions of the same source must never validate one another.
+  private async resolveSources(
     tx: Tx,
     e: ProjectEmployee,
     grants: Set<string>,
-    runs: (EmployeeRun & { work: EmployeeWork[] })[],
+    work: Pick<EmployeeWork, "sourceRefs">[],
   ) {
-    const refKey = (r: { type: string; id: string; version: string }) =>
-      JSON.stringify([r.type, r.id, r.version]);
+    const refKey = (r: SourceRef) => JSON.stringify([r.type, r.id, r.version]);
     const all = [
       ...new Map(
-        runs
-          .flatMap((r) => r.work.flatMap((w) => sourceRefs(w.sourceRefs)))
+        work
+          .flatMap((w) => sourceRefs(w.sourceRefs))
           .map((ref) => [refKey(ref), ref]),
       ).values(),
     ];
@@ -86,15 +96,25 @@ export class EmployeesService {
       );
       for (const hit of hits) live.set(refKey(hit), hit);
     }
+    return (refs: SourceRef[]) =>
+      refs.flatMap((ref) => {
+        const hit = live.get(refKey(ref));
+        return hit ? [hit] : [];
+      });
+  }
+  private async projectRuns(
+    tx: Tx,
+    e: ProjectEmployee,
+    grants: Set<string>,
+    runs: (EmployeeRun & { work: EmployeeWork[] })[],
+    resolve: (refs: SourceRef[]) => SearchHit[],
+  ) {
     return Promise.all(
       runs.map(async (r) => {
         const items = await Promise.all(
           r.work.map(async (w) => {
             const refs = sourceRefs(w.sourceRefs),
-              sources = refs.flatMap((ref) => {
-                const hit = live.get(refKey(ref));
-                return hit ? [hit] : [];
-              });
+              sources = resolve(refs);
             const session =
               w.kind === "session" && w.artifactId
                 ? await sessionEvidence(tx, e, w.artifactId)
@@ -135,6 +155,14 @@ export class EmployeesService {
               dependencies: w.dependencies,
               model: w.model,
               result: readable ? w.result : "SOURCE_CHANGED",
+              attempts: w.attempts,
+              retryAt:
+                readable &&
+                w.state === "queued" &&
+                w.result &&
+                w.dueAt > new Date()
+                  ? w.dueAt
+                  : null,
               target: readable && w.kind === "session" ? w.target : null,
               destination:
                 readable &&
@@ -207,6 +235,13 @@ export class EmployeesService {
         const runtime = {
           ...(await EmployeeModelCatalog.load(tx)).runtime(e),
           sessions: Boolean(employeeExecutor()),
+          alwaysOn: true,
+          sessionTools:
+            e?.capabilities.includes("session") && grants.has("sessions.manage")
+              ? (await employeeTools(tx, e.projectId, e.ownerId)).map(
+                  ({ tool }) => tool,
+                )
+              : [],
         };
         if (!e) {
           if (anchor) throw unavailable();
@@ -284,41 +319,73 @@ export class EmployeesService {
             },
           }),
         ]);
+        const runs = [...active, ...last];
+        // A deep link must still surface the matching controls beyond the
+        // recent window, even with arbitrarily many simultaneous initiatives.
+        if (found && !runs.some((r) => r.messageId === found.id)) {
+          const anchored = await tx.employeeRun.findFirst({
+            where: {
+              ...topic,
+              messageId: {
+                in: [found.id, ...(found.replyToId ? [found.replyToId] : [])],
+              },
+            },
+            include: order,
+            orderBy: { createdAt: "desc" },
+          });
+          if (anchored && !runs.some((r) => r.id === anchored.id))
+            runs.push(anchored);
+        }
+        const results = new Map<
+          string,
+          Pick<EmployeeWork, "result" | "sourceRefs">
+        >(runs.flatMap((r) => r.work.map((w) => [w.id, w] as const)));
+        // A quoted message may point beyond the most recent closed runs.
+        const missing = new Set(
+          recent.flatMap((m) =>
+            m.resultWorkId && !results.has(m.resultWorkId)
+              ? [m.resultWorkId]
+              : [],
+          ),
+        );
+        if (missing.size) {
+          const older = await tx.employeeWork.findMany({
+            where: { id: { in: [...missing] }, run: topic },
+            select: { id: true, result: true, sourceRefs: true },
+          });
+          for (const w of older) results.set(w.id, w);
+        }
+        const resolve = await this.resolveSources(tx, e, grants, [
+          ...results.values(),
+        ]);
         return {
           employee: employeeSettings(e),
           runtime,
-          messages: await Promise.all(
-            recent
-              .sort((a, b) => a.sequence - b.sequence)
-              .map(async (m) => {
-                if (!m.resultWorkId) return { ...messageView(m), sources: [] };
-                const work = await tx.employeeWork.findFirst({
-                  where: {
-                    id: m.resultWorkId,
-                    run: { topic: { employeeId: e.id } },
-                  },
-                });
-                if (!work)
-                  return {
-                    ...messageView(m),
-                    text: "Source unavailable",
-                    sources: [],
-                  };
-                const refs = sourceRefs(work.sourceRefs);
-                const sources = refs.length
-                  ? await searchSources(tx, e, grants, { q: "" }, refs)
-                  : [];
+          messages: recent
+            .sort((a, b) => a.sequence - b.sequence)
+            .map((m) => {
+              if (!m.resultWorkId) return { ...messageView(m), sources: [] };
+              const work = results.get(m.resultWorkId);
+              if (!work)
                 return {
                   ...messageView(m),
-                  text:
-                    refs.length === sources.length
-                      ? (work.result ?? m.text)
-                      : "Source unavailable",
-                  sources: refs.length === sources.length ? sources : [],
+                  text: "Source unavailable",
+                  sources: [],
                 };
-              }),
-          ),
-          runs: await this.projectRuns(tx, e, grants, [...active, ...last]),
+              const refs = sourceRefs(work.sourceRefs);
+              const sources = resolve(refs).sort(
+                (a, b) => b.at.localeCompare(a.at) || a.id.localeCompare(b.id),
+              );
+              return {
+                ...messageView(m),
+                text:
+                  refs.length === sources.length
+                    ? (work.result ?? m.text)
+                    : "Source unavailable",
+                sources: refs.length === sources.length ? sources : [],
+              };
+            }),
+          runs: await this.projectRuns(tx, e, grants, runs, resolve),
           schedules,
         };
       },
@@ -359,6 +426,9 @@ export class EmployeesService {
       const { expectedRevision: _expectedRevision, ...fields } = dto;
       const data = {
         ...fields,
+        autonomous: dto.autonomous ?? old?.autonomous ?? false,
+        maxCalls: 0,
+        dailyCalls: 0,
         plannerModel,
         workerModel,
         name: fields.name.trim(),
@@ -402,26 +472,70 @@ export class EmployeesService {
             where: {
               run: active,
               state: "queued",
-              result: { in: ["MODEL_UNCONFIGURED", "DAILY_BUDGET_EXHAUSTED"] },
+              result: {
+                in: [
+                  "MODEL_UNCONFIGURED",
+                  "MODEL_AUTH_FAILED",
+                  "MODEL_REQUEST_REJECTED",
+                  ...(old.plannerModel !== e.plannerModel ||
+                  old.workerModel !== e.workerModel
+                    ? [
+                        "MODEL_UNAVAILABLE",
+                        "MODEL_RATE_LIMITED",
+                        "MODEL_RESPONSE_INVALID",
+                        "MODEL_JSON_INVALID",
+                        "MODEL_PLAN_INVALID",
+                        "MODEL_OUTPUT_TRUNCATED",
+                        "MODEL_OUTPUT_TOO_LONG",
+                      ]
+                    : []),
+                ],
+              },
             },
             data: { dueAt: new Date() },
           });
         }
-        await tx.employeeWork.updateMany({
-          where: {
-            run: active,
-            state: { in: ["queued", "review"] },
-            decision: "approve",
-            artifactId: null,
-          },
-          data: {
-            state: "review",
-            decision: null,
-            reviewerId: null,
-            reviewedAt: null,
-            fence: { increment: 1 },
-          },
-        });
+        if (!changed && old.autonomous !== e.autonomous) {
+          if (e.autonomous) {
+            // Only steps awaiting action can resume. Declined and ambiguous
+            // effects are deliberately excluded from standing delegation.
+            await tx.employeeWork.updateMany({
+              where: {
+                run: active,
+                state: "review",
+                kind: { in: ["session", "task"] },
+                decision: null,
+              },
+              data: {
+                state: "queued",
+                dueAt: new Date(),
+                fence: { increment: 1 },
+              },
+            });
+            await tx.employeeRun.updateMany({
+              where: {
+                ...active,
+                status: "waiting",
+                work: {
+                  some: { state: "queued", kind: { in: ["session", "task"] } },
+                },
+              },
+              data: { status: "queued" },
+            });
+          } else {
+            await tx.employeeWork.updateMany({
+              where: { run: active, state: "queued", decision: "delegated" },
+              data: {
+                state: "queued",
+                decision: null,
+                reviewerId: null,
+                reviewedAt: null,
+                fence: { increment: 1 },
+                dueAt: new Date(),
+              },
+            });
+          }
+        }
         if (changed) {
           await tx.employeeWork.updateMany({
             where: { run: active, state: { in: openWork } },
@@ -434,16 +548,14 @@ export class EmployeesService {
               leaseUntil: null,
             },
           });
-          await tx.employeeSchedule.updateMany({
-            where: { employeeId: e.id, enabled: true },
-            data: { enabled: false },
-          });
+          // Future occurrences are new briefs. They resolve the mandate and
+          // all current grants again at intake and before every effect.
         }
         await tx.employeeRun.updateMany({
           where: active,
           data: {
             policyRevision: e.revision,
-            limit: e.maxCalls,
+            limit: 0,
             ...(changed ? { status: "blocked" } : {}),
           },
         });
@@ -518,6 +630,11 @@ export class EmployeesService {
         ].every((k) => grants.has(k))
       )
         throw new ForbiddenException();
+      const assignment =
+        dto.decision === "approve" && s.kind === "session" && !s.artifactId
+          ? await approveAssignment(tx, e, s, grants)
+          : {};
+      let exportFile = false;
       let verified: { type: string; id: string; version: string } | undefined;
       if (dto.decision === "approve" && s.kind === "session" && s.artifactId) {
         const native = await sessionEvidence(tx, e, s.artifactId);
@@ -528,6 +645,12 @@ export class EmployeesService {
             fingerprint([s.artifactId, native.libraryBinding.checkpoint])
         )
           throw new ConflictException("SESSION_NEEDS_VERIFICATION");
+        const tool = sessionTarget(s.target).plugin;
+        if (tool) {
+          if (!grants.has("sessions.manage")) throw new ForbiddenException();
+          checkedMedia(native.libraryBinding.checkpoint, s.id, tool);
+          exportFile = true;
+        }
         verified = { type: "session", id: s.artifactId, version: s.digest };
       }
       const state =
@@ -535,7 +658,7 @@ export class EmployeesService {
           ? "denied"
           : dto.decision === "answer" ||
               s.kind === "design_review" ||
-              (s.kind === "session" && s.artifactId)
+              (s.kind === "session" && s.artifactId && !exportFile)
             ? "done"
             : "queued";
       await tx.employeeWork.update({
@@ -543,6 +666,8 @@ export class EmployeesService {
         data: {
           state,
           decision: dto.decision,
+          ...assignment,
+          ...(exportFile ? { result: "SAVING_SESSION_OUTPUT" } : {}),
           reviewerId: actor.id,
           reviewedAt: new Date(),
           fence: { increment: 1 },
@@ -678,6 +803,10 @@ export class EmployeesService {
               "MODEL_UNCONFIGURED",
               "MODEL_UNAVAILABLE",
               "MODEL_RESPONSE_INVALID",
+              "MODEL_JSON_INVALID",
+              "MODEL_PLAN_INVALID",
+              "MODEL_OUTPUT_TRUNCATED",
+              "MODEL_OUTPUT_TOO_LONG",
               "MODEL_AUTH_FAILED",
               "MODEL_RATE_LIMITED",
               "MODEL_REQUEST_REJECTED",
@@ -729,13 +858,7 @@ export class EmployeesService {
           throw new ConflictException("Schedule key has different input");
         return { id };
       }
-      if (
-        e.paused ||
-        nextAt.getTime() <= Date.now() ||
-        (await tx.employeeSchedule.count({
-          where: { employeeId: e.id, enabled: true },
-        })) >= 20
-      )
+      if (e.paused || nextAt.getTime() <= Date.now())
         throw new ConflictException("Schedule is unavailable");
       await tx.employeeSchedule.create({
         data: {

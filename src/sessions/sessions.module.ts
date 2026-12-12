@@ -40,6 +40,11 @@ import {
     { provide: MODEL_CATALOG_FILE, useFactory: catalogFilePath },
     ModelCatalogService,
   ],
-  exports: [ProboxAiRunner, SessionsService, ModelCatalogService],
+  exports: [
+    ProboxAiRunner,
+    SessionsService,
+    ModelCatalogService,
+    LibraryModule,
+  ],
 })
 export class SessionsModule {}

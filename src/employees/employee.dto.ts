@@ -61,16 +61,33 @@ export class EmployeeSettingsDto {
   @IsIn(capabilities, { each: true })
   @ApiProperty({ enum: [...capabilities], isArray: true, maxItems: 6 })
   capabilities!: Capability[];
+  // Accept old settings forms during rolling deployment. Counters are informational.
+  @IsOptional()
   @IsInt()
-  @Min(1)
-  @Max(100)
-  @ApiProperty({ minimum: 1, maximum: 100 })
-  maxCalls!: number;
+  @Min(0)
+  @ApiPropertyOptional({
+    minimum: 0,
+    deprecated: true,
+    description: "Ignored. Always-on agents have no call quota.",
+  })
+  maxCalls?: number;
+  @IsOptional()
   @IsInt()
-  @Min(1)
-  @Max(1000)
-  @ApiProperty({ minimum: 1, maximum: 1000 })
-  dailyCalls!: number;
+  @Min(0)
+  @ApiPropertyOptional({
+    minimum: 0,
+    deprecated: true,
+    description: "Ignored. Always-on agents have no daily quota.",
+  })
+  dailyCalls?: number;
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsBoolean()
+  @ApiPropertyOptional({
+    type: Boolean,
+    description:
+      "Allow delegated Tasks and managed Sessions to run and save checked outputs without per-action review",
+  })
+  autonomous?: boolean;
   @IsBoolean() @ApiProperty({ type: Boolean }) paused!: boolean;
 }
 export class EmployeeMessageDto {
@@ -103,9 +120,8 @@ export class EmployeeMessageDto {
   @ValidateIf((_o, v) => v !== undefined)
   @IsArray()
   @ArrayUnique()
-  @ArrayMaxSize(8)
   @Matches(/^[a-z][a-z0-9_-]{0,39}$/, { each: true })
-  @ApiPropertyOptional({ type: [String], maxItems: 8 })
+  @ApiPropertyOptional({ type: [String] })
   impactKeys?: string[];
 }
 export class EmployeeDecisionDto {
@@ -163,9 +179,9 @@ export class EmployeeScheduleDto {
   @IsDateString() @ApiProperty({ format: "date-time" }) nextAt!: string;
   @IsOptional()
   @IsInt()
-  @Min(15)
-  @Max(525600)
-  @ApiPropertyOptional({ minimum: 15, maximum: 525600 })
+  @Min(1)
+  @Max(2147483647)
+  @ApiPropertyOptional({ minimum: 1, maximum: 2147483647 })
   intervalMinutes?: number;
   @IsString()
   @Length(1, 80)

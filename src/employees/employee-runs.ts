@@ -1,10 +1,5 @@
 import { BadRequestException, ConflictException } from "@nestjs/common";
-import {
-  EmployeeRun,
-  EmployeeWork,
-  ProjectEmployee,
-  Prisma,
-} from "@prisma/client";
+import { EmployeeRun, ProjectEmployee, Prisma } from "@prisma/client";
 import { randomUUID } from "node:crypto";
 import { Tx, unavailable } from "./employee-access";
 import {
@@ -16,6 +11,7 @@ import {
 } from "./employee-contract";
 import { EmployeeMessageDto } from "./employee.dto";
 import { sourceRefs, refsJson } from "./employee-search";
+import { authorizedAssignment } from "./employee-session-policy";
 export const stoppedRuns = [
   "completed",
   "cancelled",
@@ -24,12 +20,6 @@ export const stoppedRuns = [
   "needs_verification",
 ];
 export const openWork = ["queued", "leased", "review", "blocked"];
-const workOrder = [{ createdAt: "asc" as const }, { key: "asc" as const }];
-export function ready(step: EmployeeWork, all: EmployeeWork[]) {
-  return step.dependencies.every((key) =>
-    all.some((s) => s.key === key && s.state === "done"),
-  );
-}
 export async function notice(
   tx: Tx,
   e: ProjectEmployee,
@@ -53,19 +43,31 @@ export async function notice(
     },
   });
 }
-export async function refreshRun(tx: Tx, e: ProjectEmployee, r: EmployeeRun) {
+export async function refreshRun(
+  tx: Tx,
+  e: ProjectEmployee,
+  r: EmployeeRun,
+  deliveredFile = false,
+) {
   if (stoppedRuns.includes(r.status)) return;
   const steps = await tx.employeeWork.findMany({
     where: { runId: r.id },
-    orderBy: workOrder,
+    select: { key: true, kind: true, state: true, dependencies: true },
   });
   const active = steps.some((s) => s.state === "leased");
-  const completed = steps.length > 0 && steps.every((s) => s.state === "done");
+  const done = new Set(
+    steps.filter((s) => s.state === "done").map((s) => s.key),
+  );
+  const completed = steps.length > 0 && steps.length === done.size;
   const status = completed
     ? "completed"
     : active
       ? "running"
-      : steps.some((s) => s.state === "queued" && ready(s, steps))
+      : steps.some(
+            (s) =>
+              s.state === "queued" &&
+              s.dependencies.every((key) => done.has(key)),
+          )
         ? "queued"
         : steps.some((s) => s.state === "review")
           ? "waiting"
@@ -73,6 +75,7 @@ export async function refreshRun(tx: Tx, e: ProjectEmployee, r: EmployeeRun) {
   await tx.employeeRun.update({ where: { id: r.id }, data: { status } });
   if (
     completed &&
+    !deliveredFile &&
     steps.some((s) => s.kind !== "plan") &&
     !steps.some((s) => s.kind === "summary" || s.kind === "analysis")
   ) {
@@ -130,13 +133,6 @@ export async function admit(
     };
   }
   if (e.paused) throw new ConflictException("Employee is paused");
-  const count = await tx.employeeRun.count({
-    where: { topic: { employeeId: e.id }, status: { notIn: stoppedRuns } },
-  });
-  if (count >= 40 && !dto.reviseRunId)
-    throw new ConflictException(
-      "Resolve or cancel existing initiatives before starting more",
-    );
   let prior = dto.reviseRunId
     ? await tx.employeeRun.findFirst({
         where: { id: dto.reviseRunId, topic: { employeeId: e.id } },
@@ -230,7 +226,7 @@ export async function admit(
       revision: (prior?.revision ?? 0) + 1,
       policyRevision: e.revision,
       calls: prior?.calls ?? 0,
-      limit: e.maxCalls,
+      limit: 0,
     },
   });
   const steps = prior?.work.filter((s) => s.kind !== "plan") ?? [];
@@ -254,7 +250,7 @@ export async function admit(
       const live =
         s.kind === "session" &&
         s.artifactId &&
-        s.decision === "approve" &&
+        authorizedAssignment(s, e) &&
         dto.impactKeys?.includes(s.key)
           ? await tx.proboxAiTurn.findFirst({
               where: {

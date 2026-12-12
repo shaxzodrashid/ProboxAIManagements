@@ -1,6 +1,6 @@
 {
   "name": "proboxai",
-  "version": "0.4.17",
+  "version": "0.4.18",
   "packageManager": "pnpm@10.13.1",
   "private": true,
   "description": "ProboxAI programmatic coding-session control plane",
@@ -50,6 +50,7 @@
     "helmet": "^8.0.0",
     "libphonenumber-js": "^1.11.15",
     "multer": "^2.5.0",
+    "pg": "^8.23.1",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",
     "sharp": "0.35.5"
@@ -64,6 +65,7 @@
     "@types/jest": "^29.5.14",
     "@types/multer": "^2.0.0",
     "@types/node": "^22.10.1",
+    "@types/pg": "^8.23.1",
     "eslint": "^9.16.0",
     "eslint-config-prettier": "^10.0.1",
     "eslint-plugin-prettier": "^5.2.1",

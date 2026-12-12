@@ -1,5 +1,18 @@
 # Backend changelog
 
+## 0.4.18 — Continuous project employees
+
+- Wake workers on PostgreSQL commits and recover missed work from durable leases.
+  Keep retrying temporary failures with backoff and show the next attempt in the inbox.
+- Remove application call quotas, open brief and schedule counts, and the
+  15-minute Session cutoff. Older eligible jobs can resume and incur provider charges.
+- Support explicit unattended task and specialist delegation. Existing employees
+  keep per-action review. Authorize managed media tools per project, inspect the
+  output and save a verified revision in Project Files.
+- Use the [app2 cutover](deploy/app2-release-0.4.18.sh) from v0.4.17. Review
+  eligible jobs before restarting consumers. The isolated worker and media
+  providers require separate configuration. See the [operator guide](Docs/project-employee.md).
+
 ## 0.4.17 — Shared models for project employees
 
 - Agents can use the server's OpenAI, Anthropic and Google DeepMind keys with

@@ -2047,10 +2047,11 @@ model ProjectEmployee {
   plannerModel String?
   workerModel  String?
   capabilities String[]           @default([])
-  maxCalls     Int                @default(12)
-  dailyCalls   Int                @default(50)
+  maxCalls     Int                @default(0)
+  dailyCalls   Int                @default(0)
   budgetDay    String             @default("")
   spentToday   Int                @default(0)
+  autonomous   Boolean            @default(false)
   paused       Boolean            @default(false)
   revision     Int                @default(1)
   createdAt    DateTime           @default(now()) @db.Timestamptz(3)

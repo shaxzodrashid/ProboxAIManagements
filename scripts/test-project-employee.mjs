@@ -151,6 +151,9 @@ try {
     "--runInBand",
     "test/project-employee.persistence.spec.ts",
     ...(live ? ["--testNamePattern", "live scheduled delivery"] : []),
+    ...(!live && env.EMPLOYEE_BENCHMARK
+      ? ["--testNamePattern", "measures standalone worker"]
+      : []),
   ]);
 } finally {
   if (running) run("pg_ctl", ["-D", data, "-m", "fast", "-w", "stop"]);

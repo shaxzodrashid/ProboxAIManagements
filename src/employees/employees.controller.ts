@@ -11,9 +11,15 @@ import {
   Query,
   UseGuards,
 } from "@nestjs/common";
-import { ApiTags, ApiOkResponse, ApiCreatedResponse } from "@nestjs/swagger";
 import {
-  inboxResponse,
+  ApiTags,
+  ApiOkResponse,
+  ApiCreatedResponse,
+  ApiQuery,
+} from "@nestjs/swagger";
+import { fingerprint } from "./employee-contract";
+import {
+  conditionalInboxResponse,
   settingsResponse,
   acceptanceResponse,
   searchResponse,
@@ -42,6 +48,25 @@ import {
   EmployeeSettingsDto,
 } from "./employee.dto";
 const uuid = new ParseUUIDPipe({ version: "4" });
+const versionQuery = {
+  name: "sinceVersion",
+  required: false,
+  type: String,
+  description:
+    "Previous authorized snapshot digest for this project and anchor",
+};
+// Reauthorize all sources before comparing. Access changes, expired interactions
+// and redactions can change without a message or a run update.
+async function conditionalInbox(
+  result: ReturnType<EmployeesService["snapshot"]>,
+  previous?: string,
+) {
+  const inbox = await result;
+  const version = fingerprint([inbox]);
+  return previous === version
+    ? { version, unchanged: true }
+    : { ...inbox, version };
+}
 @ApiTags("Project employee")
 @ApiAccessToken()
 @ApiAuthenticationErrors()
@@ -53,13 +78,18 @@ const uuid = new ParseUUIDPipe({ version: "4" });
 export class EmployeesController {
   constructor(private readonly service: EmployeesService) {}
   @Get()
-  @ApiOkResponse({ schema: inboxResponse })
+  @ApiQuery(versionQuery)
+  @ApiOkResponse({ schema: conditionalInboxResponse })
   @Header("Cache-Control", "private, no-store")
   snapshot(
     @CurrentUser() a: AuthenticatedUser,
     @Param("projectId", uuid) p: string,
+    @Query("sinceVersion") previous?: string,
   ) {
-    return this.service.snapshot(a, p.toLowerCase());
+    return conditionalInbox(
+      this.service.snapshot(a, p.toLowerCase()),
+      previous,
+    );
   }
   @ApiOkResponse({ schema: settingsResponse })
   @Put()
@@ -80,14 +110,19 @@ export class EmployeesController {
     return this.service.message(a, p.toLowerCase(), b);
   }
   @Get("messages/:id")
-  @ApiOkResponse({ schema: inboxResponse })
+  @ApiQuery(versionQuery)
+  @ApiOkResponse({ schema: conditionalInboxResponse })
   @Header("Cache-Control", "private, no-store")
   anchor(
     @CurrentUser() a: AuthenticatedUser,
     @Param("projectId", uuid) p: string,
     @Param("id", uuid) id: string,
+    @Query("sinceVersion") previous?: string,
   ) {
-    return this.service.snapshot(a, p.toLowerCase(), id.toLowerCase());
+    return conditionalInbox(
+      this.service.snapshot(a, p.toLowerCase(), id.toLowerCase()),
+      previous,
+    );
   }
   @Get("search")
   @ApiOkResponse({ schema: searchResponse })

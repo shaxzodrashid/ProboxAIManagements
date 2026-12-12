@@ -1,39 +1,59 @@
 import { ForbiddenException, HttpException } from "@nestjs/common";
-import { ProjectEmployee } from "@prisma/client";
+import { EmployeeWork, ProjectEmployee } from "@prisma/client";
 import {
   libraryAccess,
   availableRevision,
   entry,
 } from "../library/library-policy";
 import { Tx, employeeAccess, ownerOf } from "./employee-access";
+import {
+  assignmentDigest,
+  delegatedTool,
+  type MediaTool,
+} from "./employee-tools";
 export type SessionTarget = {
+  plugin?: MediaTool;
   taskId: string;
   jobId: string;
   inputRevisionIds: string[];
 };
 const uuid =
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
-export function sessionTarget(v: unknown): SessionTarget {
+export function sessionTarget(v: unknown, proposal = false): SessionTarget {
   const s = v as SessionTarget;
+  const provision =
+    proposal && s?.plugin && s.taskId === "new" && s.jobId === "new";
   if (
     !s ||
     typeof s !== "object" ||
     Object.keys(s).some(
-      (k) => !["taskId", "jobId", "inputRevisionIds"].includes(k),
+      (k) => !["taskId", "jobId", "inputRevisionIds", "plugin"].includes(k),
     ) ||
-    !uuid.test(s.taskId) ||
-    !uuid.test(s.jobId) ||
+    (s.plugin !== undefined &&
+      s.plugin !== "image-editor" &&
+      s.plugin !== "video") ||
+    typeof s.taskId !== "string" ||
+    typeof s.jobId !== "string" ||
+    (!provision && (!uuid.test(s.taskId) || !uuid.test(s.jobId))) ||
     !Array.isArray(s.inputRevisionIds) ||
     s.inputRevisionIds.length > 10 ||
-    s.inputRevisionIds.some((id) => !uuid.test(id)) ||
-    new Set(s.inputRevisionIds).size !== s.inputRevisionIds.length
+    s.inputRevisionIds.some((id) => typeof id !== "string" || !uuid.test(id)) ||
+    new Set(s.inputRevisionIds.map((x) => x.toLowerCase())).size !==
+      s.inputRevisionIds.length
   )
     throw new Error("Invalid managed Session target");
   return {
+    ...(s.plugin ? { plugin: s.plugin } : {}),
     taskId: s.taskId.toLowerCase(),
     jobId: s.jobId.toLowerCase(),
     inputRevisionIds: s.inputRevisionIds.map((x) => x.toLowerCase()).sort(),
   };
+}
+export function authorizedAssignment(step: EmployeeWork, e: ProjectEmployee) {
+  return (
+    (step.decision === "approve" && step.reviewerId === e.ownerId) ||
+    (step.decision === "delegated" && e.autonomous && step.reviewerId === e.id)
+  );
 }
 export async function employeeSessionAuthority(
   tx: Tx,
@@ -52,10 +72,15 @@ export async function employeeSessionAuthority(
     e.paused ||
     !e.capabilities.includes("session") ||
     step.run.policyRevision !== e.revision ||
-    ["cancelled", "superseded", "completed"].includes(step.run.status) ||
+    [
+      "cancelled",
+      "superseded",
+      "completed",
+      "stopping",
+      "needs_verification",
+    ].includes(step.run.status) ||
     step.kind !== "session" ||
-    !step.reviewerId ||
-    step.decision !== "approve" ||
+    !authorizedAssignment(step, e) ||
     !["queued", "leased"].includes(step.state) ||
     ![
       "sessions.create",
@@ -71,7 +96,15 @@ export async function employeeSessionAuthority(
         step.leaseUntil <= new Date()))
   )
     throw new ForbiddenException("Employee Session authority changed");
-  return { step, e, grants, target: sessionTarget(step.target) };
+  const target = sessionTarget(step.target);
+  const tool = await delegatedTool(tx, e.projectId, e.ownerId, target.plugin);
+  if (
+    tool &&
+    (!grants.has("sessions.manage") ||
+      step.digest !== assignmentDigest(target, step.instruction, tool))
+  )
+    throw new ForbiddenException("Employee tool delegation changed");
+  return { step, e, grants, target, tool };
 }
 export function employeeExecutor() {
   const image = process.env.PROBOXAI_EMPLOYEE_SESSION_IMAGE,

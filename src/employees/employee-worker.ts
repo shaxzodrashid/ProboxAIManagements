@@ -3,16 +3,18 @@ import {
   ForbiddenException,
   HttpException,
   Injectable,
-  Logger,
   NotFoundException,
   OnModuleDestroy,
   OnModuleInit,
+  Optional,
+  ServiceUnavailableException,
 } from "@nestjs/common";
 import { Prisma, ProjectEmployee } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import { lockWorkspace } from "../prisma/workspace-lock";
 import { SessionsService } from "../sessions/sessions.service";
 import { employeeAccess, ownerOf, Tx } from "./employee-access";
+import { EmployeeQueue, type Claim } from "./employee-queue";
 import { fingerprint, Plan } from "./employee-contract";
 import {
   createEmployeeDraft,
@@ -21,37 +23,50 @@ import {
 } from "./employee-effects";
 import { EmployeeModel, EmployeeModelError } from "./employee-model";
 import { EmployeeModelCatalog, ModelRoute } from "./employee-model-catalog";
-import {
-  admit,
-  notice,
-  refreshRun,
-  stoppedRuns,
-  topicContext,
-} from "./employee-runs";
+import { notice, refreshRun, stoppedRuns, topicContext } from "./employee-runs";
 import {
   refsJson,
   searchSources,
   sourceRefs,
   SourceRef,
 } from "./employee-search";
-import { employeeExecutor } from "./employee-session-policy";
+import {
+  authorizedAssignment,
+  employeeExecutor,
+  sessionEvidence,
+  sessionTarget,
+} from "./employee-session-policy";
+import { employeeTools } from "./employee-tools";
+import { checkedMedia } from "./employee-output";
+import { approveAssignment, sessionProposal } from "./employee-delegation";
+import { LibraryAssets } from "../library/library-assets.service";
+import { availableRevision } from "../library/library-policy";
 import { designTarget, ownerLinkedDesign } from "./employee-design-review";
 
 const include = {
   run: { include: { topic: { include: { employee: true } }, message: true } },
 } as const;
 type Item = Prisma.EmployeeWorkGetPayload<{ include: typeof include }>;
-type Claim = { id: string; fence: number; workspaceId: string };
+
 type Job =
   | {
       context: unknown;
+      recovery: { reason: string | null; attempts: number; step: string };
       model: ModelRoute;
       kind: "plan" | "analysis";
       refs: SourceRef[];
     }
-  | { session: true };
+  | { session: true }
+  | {
+      export: true;
+      sessionId: string;
+      generation: number;
+      file: ReturnType<typeof checkedMedia>;
+      employee: ProjectEmployee;
+      refs: SourceRef[];
+    };
 const refused = "CAPABILITY_NOT_DELEGATED";
-const logger = new Logger("ProjectEmployee");
+
 const safeFailure = (error: unknown) =>
   error instanceof EmployeeModelError
     ? error.code
@@ -63,179 +78,31 @@ const safeFailure = (error: unknown) =>
 
 @Injectable()
 export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
-  private timer?: NodeJS.Timeout;
-  private slots = 0;
-  private waking = false;
-  private closing = false;
+  private readonly queue: EmployeeQueue;
   private readonly aborters = new Set<AbortController>();
   constructor(
     private readonly db: PrismaService,
     private readonly models: EmployeeModel,
     private readonly sessions: SessionsService,
-  ) {}
+    @Optional() private readonly assets?: LibraryAssets,
+  ) {
+    this.queue = new EmployeeQueue(db, (claim) => this.execute(claim));
+  }
   onModuleInit() {
-    if (
-      process.env.PROBOXAI_EMPLOYEE_WORKER === "off" ||
-      process.env.NODE_ENV === "test"
-    )
-      return;
-    this.timer = setInterval(() => {
-      void this.tick().catch(() =>
-        logger.warn("Employee queue temporarily unavailable"),
-      );
-    }, 2000);
-    this.timer.unref();
+    this.queue.start();
   }
   keepAlive() {
-    if (!this.timer) throw new Error("Employee worker is disabled");
-    this.timer.ref();
+    this.queue.keepAlive();
   }
-  onModuleDestroy() {
-    this.closing = true;
-    clearInterval(this.timer);
+  async onModuleDestroy() {
     for (const a of this.aborters) a.abort();
+    await this.queue.close();
   }
-  async tick() {
-    if (this.closing) return;
-    if (!this.waking) {
-      this.waking = true;
-      try {
-        await this.wakeSchedule();
-        await this.reconcileStops();
-      } finally {
-        this.waking = false;
-      }
-    }
-    const capacity = 3 - this.slots;
-    this.slots += capacity;
-    await Promise.all(
-      Array.from({ length: capacity }, async () => {
-        try {
-          await this.one();
-        } finally {
-          this.slots--;
-        }
-      }),
-    );
+  tick() {
+    return this.queue.tick();
   }
-  private async wakeSchedule() {
-    // Coalesce missed occurrences while a previous run of this schedule still
-    // needs attention. A broken key must not fill all 40 open initiative slots.
-    const [candidate] = await this.db.$queryRaw<
-      { id: string; workspaceId: string; nextAt: Date }[]
-    >`
-      SELECT s.id,e."workspaceId",s."nextAt"
-      FROM "EmployeeSchedule" s JOIN "ProjectEmployee" e ON e.id=s."employeeId"
-      WHERE s.enabled AND NOT e.paused AND s."nextAt" <= clock_timestamp()
-        AND NOT EXISTS (
-          SELECT 1 FROM "EmployeeMessage" m JOIN "EmployeeRun" r ON r."messageId"=m.id
-          WHERE m.role='schedule' AND starts_with(m."requestKey",e.id||':schedule:'||s.id||':')
-            AND r.status NOT IN ('completed','cancelled','superseded')
-        )
-        AND (SELECT count(*) FROM "EmployeeRun" r JOIN "EmployeeTopic" t ON t.id=r."topicId"
-          WHERE t."employeeId"=e.id AND r.status NOT IN ('completed','cancelled','superseded','stopping','needs_verification')) < 40
-      ORDER BY s."nextAt",s.id LIMIT 1`;
-    if (!candidate) return;
-    await this.db.$transaction(async (tx) => {
-      await lockWorkspace(tx, candidate.workspaceId);
-      const s = await tx.employeeSchedule.findUnique({
-        where: { id: candidate.id },
-        include: { employee: true },
-      });
-      const now = Date.now();
-      if (
-        !s ||
-        !s.enabled ||
-        s.employee.paused ||
-        s.nextAt.getTime() > now ||
-        s.nextAt.getTime() !== candidate.nextAt.getTime()
-      )
-        return;
-      try {
-        await employeeAccess(
-          tx,
-          ownerOf(s.employee),
-          s.employee.projectId,
-          true,
-        );
-      } catch (err) {
-        if (!(err instanceof HttpException)) throw err;
-        await tx.employeeSchedule.update({
-          where: { id: s.id },
-          data: { enabled: false },
-        });
-        return;
-      }
-      await admit(
-        tx,
-        s.employee,
-        { requestId: s.id, text: s.brief, timezone: s.timezone },
-        "schedule",
-        "schedule:" + s.id + ":" + s.nextAt.toISOString(),
-      );
-      const period = (s.intervalMinutes ?? 0) * 60000;
-      await tx.employeeSchedule.update({
-        where: { id: s.id },
-        data: period
-          ? {
-              nextAt: new Date(
-                s.nextAt.getTime() +
-                  (1 + Math.floor((now - s.nextAt.getTime()) / period)) *
-                    period,
-              ),
-            }
-          : { enabled: false },
-      });
-    });
-  }
-  private async reconcileStops() {
-    const runs = await this.db.employeeRun.findMany({
-      where: { status: "stopping" },
-      orderBy: { updatedAt: "asc" },
-      take: 20,
-      select: {
-        id: true,
-        work: {
-          where: { kind: "session", artifactId: { not: null } },
-          select: { artifactId: true },
-        },
-      },
-    });
-    for (const r of runs) {
-      const ids = r.work.map((w) => w.artifactId!);
-      const children = await this.db.proboxAiSession.findMany({
-        where: { id: { in: ids } },
-        select: { status: true, stopConfirmation: true },
-      });
-      if (children.some((s) => ["RUNNING", "QUEUED"].includes(s.status)))
-        continue;
-      const confirmed =
-        children.length === ids.length &&
-        children.every((s) =>
-          ["LOCAL_EXIT_OBSERVED", "NOT_STARTED"].includes(s.stopConfirmation),
-        );
-      await this.db.employeeRun.updateMany({
-        where: { id: r.id, status: "stopping" },
-        data: { status: confirmed ? "cancelled" : "needs_verification" },
-      });
-    }
-  }
-  private async claim(): Promise<Claim | null> {
-    return this.db.$transaction(async (tx) => {
-      const rows = await tx.$queryRaw<
-        { id: string; workspaceId: string }[]
-      >`SELECT w.id,e."workspaceId" FROM "EmployeeWork" w JOIN "EmployeeRun" r ON r.id=w."runId" JOIN "EmployeeTopic" t ON t.id=r."topicId" JOIN "ProjectEmployee" e ON e.id=t."employeeId"
-        WHERE NOT e.paused AND r.status NOT IN ('completed','cancelled','superseded','stopping','needs_verification') AND r."policyRevision"=e.revision
-        AND ((w.state='queued' AND w."dueAt"<=clock_timestamp()) OR (w.state='leased' AND w."leaseUntil"<=clock_timestamp()))
-        AND NOT EXISTS (SELECT 1 FROM unnest(w.dependencies) k WHERE NOT EXISTS (SELECT 1 FROM "EmployeeWork" d WHERE d."runId"=r.id AND d.key=k AND d.state='done'))
-        ORDER BY w."dueAt", w."createdAt", w.id FOR UPDATE OF w SKIP LOCKED LIMIT 1`;
-      if (!rows[0]) return null;
-      const [c] = rows;
-      const [lease] = await tx.$queryRaw<
-        { fence: number }[]
-      >`UPDATE "EmployeeWork" SET state='leased',fence=fence+1,"leaseUntil"=clock_timestamp()+interval '45 seconds',"updatedAt"=clock_timestamp() WHERE id=${c.id} RETURNING fence`;
-      return { ...c, fence: lease!.fence };
-    });
+  one() {
+    return this.queue.one();
   }
   private async fenced<T>(
     c: Claim,
@@ -297,48 +164,19 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       where: { id: s.id },
       data: { leaseUntil: null, ...data },
     });
-    await refreshRun(tx, e, s.run);
-  }
-  private async reserve(tx: Tx, s: Item, e: ProjectEmployee, model: string) {
-    const day = new Date().toISOString().slice(0, 10),
-      used = e.budgetDay === day ? e.spentToday : 0;
-    const cap = Number(
-      process.env.PROBOXAI_EMPLOYEE_WORKSPACE_DAILY_CALLS ?? 1000,
+    await refreshRun(
+      tx,
+      e,
+      s.run,
+      s.kind === "session" &&
+        data.state === "done" &&
+        !!s.artifactId &&
+        !!sessionTarget(s.target).plugin,
     );
-    const key = { workspaceId: e.workspaceId, day };
-    const workspace = await tx.employeeWorkspaceBudget.findUnique({
-      where: { workspaceId_day: key },
-    });
-    if (
-      !Number.isSafeInteger(cap) ||
-      cap < 1 ||
-      s.run.calls >= Math.min(s.run.limit, e.maxCalls)
-    ) {
-      await this.settle(tx, s, e, {
-        state: "blocked",
-        result: "CALL_BUDGET_EXHAUSTED",
-      });
-      return false;
-    }
-    if ((workspace?.reserved ?? 0) >= cap || used >= e.dailyCalls) {
-      // A daily ceiling recovers on its own. A per-initiative ceiling above
-      // needs an explicit decision and must survive a change of UTC date.
-      await this.settle(tx, s, e, {
-        state: "queued",
-        result: "DAILY_BUDGET_EXHAUSTED",
-        dueAt: new Date(Date.parse(day + "T00:00:00Z") + 86400000),
-      });
-      return false;
-    }
-    await tx.employeeWorkspaceBudget.upsert({
-      where: { workspaceId_day: key },
-      create: { ...key, reserved: 1 },
-      update: { reserved: { increment: 1 } },
-    });
-    await tx.projectEmployee.update({
-      where: { id: e.id },
-      data: { budgetDay: day, spentToday: used + 1 },
-    });
+  }
+  // Count every attempt, including retries, without serializing sponsors on
+  // a per-day budget row or turning an accounting counter into a stop signal.
+  private async recordAttempt(tx: Tx, s: Item, model: string) {
     await tx.employeeRun.update({
       where: { id: s.runId },
       data: { calls: { increment: 1 }, status: "running" },
@@ -347,7 +185,6 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       where: { id: s.id },
       data: { model, attempts: { increment: 1 }, result: null },
     });
-    return true;
   }
   private async prepare(
     tx: Tx,
@@ -437,8 +274,6 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       return;
     }
     if (s.kind === "session") {
-      if (!employeeExecutor())
-        throw new ConflictException("EMPLOYEE_EXECUTOR_UNAVAILABLE");
       if (
         ![
           "sessions.create",
@@ -478,11 +313,69 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           });
           return;
         }
+        if (session.recoveryReason === "SESSION_OUTPUT_MISSING")
+          throw new ConflictException("SESSION_OUTPUT_MISSING");
         if (
           session.status !== "COMPLETED" ||
           !session.libraryBinding?.checkpoint
         )
           throw new ConflictException("SESSION_NEEDS_VERIFICATION");
+        const plugin = sessionTarget(s.target).plugin;
+        if (plugin) {
+          const file = checkedMedia(
+            session.libraryBinding.checkpoint,
+            s.id,
+            plugin,
+          );
+          if (
+            authorizedAssignment(s, e) &&
+            s.digest ===
+              fingerprint([s.artifactId, session.libraryBinding.checkpoint]) &&
+            refs.some(
+              (r) =>
+                r.type === "session" &&
+                r.id === s.artifactId &&
+                r.version === s.digest,
+            )
+          ) {
+            if (!grants.has("sessions.manage")) throw new ForbiddenException();
+            return {
+              export: true,
+              sessionId: s.artifactId,
+              generation: session.libraryBinding.generation,
+              file,
+              employee: e,
+              refs,
+            };
+          }
+        }
+        if (e.autonomous) {
+          const native = await sessionEvidence(tx, e, s.artifactId);
+          if (
+            !native ||
+            native.stopConfirmation !== "LOCAL_EXIT_OBSERVED" ||
+            (plugin && !grants.has("sessions.manage"))
+          )
+            throw new ForbiddenException();
+          const digest = fingerprint([
+            s.artifactId,
+            session.libraryBinding.checkpoint,
+          ]);
+          await this.settle(tx, s, e, {
+            state: plugin ? "queued" : "done",
+            dueAt: new Date(),
+            decision: "delegated",
+            reviewerId: e.id,
+            reviewedAt: new Date(),
+            result: plugin ? "SAVING_SESSION_OUTPUT" : null,
+            digest,
+            sourceRefs: refsJson([
+              ...refs,
+              { type: "session", id: s.artifactId, version: digest },
+            ]),
+          });
+          return;
+        }
         await this.settle(tx, s, e, {
           state: "review",
           decision: null,
@@ -495,26 +388,88 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         });
         return;
       }
-      if (s.decision !== "approve") {
+      const proposal = await sessionProposal(tx, e, s, grants);
+      if (
+        !employeeExecutor() ||
+        (proposal.tool?.tool === "video" &&
+          (!process.env.PROBOXAI_VIDEO_DATABASE_URL ||
+            !process.env.PROBOXAI_PLUGIN_IMAGE))
+      ) {
+        await this.settle(tx, s, e, {
+          state: "queued",
+          result: "EMPLOYEE_EXECUTOR_UNAVAILABLE",
+          dueAt: new Date(Date.now() + 30000),
+        });
+        return;
+      }
+      if (
+        !authorizedAssignment(s, e) ||
+        (proposal.tool && s.digest !== proposal.digest)
+      ) {
+        // A model cannot silently choose unrelated tasks, files or folders
+        // from search results. New destinations belong to this assignment.
+        const ownerText = (e.mandate + "\n" + s.run.message.text).toLowerCase();
+        const { taskId, jobId, inputRevisionIds } = proposal.target;
+        if (
+          e.autonomous &&
+          !s.decision &&
+          [taskId, jobId, ...inputRevisionIds].every(
+            (id) => id === "new" || ownerText.includes(id),
+          )
+        ) {
+          const delegated = {
+            decision: "delegated",
+            reviewerId: e.id,
+            reviewedAt: new Date(),
+            digest: proposal.digest,
+          };
+          const resolved = await approveAssignment(
+            tx,
+            e,
+            { ...s, ...delegated },
+            grants,
+          );
+          await tx.employeeWork.update({
+            where: { id: s.id },
+            data: { ...delegated, ...resolved },
+          });
+          await this.recordAttempt(tx, s, employeeExecutor()!.model);
+          return { session: true };
+        }
         await this.settle(tx, s, e, {
           state: "review",
-          digest: fingerprint([s.target, s.instruction]),
+          decision: null,
+          reviewerId: null,
+          digest: proposal.digest,
           result: s.instruction,
         });
         return;
       }
-      if (await this.reserve(tx, s, e, employeeExecutor()!.model))
-        return { session: true };
-      return;
+      await this.recordAttempt(tx, s, employeeExecutor()!.model);
+      return { session: true };
     }
     if (
       (s.kind === "task" && !grants.has("tasks.create")) ||
       (s.kind === "draft" && !grants.has("articles.create"))
     )
       throw new ForbiddenException();
-    if (s.kind === "task" && s.decision === "approve" && s.result) {
-      const id = await createEmployeeTask(tx, e, s, s.result);
+    if (
+      s.kind === "task" &&
+      s.result &&
+      s.digest &&
+      (authorizedAssignment(s, e) || (e.autonomous && !s.decision))
+    ) {
+      const authorization = !s.decision
+        ? { decision: "delegated", reviewerId: e.id, reviewedAt: new Date() }
+        : {};
+      const id = await createEmployeeTask(
+        tx,
+        e,
+        { ...s, ...authorization },
+        s.result,
+      );
       await this.settle(tx, s, e, {
+        ...authorization,
         state: "done",
         artifactId: id,
         sourceRefs: refsJson([
@@ -538,7 +493,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       });
       return;
     }
-    if (!(await this.reserve(tx, s, e, model.key))) return;
+    await this.recordAttempt(tx, s, model.key);
     if (!e.plannerModel && model.providerId !== "gateway") {
       await tx.projectEmployee.update({
         where: { id: e.id },
@@ -547,8 +502,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     }
     const capabilities = e.capabilities.filter((c) =>
       c === "session"
-        ? !!employeeExecutor() &&
-          [
+        ? [
             "sessions.create",
             "sessions.read",
             "projects.files.read",
@@ -560,6 +514,12 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             ? grants.has("articles.create")
             : true,
     );
+    const tools =
+      kind === "plan" &&
+      capabilities.includes("session") &&
+      grants.has("sessions.manage")
+        ? await employeeTools(tx, e.projectId, e.ownerId)
+        : [];
     const transcript = await topicContext(tx, s.run);
     await tx.employeeWork.update({
       where: { id: s.id },
@@ -592,16 +552,28 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       kind,
       model,
       refs,
+      recovery: { reason: s.result, attempts: s.attempts, step: s.kind },
       context: {
         ...(kind === "plan" && capabilities.includes("session")
           ? {
+              sessionTools: tools.map(({ tool, disabled }) => ({
+                tool,
+                disabled,
+              })),
+              sessionExecutorReady: !!employeeExecutor(),
               sessionTargetSchema: {
-                taskId: "existing project task UUID",
-                jobId: "existing managed job UUID",
-                inputRevisionIds: ["approved immutable file revision UUID"],
+                taskId: "owner-managed task UUID",
+                jobId: "managed job UUID",
+                inputRevisionIds: [
+                  "owner-approved immutable file revision UUID",
+                ],
+                plugin: "optional exact sessionTools tool name",
               },
               sessionInstructions:
-                "For a session supply this target field, only with IDs established by the owner. Ask a question if IDs are missing.",
+                "Use a session step with target for actual files. Use image-editor to compose, inspect and export a PNG, video to export an MP4. Include the full brief in the instruction. Use only listed tools. The managed image editor supports local composition without provider credentials. Sessions queue during executor outages. Use [] without inputs. Use only IDs supplied by the owner. " +
+                (capabilities.includes("task")
+                  ? 'For media without existing IDs use taskId:"new", jobId:"new". The owner can authorize a dedicated task and output folder together.'
+                  : "Ask for missing task or job IDs."),
             }
           : {}),
         ...(kind === "plan" && capabilities.includes("design_review")
@@ -612,11 +584,8 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           : {}),
         name: e.name,
         mandate: e.mandate,
+        autonomous: e.autonomous,
         capabilities,
-        remainingCalls: Math.max(
-          0,
-          Math.min(s.run.limit, e.maxCalls) - s.run.calls - 1,
-        ),
         now: new Date().toISOString(),
         timezone: s.run.message.timezone,
         revision: s.run.revision,
@@ -641,10 +610,98 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       },
     };
   }
-  async one() {
-    const claim = await this.claim();
-    if (!claim) return false;
+  private async exportMedia(claim: Claim, job: Extract<Job, { export: true }>) {
+    const { employee: e, sessionId, file, generation, refs } = job;
+    if (!this.assets) throw new ConflictException("SESSION_NEEDS_VERIFICATION");
+    const selected = await this.assets.select(
+      e.ownerId,
+      e.projectId,
+      sessionId,
+      {
+        requestId: claim.id,
+        relativePath: file.name,
+        generation,
+      },
+    );
+    if (selected.sha256 !== file.sha256 || selected.size !== file.size)
+      throw new ConflictException("SESSION_NEEDS_VERIFICATION");
+    const saved = await this.assets.save(
+      e.ownerId,
+      e.projectId,
+      selected.id,
+      async (tx, intent) => {
+        // Library scope holds the workspace share lock until commit. Check the
+        // exact lease again after object storage I/O, before publishing a revision.
+        const current = await tx.employeeWork.findFirst({
+          where: {
+            id: claim.id,
+            fence: claim.fence,
+            state: "leased",
+            leaseUntil: { gt: new Date() },
+            artifactId: sessionId,
+            run: {
+              status: { notIn: stoppedRuns },
+              policyRevision: e.revision,
+              topic: {
+                employee: { id: e.id, revision: e.revision, paused: false },
+              },
+            },
+          },
+        });
+        if (
+          !current ||
+          !authorizedAssignment(current, e) ||
+          intent.sessionId !== sessionId ||
+          intent.sha256 !== file.sha256
+        )
+          throw new ConflictException("SESSION_NEEDS_VERIFICATION");
+        const grants = await employeeAccess(tx, ownerOf(e), e.projectId);
+        if (!grants.has("sessions.manage") || !grants.has("sessions.read"))
+          throw new ForbiddenException();
+        if (
+          (await searchSources(tx, e, grants, { q: "" }, refs)).length !==
+          refs.length
+        )
+          throw new ConflictException("SOURCE_CHANGED");
+      },
+    );
+    if (!saved.revisionId)
+      throw new ConflictException("SESSION_NEEDS_VERIFICATION");
+    const revisionId = saved.revisionId;
+    await this.fenced(claim, async (tx, s, current) => {
+      const revision = await availableRevision(tx, e.projectId, revisionId);
+      if (revision.sessionId !== sessionId || revision.sha256 !== file.sha256)
+        throw new ConflictException("SESSION_NEEDS_VERIFICATION");
+      const entry = await tx.libraryEntry.findUniqueOrThrow({
+        where: { id: revision.entryId },
+      });
+      await this.settle(tx, s, current, {
+        state: "done",
+        result: file.name,
+        sourceRefs: refsJson([
+          ...refs,
+          {
+            type: "file",
+            id: entry.id,
+            version: entry.updatedAt.toISOString(),
+          },
+        ]),
+      });
+      await notice(
+        tx,
+        current,
+        s.run,
+        "file:" + s.id,
+        "File available.",
+        "employee",
+        s.id,
+      );
+    });
+  }
+
+  private async execute(claim: Claim) {
     let submittingSession = false;
+    let savingFile = false;
     const ac = new AbortController();
     this.aborters.add(ac);
     let heartbeat: NodeJS.Timeout | undefined;
@@ -664,13 +721,16 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           .catch(() => ac.abort());
       }, 10000);
       heartbeat.unref();
-      if ("session" in job) {
+      if ("export" in job) {
+        savingFile = true;
+        await this.exportMedia(claim, job);
+      } else if ("session" in job) {
         submittingSession = true;
         await this.sessions.startEmployeeSession(claim.id, claim.fence);
         await this.fenced(claim, (tx, s, e) =>
           this.settle(tx, s, e, {
             state: "queued",
-            dueAt: new Date(Date.now() + 3000),
+            dueAt: new Date(),
           }),
         );
       } else {
@@ -679,6 +739,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           job.model,
           job.context,
           ac.signal,
+          job.recovery,
         );
         await this.fenced(claim, async (tx, s, e, grants) => {
           if (
@@ -705,32 +766,31 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
                 job.refs.length ? s.id : undefined,
               );
             else {
-              for (const p of plan.steps) {
-                const denied =
-                  p.kind !== "question" && !e.capabilities.includes(p.kind);
-                await tx.employeeWork.create({
-                  data: {
+              const rows: Prisma.EmployeeWorkCreateManyInput[] = plan.steps.map(
+                (p) => {
+                  const denied =
+                    p.kind !== "question" && !e.capabilities.includes(p.kind);
+                  return {
                     runId: s.runId,
                     ...p,
                     sourceRefs: refsJson(job.refs),
                     target: p.target ? { ...p.target } : undefined,
                     state: denied ? "denied" : "queued",
                     result: denied ? refused : null,
-                  },
-                });
-              }
+                  };
+                },
+              );
               if (plan.steps.length > 1 || plan.steps[0]?.kind === "search")
-                await tx.employeeWork.create({
-                  data: {
-                    runId: s.runId,
-                    key: "_delivery",
-                    kind: "summary",
-                    title: "Integrated result",
-                    instruction:
-                      "Synthesize the deliverables and decisions. Identify what was actually verified and any remaining limitations.",
-                    dependencies: plan.steps.map((p) => p.key),
-                  },
+                rows.push({
+                  runId: s.runId,
+                  key: "_delivery",
+                  kind: "summary",
+                  title: "Integrated result",
+                  instruction:
+                    "Synthesize the deliverables and decisions. Identify what was actually verified and any remaining limitations.",
+                  dependencies: plan.steps.map((p) => p.key),
                 });
+              await tx.employeeWork.createMany({ data: rows });
             }
             await this.settle(tx, s, e, {
               ...usage,
@@ -744,7 +804,8 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             if (!grants.has("tasks.create")) throw new ForbiddenException();
             await this.settle(tx, s, e, {
               ...usage,
-              state: "review",
+              state: e.autonomous ? "queued" : "review",
+              dueAt: new Date(),
               result: body,
               ...(await reviewTask(tx, e, s.title, body)),
             });
@@ -798,21 +859,49 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           await this.settle(tx, s, e, { state: "queued", dueAt: new Date() });
           return;
         }
+        if (savingFile && err instanceof ServiceUnavailableException) {
+          // The same work key, generation and digest are reconciled by
+          // Project Files. A storage outage must never launch another Session.
+          await this.settle(tx, s, e, {
+            state: "queued",
+            result: "DEPENDENCY_UNAVAILABLE",
+            dueAt: new Date(Date.now() + 30000),
+          });
+          return;
+        }
+        const failure = safeFailure(err);
+        const result =
+          s.artifactId &&
+          s.kind === "session" &&
+          failure !== "SESSION_OUTPUT_MISSING"
+            ? "SESSION_NEEDS_VERIFICATION"
+            : failure;
+        const modelFault = err instanceof EmployeeModelError;
+        const configuration = [
+          "MODEL_AUTH_FAILED",
+          "MODEL_REQUEST_REJECTED",
+          "MODEL_UNCONFIGURED",
+        ].includes(result);
+        // A transient failure or key rotation cannot consume an initiative's
+        // last attempt. Never repeat a refused action or an ambiguous effect.
         const retry =
-          err instanceof EmployeeModelError && err.retryable && s.attempts < 3;
+          !s.artifactId &&
+          ((modelFault && (err.retryable || configuration)) ||
+            result === "EMPLOYEE_EXECUTOR_UNAVAILABLE" ||
+            (result === "DEPENDENCY_UNAVAILABLE" && !submittingSession));
+        const base = configuration ? 300000 : modelFault ? 2000 : 30000;
+        const backoff = Math.min(
+          3600000,
+          base * 2 ** Math.min(12, Math.max(0, s.attempts - 1)),
+        );
+        const after = Math.max(
+          modelFault ? err.retryAfterMs : 0,
+          backoff * (1 + Math.random() / 4),
+        );
         await this.settle(tx, s, e, {
           state: retry ? "queued" : "blocked",
-          result:
-            s.artifactId && s.kind === "session"
-              ? "SESSION_NEEDS_VERIFICATION"
-              : safeFailure(err),
-          dueAt: new Date(
-            Date.now() +
-              Math.max(
-                err instanceof EmployeeModelError ? err.retryAfterMs : 0,
-                Math.min(60000, 2000 * 2 ** s.attempts),
-              ),
-          ),
+          result,
+          dueAt: new Date(Date.now() + after),
         });
       });
     } finally {

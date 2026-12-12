@@ -1,5 +1,10 @@
 import { Injectable, OnModuleDestroy, Optional } from "@nestjs/common";
+import { startVideoBroker } from "../plugins/video-broker";
 import { ProjectPlugins } from "../plugins/project-plugins.service";
+import {
+  employeeToolConfig,
+  type Delegation,
+} from "../employees/employee-tools";
 import { employeeExecutor } from "../employees/employee-session-policy";
 import {
   configArgs,
@@ -36,7 +41,7 @@ import {
   imageEditorSelector,
   requestsImageEditor,
 } from "./image-editor-readiness";
-import sharp from "sharp";
+const sharp: typeof import("sharp").default = require("sharp");
 import {
   nativeAttachmentImages,
   type CodexAttachments,
@@ -54,6 +59,7 @@ import {
 
 export interface RunnerOptions {
   employeeExecution?: boolean;
+  employeeTool?: Delegation;
   managedWorkspaceId?: string;
   archiveToDatabase?: boolean;
   sessionId: string;
@@ -121,6 +127,10 @@ export class ProboxAiRunner implements OnModuleDestroy {
       ? workspacePaths(options.managedWorkspaceId)
       : null;
     const employee = options.employeeExecution ? employeeExecutor() : null;
+    const delegation = options.employeeTool;
+    if (delegation && !employee)
+      throw new Error("Invalid employee tool delegation");
+    const employeeEditor = delegation?.tool === "image-editor";
     if (
       options.employeeExecution &&
       (!employee ||
@@ -221,7 +231,8 @@ export class ProboxAiRunner implements OnModuleDestroy {
     if (pilotEditor) args.push("-c", pilotEditor);
     // Native goals persist the user's objective verbatim after trimming.
     const prompt =
-      (projectEditor || pilotEditor) && options.mode !== "goal"
+      (projectEditor || pilotEditor || employeeEditor) &&
+      options.mode !== "goal"
         ? "Register /workspace with workspace_register when using Image Editor " +
           "and use project-relative paths for inputs and exports.\n\n" +
           options.prompt
@@ -230,6 +241,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
     const catalog = profile ? await stageWorkerInput(catalogFilePath()) : null;
     let command: ProcessCommand | undefined;
     let child: ChildProcessWithoutNullStreams | undefined;
+    let videoBroker: Awaited<ReturnType<typeof startVideoBroker>> | undefined;
     try {
       if (
         (profile || pilotEditor) &&
@@ -337,8 +349,23 @@ export class ProboxAiRunner implements OnModuleDestroy {
           "-c",
           "features.multi_agent_v2=false",
         ];
+        if (delegation) {
+          gatedArgs.push(...configArgs(employeeToolConfig(delegation)));
+          if (delegation.tool === "video")
+            videoBroker = await startVideoBroker(
+              delegation.actor,
+              options.sessionId,
+              delegation.install,
+              managed.work,
+              true,
+              managed.inputs,
+            );
+          if (!(await options.beforeSpawn())) return -1;
+        }
         command = this.plugins!.worker.command(workerActor, gatedArgs, {
           employee,
+          imageEditorWorkspace: !!delegation,
+          videoSocket: videoBroker?.volume,
           cwd: managed.work,
           writable: true,
           managedInputs: managed.inputs,
@@ -353,7 +380,15 @@ export class ProboxAiRunner implements OnModuleDestroy {
         cwd: options.cwd,
       });
     } finally {
-      if (!child) await catalog?.dispose();
+      if (!child) {
+        await videoBroker?.stop();
+        await catalog?.dispose();
+      } else if (videoBroker) {
+        const broker = videoBroker;
+        child.once("close", () => {
+          void broker.stop();
+        });
+      }
     }
     const terminate = () => {
       if (command?.container)
@@ -391,9 +426,9 @@ export class ProboxAiRunner implements OnModuleDestroy {
         prompt,
         attachments,
         imageEditor:
-          projectEditor || pilotEditor
+          projectEditor || pilotEditor || employeeEditor
             ? {
-                selected: requestsImageEditor(options.prompt),
+                selected: employeeEditor || requestsImageEditor(options.prompt),
                 installed: projectEditor,
               }
             : undefined,
@@ -412,7 +447,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
       (item) => {
         if (
           command &&
-          (projectEditor || process.platform === "win32") &&
+          (projectEditor || !!delegation || process.platform === "win32") &&
           typeof item.path === "string" &&
           item.path.startsWith("/workspace/")
         ) {
@@ -429,11 +464,13 @@ export class ProboxAiRunner implements OnModuleDestroy {
       {
         isolatedRunner: isolated,
         workspaceMcpServer: pilotEditor ? "image-editor" : undefined,
-        pluginServers: profile?.installs.flatMap((p) =>
-          p.inventory.dependencies.map((d) =>
-            d.kind === "hosted" ? "codex_apps" : d.name,
-          ),
-        ),
+        pluginServers: delegation
+          ? [delegation.tool]
+          : profile?.installs.flatMap((p) =>
+              p.inventory.dependencies.map((d) =>
+                d.kind === "hosted" ? "codex_apps" : d.name,
+              ),
+            ),
       },
       terminate,
     );

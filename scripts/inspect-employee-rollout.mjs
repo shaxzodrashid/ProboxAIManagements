@@ -1,0 +1,114 @@
+// Read-only app2 preflight. Never print prompts, provider keys or tool arguments.
+import { PrismaClient } from "@prisma/client";
+import { readdirSync } from "node:fs";
+import { employeeExecutor } from "../dist/employees/employee-session-policy.js";
+
+const db = new PrismaClient();
+const migration = "20261212020000_employee_continuity";
+const mode = process.argv[2] ?? "inspect";
+try {
+  if (!["inspect", "idle", "ready"].includes(mode))
+    throw Error("Unknown rollout phase");
+  const expected = new Set(
+    readdirSync(new URL("../prisma/migrations/", import.meta.url), {
+      withFileTypes: true,
+    })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name),
+  );
+  const history =
+    await db.$queryRaw`SELECT migration_name,finished_at,rolled_back_at FROM "_prisma_migrations"`;
+  const applied = new Set(
+    history
+      .filter((r) => r.finished_at && !r.rolled_back_at)
+      .map((r) => r.migration_name),
+  );
+  const pending = [...expected].filter((name) => !applied.has(name));
+  if (
+    !expected.has(migration) ||
+    history.some((r) => !r.finished_at && !r.rolled_back_at) ||
+    [...applied].some((name) => !expected.has(name)) ||
+    pending.some((name) => name !== migration) ||
+    (mode === "ready" && pending.length)
+  )
+    throw Error("Unexpected migration history. Check prisma migrate status.");
+
+  const [turns, leases, schedules, jobs] = await db.$transaction(
+    [
+      db.proboxAiTurn.count({
+        where: { status: { in: ["RUNNING", "QUEUED"] } },
+      }),
+      db.employeeWork.count({
+        where: { state: "leased", leaseUntil: { gt: new Date() } },
+      }),
+      db.employeeSchedule.count({
+        where: { enabled: true, employee: { paused: false } },
+      }),
+      db.$queryRaw`
+      SELECT r.id AS "runId",e."projectId",e.paused,w.kind,w.state,
+        CASE WHEN w.result IN ('CALL_BUDGET_EXHAUSTED','DAILY_BUDGET_EXHAUSTED',
+            'MODEL_UNAVAILABLE','MODEL_RATE_LIMITED','MODEL_RESPONSE_INVALID','MODEL_UNCONFIGURED')
+            AND w."artifactId" IS NULL AND w.decision IS NULL
+          THEN w.result ELSE NULL END AS "legacyWait",
+        w."dueAt",w.attempts
+      FROM "EmployeeWork" w JOIN "EmployeeRun" r ON r.id=w."runId"
+        JOIN "EmployeeTopic" t ON t.id=r."topicId" JOIN "ProjectEmployee" e ON e.id=t."employeeId"
+      WHERE r."policyRevision"=e.revision AND r.status IN ('queued','running','waiting','blocked')
+        AND (w.state IN ('queued','leased') OR
+          (w.state='blocked' AND w."artifactId" IS NULL AND w.decision IS NULL AND w.result IN
+            ('CALL_BUDGET_EXHAUSTED','DAILY_BUDGET_EXHAUSTED','MODEL_UNAVAILABLE',
+             'MODEL_RATE_LIMITED','MODEL_RESPONSE_INVALID','MODEL_UNCONFIGURED')))
+      ORDER BY r.id,w."dueAt",w.id`,
+    ],
+    { isolationLevel: "RepeatableRead" },
+  );
+  console.log(
+    "Migrations applied:",
+    applied.size,
+    "pending:",
+    pending.join(", ") || "none",
+  );
+  console.log(
+    "Active turns:",
+    turns,
+    "live employee leases:",
+    leases,
+    "enabled schedules:",
+    schedules,
+  );
+  console.log(
+    "Isolated Session executor configuration:",
+    employeeExecutor()
+      ? "present, still needs a live test"
+      : "missing or incomplete",
+  );
+  if (mode !== "ready") {
+    console.log(
+      "Open steps, including dependencies and paused work:",
+      jobs.length,
+    );
+    for (const job of jobs) console.log(JSON.stringify(job));
+    console.log(
+      "Unpaused legacy waits eligible for release:",
+      jobs.filter((j) => j.legacyWait && !j.paused).length,
+    );
+    console.log(
+      "Unpaused work can incur provider charges when consumers restart.",
+    );
+    if (mode === "idle" && (turns || leases))
+      throw Error("Wait for active work to finish and rerun.");
+    if (mode === "idle" && process.env.PROBOXAI_EMPLOYEE_WORKER === "off")
+      throw Error(
+        "This installation uses separate consumers. Drain and coordinate them before migrating.",
+      );
+  }
+} catch (error) {
+  console.error(
+    error?.constructor === Error
+      ? error.message
+      : "Unable to inspect the employee database. Check the release environment and DB access.",
+  );
+  process.exitCode = 1;
+} finally {
+  await db.$disconnect();
+}

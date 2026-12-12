@@ -220,43 +220,128 @@ it.each([
   },
 );
 it.each([
-  ["openai", { ...response.openai, status: "incomplete" }],
-  ["anthropic", { ...response.anthropic, stop_reason: "max_tokens" }],
   [
-    "deepmind",
-    { ...response.deepmind, promptFeedback: { blockReason: "SAFETY" } },
+    "openai",
+    { ...response.openai, status: "incomplete" },
+    "MODEL_RESPONSE_INVALID",
   ],
   [
     "openai",
     {
-      status: "completed",
-      output: [
-        {
-          type: "message",
-          content: [
-            {
-              type: "output_text",
-              text: JSON.stringify({ steps: [{ kind: "arbitrary" }] }),
-            },
-          ],
-        },
-      ],
+      ...response.openai,
+      status: "incomplete",
+      incomplete_details: { reason: "max_output_tokens" },
     },
+    "MODEL_OUTPUT_TRUNCATED",
+  ],
+  [
+    "anthropic",
+    { ...response.anthropic, stop_reason: "max_tokens" },
+    "MODEL_OUTPUT_TRUNCATED",
+  ],
+  [
+    "deepmind",
+    { ...response.deepmind, promptFeedback: { blockReason: "SAFETY" } },
+    "MODEL_REFUSED",
   ],
   [
     "anthropic",
     {
       stop_reason: "end_turn",
-      content: [{ type: "text", text: "x".repeat(129000) }],
+      content: [{ type: "text", text: '{"steps":[{"kind":"arbitrary"}]}' }],
     },
+    "MODEL_PLAN_INVALID",
+  ],
+  [
+    "anthropic",
+    {
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: "not valid JSON" }],
+    },
+    "MODEL_JSON_INVALID",
+  ],
+  [
+    "anthropic",
+    { stop_reason: "end_turn", content: [{ type: "tool_use", text: result }] },
+    "MODEL_RESPONSE_INVALID",
+  ],
+  [
+    "anthropic",
+    {
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: "x".repeat(1048577) }],
+    },
+    "MODEL_OUTPUT_TOO_LONG",
   ],
 ] as const)(
-  "rejects malformed, truncated or blocked %s responses",
-  async (provider, payload) => {
+  "distinguishes %s response failures without disclosing content",
+  async (provider, payload, code) => {
     const r: ModelRoute = await route(provider);
     jest.mocked(fetch).mockResolvedValueOnce(Response.json(payload));
     await expect(
       model.generate("plan", r, context, signal),
-    ).rejects.toMatchObject({ code: "MODEL_RESPONSE_INVALID" });
+    ).rejects.toMatchObject({
+      code,
+      message: code,
+      retryable: code !== "MODEL_REFUSED",
+    });
   },
 );
+it("combines only visible text blocks and requests plain writing within the selected model's output capacity", async () => {
+  const mock = jest.mocked(fetch);
+  const r = { ...(await route("anthropic")), maxTokens: 12000 };
+  mock.mockResolvedValueOnce(
+    Response.json({
+      ...response.anthropic,
+      content: [
+        { type: "text", text: "A complete " },
+        { type: "thinking", thinking: "private" },
+        { type: "text", text: "poster brief." },
+      ],
+    }),
+  );
+  await expect(
+    model.generate("analysis", r, context, signal, {
+      step: "draft",
+      attempts: 1,
+      reason: "MODEL_OUTPUT_TRUNCATED",
+    }),
+  ).resolves.toMatchObject({ value: "A complete poster brief." });
+  const body = JSON.parse(String(mock.mock.calls[0]![1]!.body));
+  expect(body.max_tokens).toBe(12000);
+  expect(body.system).toContain("Condense");
+  mock.mockResolvedValueOnce(
+    Response.json({
+      ...response.anthropic,
+      content: [
+        { type: "text", text: result.slice(0, 5) },
+        { type: "text", text: result.slice(5) },
+      ],
+    }),
+  );
+  await expect(
+    model.generate("plan", r, context, signal),
+  ).resolves.toMatchObject({ value: { answer: "Received." } });
+});
+it("never dispatches a truncated write or a draft exceeding native article capacity", async () => {
+  const mock = jest.mocked(fetch);
+  mock.mockResolvedValueOnce(
+    Response.json({
+      ...response.anthropic,
+      content: [{ type: "text", text: "x".repeat(10001) }],
+    }),
+  );
+  await expect(
+    model.generate("analysis", await route("anthropic"), context, signal, {
+      step: "draft",
+      attempts: 0,
+      reason: null,
+    }),
+  ).rejects.toMatchObject({ code: "MODEL_OUTPUT_TOO_LONG" });
+  mock.mockResolvedValueOnce(
+    Response.json({ ...response.anthropic, stop_reason: "max_tokens" }),
+  );
+  await expect(
+    model.generate("analysis", await route("anthropic"), context, signal),
+  ).rejects.toMatchObject({ code: "MODEL_OUTPUT_TRUNCATED" });
+});

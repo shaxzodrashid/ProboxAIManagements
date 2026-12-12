@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.4.18",
+      "gitRef": "refs/tags/v0.4.18",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.4.17",
       "gitRef": "refs/tags/v0.4.17",
       "channel": "production",
@@ -885,6 +891,20 @@
       "title": "Project employee planning and writing with shared provider credentials",
       "since": "0.4.17",
       "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "project-employee-continuity",
+      "title": "Continuous employee dispatch, automatic recovery and optional unattended execution",
+      "since": "0.4.18",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "project-employee-media",
+      "title": "Scoped employee media Sessions and verified Project Files delivery",
+      "since": "0.4.18",
+      "state": "foundation",
       "contract": "Docs/project-employee.md"
     }
   ]

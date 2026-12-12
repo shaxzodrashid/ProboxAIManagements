@@ -90,6 +90,7 @@ export function employeeSettings(e: ProjectEmployee) {
     capabilities: e.capabilities,
     maxCalls: e.maxCalls,
     dailyCalls: e.dailyCalls,
+    autonomous: e.autonomous,
     paused: e.paused,
     revision: e.revision,
   };

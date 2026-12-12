@@ -43,6 +43,7 @@ export interface LaunchOptions {
   writable?: boolean;
   managedInputs?: string;
   imageEditorWorkspace?: boolean;
+  videoSocket?: string;
   env?: NodeJS.ProcessEnv;
   entrypoint?: string;
   mounts?: string[];
@@ -129,6 +130,16 @@ export class PluginWorker {
             ",target=/usr/local/bin/bwrap,readonly",
         );
       }
+    }
+    if (options.videoSocket) {
+      if (!/^probox-video-[a-f0-9-]{36}-socket$/.test(options.videoSocket))
+        throw workerUnavailable();
+      flags.push(
+        "--mount",
+        "type=volume,source=" +
+          options.videoSocket +
+          ",target=/run/video,readonly",
+      );
     }
     const env = this.dockerEnvironment();
     // Docker forwards only named variables. Their values stay out of argv.

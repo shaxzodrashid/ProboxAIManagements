@@ -1,5 +1,7 @@
 import { LibrarySessions } from "../library/library-sessions.service";
 import { workspacePaths } from "../library/library-workspace";
+import { mediaFile, type Delegation } from "../employees/employee-tools";
+import { inspectMedia } from "../employees/employee-output";
 import { pluginProfileMismatch } from "../plugins/plugin-types";
 import {
   captureInteraction,
@@ -573,6 +575,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             JSON.stringify(employee.target) !==
               JSON.stringify(
                 sessionTarget({
+                  plugin: employee.target.plugin,
                   taskId: dto.taskId,
                   jobId: dto.jobId,
                   inputRevisionIds: dto.inputRevisionIds,
@@ -1471,13 +1474,16 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         session.interruptRequestedAt
       )
         return null;
+      let employeeTool: Delegation | undefined;
       try {
         if (session.employeeWorkId)
-          await employeeSessionAuthority(
-            tx,
-            session.employeeWorkId,
-            session.id,
-          );
+          employeeTool = (
+            await employeeSessionAuthority(
+              tx,
+              session.employeeWorkId,
+              session.id,
+            )
+          ).tool;
         await this.assertManager(
           turn.requestedById ?? "",
           sessionId,
@@ -1602,6 +1608,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         executionPrompt,
         mode,
         managedGeneration,
+        employeeTool,
       };
     });
     if (!claimed) return;
@@ -1618,6 +1625,18 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     heartbeat.unref();
     try {
       let managedPrompt = executionPrompt;
+      if (claimed.employeeTool && session.employeeWorkId) {
+        const name = mediaFile(
+          claimed.employeeTool.tool,
+          session.employeeWorkId,
+        );
+        managedPrompt +=
+          "\n\nUse the " +
+          claimed.employeeTool.tool +
+          " MCP tools in /workspace. Inspect the final result and export the finished file at /workspace/" +
+          name +
+          ". A written description is not a deliverable. Report any missing tool truthfully.";
+      }
       if (session.managedWorkspaceId) {
         managedFailure = "WORKSPACE_UNAVAILABLE_RESTART_FROM_PINNED_INPUTS";
         const inputs = await this.library!.prepare(
@@ -1649,6 +1668,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             : {}),
           archiveToDatabase: !!session.creationRequestId,
           employeeExecution: !!session.employeeWorkId,
+          employeeTool: claimed.employeeTool,
           permissionMode: storedPermissionMode(session.permissionMode),
           model: session.effectiveModel ?? session.model ?? undefined,
           ...(mode ? { mode } : {}),
@@ -1690,6 +1710,20 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         managedCheckpoint = await this.library!.snapshot(
           session.managedWorkspaceId,
         );
+        if (
+          claimed.employeeTool &&
+          session.employeeWorkId &&
+          code === 0 &&
+          !failed
+        ) {
+          managedFailure = "SESSION_OUTPUT_MISSING";
+          const output = await inspectMedia(
+            session.managedWorkspaceId,
+            session.employeeWorkId,
+            claimed.employeeTool.tool,
+          );
+          managedCheckpoint = { ...managedCheckpoint, output };
+        }
         managedFailure = null;
       }
     } catch {
@@ -1748,7 +1782,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
 
   private async terminal(
     tx: Prisma.TransactionClient,
-    session: { id: string; taskId: string },
+    session: { id: string; taskId: string; employeeWorkId?: string | null },
     turnId: string | null,
     status: "COMPLETED" | "FAILED" | "INTERRUPTED",
     stopConfirmation: string,
@@ -1777,6 +1811,18 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         runnerExitedAt: stopConfirmation === "LOCAL_EXIT_OBSERVED" ? now : null,
       },
     });
+    if (session.employeeWorkId) {
+      // The checkpoint, terminal state and wakeup become visible together.
+      // A concurrent submission still owns its lease and does its own check.
+      await tx.employeeWork.updateMany({
+        where: {
+          id: session.employeeWorkId,
+          artifactId: session.id,
+          state: "queued",
+        },
+        data: { dueAt: now },
+      });
+    }
     await this.aggregateTask(tx, session.taskId);
     await this.stateEvent(tx, session.id, turnId);
   }
@@ -2414,11 +2460,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
               s.id,
               true,
             );
-            if (
-              !t.executionStartedAt ||
-              now.getTime() - t.executionStartedAt.getTime() > 15 * 60000
-            )
-              throw new ForbiddenException("Employee Session time limit");
+            if (!t.executionStartedAt)
+              throw new ForbiddenException("Employee Session has not started");
           }
           await this.assertManager(
             t.requestedById!,

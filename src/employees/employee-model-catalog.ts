@@ -54,7 +54,7 @@ function gatewayRoute(model: string | undefined): ModelRoute | null {
     model,
     key: model,
     displayName: model,
-    maxTokens: 3500,
+    maxTokens: 16384,
   };
 }
 
@@ -109,7 +109,7 @@ export class EmployeeModelCatalog {
           model: row.id,
           key,
           displayName: row.displayName,
-          maxTokens: Math.min(3500, row.maxOutputTokens),
+          maxTokens: row.maxOutputTokens,
         },
       ];
     });

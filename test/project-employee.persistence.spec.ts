@@ -29,6 +29,8 @@ import { SessionsService } from "../src/sessions/sessions.service";
 import type { Interaction } from "../src/sessions/app-server-session";
 import { validatePlan } from "../src/employees/employee-contract";
 import { designTarget } from "../src/employees/employee-design-review";
+import { LibraryStorage } from "../src/library/library-storage";
+import { employeeToolConfig, mediaFile } from "../src/employees/employee-tools";
 import { PluginWorker } from "../src/plugins/plugin-worker";
 import { topicContext } from "../src/employees/employee-runs";
 import { browserProxyAllowed } from "../src/browser-sessions/browser-session.controller";
@@ -369,10 +371,15 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       content: {
         "application/json": {
           schema: {
-            properties: {
-              messages: { type: "array" },
-              runs: { type: "array" },
-            },
+            oneOf: [
+              {
+                properties: {
+                  messages: { type: "array" },
+                  runs: { type: "array" },
+                },
+              },
+              { properties: { unchanged: { type: "boolean" } } },
+            ],
           },
         },
       },
@@ -637,47 +644,128 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       ),
     ).toBe(true);
   });
-  it("resumes a daily capacity wait without releasing the initiative limit or spending calls while parked", async () => {
-    plan = { answer: "Resumed after the UTC limit reset." };
-    const day = new Date().toISOString().slice(0, 10);
-    const current = (await api().get(root).expect(200)).body.employee;
-    await db.projectEmployee.update({
-      where: { id: current.id },
-      data: { budgetDay: day, spentToday: settings.dailyCalls },
+  it("shares evidence reads across the inbox without trusting a different version or dropping older results", async () => {
+    const employee = (await api().get(root).expect(200)).body.employee;
+    const topic = await db.employeeTopic.create({
+      data: { employeeId: employee.id, title: "Synthetic evidence history" },
     });
-    const item = await brief("Daily capacity test");
-    await drain();
-    const step = await db.employeeWork.findFirstOrThrow({
-      where: { runId: item.runId },
-    });
-    expect(step).toMatchObject({
-      state: "queued",
-      result: "DAILY_BUDGET_EXHAUSTED",
-      attempts: 0,
-    });
-    expect(step.dueAt.getTime()).toBe(
-      Date.parse(day + "T00:00:00Z") + 86400000,
-    );
-    expect(await worker.one()).toBe(false);
-    await db.projectEmployee.update({
-      where: { id: current.id },
-      data: { budgetDay: "2000-01-01" },
-    });
-    await db.employeeWork.update({
-      where: { id: step.id },
-      data: { dueAt: new Date(0) },
-    });
-    await drain();
-    expect(
-      await db.employeeRun.findUnique({ where: { id: item.runId } }),
-    ).toMatchObject({ status: "completed", calls: 1 });
-    expect(
-      await db.employeeMessage.count({
-        where: { replyToId: item.messageId, role: "employee" },
-      }),
-    ).toBe(1);
+    try {
+      const rows = Array.from({ length: 11 }, () => ({
+        id: uuid(),
+        topicId: topic.id,
+        requestKey: uuid(),
+        role: "owner",
+        authorName: "Fixture",
+        text: "Synthetic brief",
+      }));
+      await db.employeeMessage.createMany({ data: rows });
+      const original = await db.employeeMessage.findUniqueOrThrow({
+        where: { id: rows[0]!.id },
+      });
+      const runs = rows.map((m, index) => ({
+        id: uuid(),
+        topicId: topic.id,
+        messageId: m.id,
+        initiativeId: uuid(),
+        revision: 1,
+        policyRevision: employee.revision,
+        limit: 12,
+        status: "completed",
+        createdAt: new Date(Date.now() - (11 - index) * 1000),
+      }));
+      await db.employeeRun.createMany({ data: runs });
+      const results = runs.map((r, index) => ({
+        id: uuid(),
+        runId: r.id,
+        key: "report",
+        kind: "analysis",
+        title: "Synthetic report",
+        state: "done",
+        instruction: "Summarize",
+        result: "Report " + index,
+        sourceRefs: [
+          {
+            type: "message",
+            id: original.id,
+            version: index === 10 ? "obsolete" : String(original.sequence),
+          },
+        ],
+      }));
+      await db.employeeWork.createMany({ data: results });
+      const replies = results.map((w) => ({
+        id: uuid(),
+        topicId: topic.id,
+        requestKey: uuid(),
+        role: "employee",
+        authorName: "Fixture",
+        text: "Receipt",
+        resultWorkId: w.id,
+      }));
+      await db.employeeMessage.createMany({ data: replies });
+      const snapshot = (await api().get(root).expect(200)).body;
+      expect(snapshot.runs.some((r: any) => r.id === runs[0]!.id)).toBe(false);
+      const findReply = (i: number) =>
+        snapshot.messages.find((m: any) => m.id === replies[i]!.id);
+      expect(findReply(0)).toMatchObject({
+        text: "Report 0",
+        sources: [{ id: original.id }],
+      });
+      expect(findReply(9)).toMatchObject({
+        text: "Report 9",
+        sources: [{ id: original.id }],
+      });
+      expect(findReply(10)).toMatchObject({
+        text: "Source unavailable",
+        sources: [],
+      });
+    } finally {
+      await db.employeeTopic.delete({ where: { id: topic.id } });
+    }
   });
-  it("denies unmandated work and caps concurrent specialist reservations", async () => {
+  it("transmits only an unchanged receipt on a matching reauthorized read", async () => {
+    const initial = await api().get(root).expect(200);
+    const version = initial.body.version;
+    const again = await api()
+      .get(root)
+      .query({ sinceVersion: version })
+      .expect(200);
+    expect(again.body).toEqual({ version, unchanged: true });
+    expect(again.text.length * 10).toBeLessThan(initial.text.length);
+    const other = await api()
+      .get(root)
+      .set("x-peer", "1")
+      .query({ sinceVersion: version })
+      .expect(200);
+    expect(other.body.unchanged).toBeUndefined();
+    expect(other.body.messages).toEqual([]);
+  });
+  it("keeps running across legacy employee and installation ceilings", async () => {
+    plan = { answer: "Delivery is independent of call counters." };
+    const current = (await api().get(root).expect(200)).body.employee;
+    expect(current).toMatchObject({ maxCalls: 0, dailyCalls: 0 });
+    await db.projectEmployee.update({
+      where: { id: current.id },
+      data: {
+        budgetDay: new Date().toISOString().slice(0, 10),
+        spentToday: 100000,
+      },
+    });
+    process.env.PROBOXAI_EMPLOYEE_WORKSPACE_DAILY_CALLS = "1";
+    try {
+      const item = await brief("Cross legacy quotas");
+      await db.employeeRun.update({
+        where: { id: item.runId },
+        data: { calls: 100, limit: 1 },
+      });
+      await drain();
+      expect(
+        await db.employeeRun.findUnique({ where: { id: item.runId } }),
+      ).toMatchObject({ status: "completed", calls: 101 });
+    } finally {
+      delete process.env.PROBOXAI_EMPLOYEE_WORKSPACE_DAILY_CALLS;
+    }
+  });
+  it("denies unmandated work without blocking independent specialist reservations", async () => {
     let settingsView = (await api().get(root)).body.employee;
     await api()
       .put(root)
@@ -702,8 +790,8 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     });
     expect(
       work.filter((s) => s.kind === "analysis" && s.state === "done"),
-    ).toHaveLength(1);
-    expect(work.some((s) => s.result === "CALL_BUDGET_EXHAUSTED")).toBe(true);
+    ).toHaveLength(2);
+    expect(work.some((s) => s.result === "CALL_BUDGET_EXHAUSTED")).toBe(false);
     expect(work.find((s) => s.key === "forbidden")?.state).toBe("denied");
     await api()
       .post(root + "/runs/" + input.runId + "/control")
@@ -951,6 +1039,250 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       ).status,
     ).toBe("completed");
   });
+  it("retries beyond three attempts with backoff and preserves the completed plan", async () => {
+    plan = { steps: [fixtureStep("analysis", "independent")] };
+    const run = await brief("Recover independently");
+    await worker.one();
+    const transport = jest.spyOn(global, "fetch");
+    try {
+      for (let i = 1; i <= 4; i++) {
+        transport.mockResolvedValueOnce(
+          new Response(null, { status: 429, headers: { "retry-after": "65" } }),
+        );
+        await worker.one();
+        const step = await db.employeeWork.findFirstOrThrow({
+          where: { runId: run.runId, kind: "analysis" },
+        });
+        expect(step).toMatchObject({
+          state: "queued",
+          result: "MODEL_RATE_LIMITED",
+          attempts: i,
+        });
+        expect(step.dueAt.getTime()).toBeGreaterThan(Date.now() + 60000);
+        expect(await worker.one()).toBe(false);
+        await db.employeeWork.update({
+          where: { id: step.id },
+          data: { dueAt: new Date(0) },
+        });
+      }
+    } finally {
+      transport.mockRestore();
+    }
+    await drain();
+    expect(
+      await db.employeeRun.findUnique({ where: { id: run.runId } }),
+    ).toMatchObject({ status: "completed", calls: 6 });
+    expect(
+      await db.employeeMessage.count({ where: { replyToId: run.messageId } }),
+    ).toBe(1);
+  });
+  it("uses a scoped Image Editor Session and delivers the reviewed PNG exactly once", async () => {
+    const plugin = await db.projectPlugin.create({
+      data: {
+        projectId: p,
+        selector: "image-editor@image-editor-local",
+        version: "1",
+        inventory: {
+          digest: "test-image",
+          dependencies: [{ name: "image-editor", kind: "none" }],
+        },
+        approvals: [
+          { server: "image-editor", tool: "image_search", mode: "deny" },
+        ],
+      },
+    });
+    const storage = app.get(LibraryStorage);
+    const objects = new Map<string, Buffer>();
+    const create = jest
+      .spyOn(storage, "createVerified")
+      .mockImplementation(async (key, bytes) => {
+        objects.set(key, bytes);
+      });
+    const verified = jest
+      .spyOn(storage, "verified")
+      .mockImplementation(async (key) => Buffer.from(objects.get(key)!));
+    const jobs = await db.libraryEntry.count({
+      where: { projectId: p, kind: "job" },
+    });
+    const sessionSteps = {
+      steps: [
+        {
+          ...fixtureStep("session", "poster"),
+          target: {
+            plugin: "image-editor",
+            taskId: "new",
+            jobId: "new",
+            inputRevisionIds: [],
+          },
+        },
+      ],
+    };
+    plan = sessionSteps;
+    const originalExecutor = process.env.PROBOXAI_EMPLOYEE_SESSION_IMAGE;
+    try {
+      delete process.env.PROBOXAI_EMPLOYEE_SESSION_IMAGE;
+      const run = await brief("Export a synthetic poster PNG");
+      await drain();
+      const readStep = () =>
+        db.employeeWork.findFirstOrThrow({
+          where: { runId: run.runId, kind: "session" },
+        });
+      const waiting = await readStep();
+      expect(waiting).toMatchObject({
+        state: "queued",
+        result: "EMPLOYEE_EXECUTOR_UNAVAILABLE",
+        attempts: 0,
+      });
+      expect(captures.at(-1)).toMatchObject({
+        sessionTools: [{ tool: "image-editor", disabled: ["image_search"] }],
+      });
+      process.env.PROBOXAI_EMPLOYEE_SESSION_IMAGE = originalExecutor;
+      await db.employeeWork.update({
+        where: { id: waiting.id },
+        data: { dueAt: new Date(0) },
+      });
+      await drain();
+      const pending = await readStep();
+      expect(pending.state).toBe("review");
+      const approve = (expectedFence: number) =>
+        api()
+          .post(root + "/work/" + pending.id + "/decisions")
+          .send({ decision: "approve", expectedRevision: 1, expectedFence });
+      await db.projectPlugin.update({
+        where: { id: plugin.id },
+        data: { approvals: [{ server: "image-editor", mode: "deny" }] },
+      });
+      await approve(pending.fence).expect(403);
+      expect(
+        await db.libraryEntry.count({ where: { projectId: p, kind: "job" } }),
+      ).toBe(jobs);
+      await db.projectPlugin.update({
+        where: { id: plugin.id },
+        data: { approvals: plugin.approvals! },
+      });
+      await approve(pending.fence).expect(201);
+      let name = mediaFile("image-editor", pending.id);
+      simulateChild = async (opts) => {
+        expect(opts.pluginActor).toBeUndefined();
+        expect(opts.employeeTool?.tool).toBe("image-editor");
+        expect(opts.prompt).toContain(name);
+        const args = employeeToolConfig(opts.employeeTool!).join(" ");
+        expect(args).toContain("image-editor-mcp");
+        expect(args).toContain("image_search");
+        expect(args).not.toContain("API_KEY");
+        await writeFile(
+          join(opts.cwd, name),
+          Buffer.from(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            "base64",
+          ),
+        );
+      };
+      await drain();
+      for (
+        let i = 0;
+        i < 80 &&
+        !(await db.proboxAiSession.count({
+          where: { employeeWorkId: pending.id, status: "COMPLETED" },
+        }));
+        i++
+      )
+        await delay(100);
+      await drain();
+      const review = await readStep();
+      expect(review).toMatchObject({
+        state: "review",
+        result: "VERIFY_SESSION_CHECKPOINT",
+      });
+      expect(objects.size).toBe(0);
+      await approve(review.fence).expect(201);
+      await approve(review.fence).expect(409);
+      await drain();
+      expect(await readStep()).toMatchObject({ state: "done", result: name });
+      const view = (await api().get(root).expect(200)).body;
+      expect(view.messages.find((m: any) => m.text === name).sources).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ type: "file", title: name }),
+        ]),
+      );
+      expect(
+        await db.libraryRevision.count({
+          where: { sessionId: review.artifactId },
+        }),
+      ).toBe(1);
+      const setAutonomous = async (autonomous: boolean) => {
+        const { employee } = (await api().get(root).expect(200)).body;
+        await api()
+          .put(root)
+          .send({
+            ...settings,
+            capabilities: employee.capabilities,
+            autonomous,
+            expectedRevision: employee.revision,
+          })
+          .expect(200);
+      };
+      await setAutonomous(true);
+      try {
+        const next = await brief("Create a second PNG unattended");
+        await worker.one();
+        const automatic = await db.employeeWork.findFirstOrThrow({
+          where: { runId: next.runId, kind: "session" },
+        });
+        name = mediaFile("image-editor", automatic.id);
+        await drain();
+        for (
+          let i = 0;
+          i < 80 &&
+          !(await db.proboxAiSession.count({
+            where: { employeeWorkId: automatic.id, status: "COMPLETED" },
+          }));
+          i++
+        )
+          await delay(100);
+        await drain();
+        expect(
+          await db.employeeWork.findUnique({ where: { id: automatic.id } }),
+        ).toMatchObject({
+          state: "done",
+          decision: "delegated",
+          reviewerId: view.employee.id,
+          result: name,
+        });
+        expect(
+          await db.employeeMessage.count({
+            where: { replyToId: next.messageId },
+          }),
+        ).toBe(1);
+        expect(
+          await db.libraryRevision.count({ where: { requestedName: name } }),
+        ).toBe(1);
+        plan = { steps: [fixtureStep("task", "handoff")] };
+        const handoff = await brief("Create the delegated task");
+        await drain();
+        const assigned = await db.employeeWork.findFirstOrThrow({
+          where: { runId: handoff.runId, kind: "task" },
+        });
+        expect(assigned).toMatchObject({
+          state: "done",
+          decision: "delegated",
+          reviewerId: view.employee.id,
+          attempts: 1,
+        });
+        expect(
+          await db.task.findUnique({ where: { id: assigned.artifactId! } }),
+        ).toMatchObject({ employeeAuthorId: view.employee.id });
+      } finally {
+        await setAutonomous(false);
+      }
+    } finally {
+      process.env.PROBOXAI_EMPLOYEE_SESSION_IMAGE = originalExecutor;
+      simulateChild = undefined;
+      create.mockRestore();
+      verified.mockRestore();
+      await db.projectPlugin.delete({ where: { id: plugin.id } });
+    }
+  }, 45000);
   it("routes a known answer, denies escalation, escalates an unknown question, and steers the exact live turn once", async () => {
     const task = await db.task.findFirstOrThrow({
         where: { employeeAuthorName: "Mira" },
@@ -1187,6 +1519,48 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       await exit;
     }
   }
+  (process.env.EMPLOYEE_BENCHMARK ? it : it.skip)(
+    "measures standalone worker delivery with a loopback gateway",
+    async () => {
+      async function deliver(text: string) {
+        const start = performance.now();
+        const item = await brief(text);
+        while (performance.now() - start < 25000) {
+          const run = await db.employeeRun.findUniqueOrThrow({
+            where: { id: item.runId },
+          });
+          if (run.status === "completed")
+            return {
+              ms: Math.round(performance.now() - start),
+              calls: run.calls,
+            };
+          expect(["queued", "running"]).toContain(run.status);
+          await delay(10);
+        }
+        throw new Error("Employee benchmark timed out");
+      }
+      await withWorker(async () => {
+        plan = { answer: "Ready" };
+        await deliver("Warm up");
+        plan = {
+          steps: [
+            fixtureStep("analysis", "first"),
+            fixtureStep("analysis", "second", ["first"]),
+            fixtureStep("analysis", "third", ["second"]),
+          ],
+        };
+        const samples = [];
+        for (let i = 0; i < 3; i++)
+          samples.push(await deliver("Sequential analysis " + i));
+        expect(samples.map((s) => s.calls)).toEqual([5, 5, 5]);
+        console.info(
+          "Employee benchmark (HTTP intake to persisted completion)",
+          samples,
+        );
+      });
+    },
+    105000,
+  );
   it("completes an admitted brief in a separate worker process with no browser connection", async () => {
     plan = { answer: "Offline handoff completed." };
     const item = await brief("Continue after disconnect");
@@ -1370,6 +1744,50 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     },
     115000,
   );
+  it("accepts more than 40 open briefs and 20 recurring schedules and keeps old work accessible", async () => {
+    const open: Awaited<ReturnType<typeof brief>>[] = [];
+    for (let i = 0; i < 42; i++)
+      open.push(await brief("Concurrent brief " + i));
+    const deep = await api()
+      .get(root + "/messages/" + open[0]!.messageId)
+      .expect(200);
+    expect(deep.body.runs.some((r: any) => r.id === open[0]!.runId)).toBe(true);
+    await db.employeeRun.updateMany({
+      where: { id: { in: open.map((r) => r.runId) } },
+      data: { status: "cancelled" },
+    });
+    const ids = Array.from({ length: 21 }, uuid);
+    for (const requestId of ids)
+      await api()
+        .post(root + "/schedules")
+        .send({
+          requestId,
+          brief: "One minute recurring fixture",
+          timezone: "UTC",
+          nextAt: new Date(Date.now() + 3600000).toISOString(),
+          intervalMinutes: 1,
+        })
+        .expect(201);
+    const { employee } = deep.body;
+    await api()
+      .put(root)
+      .send({
+        ...settings,
+        capabilities: employee.capabilities,
+        mandate: "New approved instructions.",
+        expectedRevision: employee.revision,
+      })
+      .expect(200);
+    expect(
+      await db.employeeSchedule.count({
+        where: { id: { in: ids }, enabled: true },
+      }),
+    ).toBe(ids.length);
+    await db.employeeSchedule.updateMany({
+      where: { id: { in: ids } },
+      data: { enabled: false },
+    });
+  }, 45000);
   it("skips duplicate schedule occurrences and rechecks revoked membership before effects and retrieval", async () => {
     plan = { answer: "Scheduled result." };
     const dto = {
@@ -1540,7 +1958,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       const view = (await requestAsPeer()).body;
       expect(JSON.stringify(view)).not.toContain("synthetic-a");
       const blocked = view.runs.find((r: any) => r.id === item.runId);
-      expect(blocked).toMatchObject({ status: "blocked", calls: 2 });
+      expect(blocked).toMatchObject({ status: "queued", calls: 2 });
       expect(
         blocked.work.find((w: any) => w.kind === "analysis"),
       ).toMatchObject({ model: workerModel, result: "MODEL_AUTH_FAILED" });
@@ -1551,11 +1969,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         expectedRevision: saved.revision,
         workerModel: repaired,
       }).expect(200);
-      await api()
-        .post(root + "/runs/" + item.runId + "/control")
-        .set("x-peer", "1")
-        .send({ action: "retry", expectedRevision: 1 })
-        .expect(201);
+      // Saving a repaired route wakes only the parked step.
       await drain();
       const done = (await requestAsPeer()).body;
       expect(done.runs.find((r: any) => r.id === item.runId)).toMatchObject({

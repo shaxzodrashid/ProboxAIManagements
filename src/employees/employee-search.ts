@@ -315,7 +315,7 @@ export async function searchSources(
           {
             id: s.id,
             title: "Managed Session",
-            body: "Reviewed workspace checkpoint",
+            body: "Managed workspace checkpoint",
             version: fingerprint([s.id, s.libraryBinding.checkpoint]),
             at: s.updatedAt,
           },

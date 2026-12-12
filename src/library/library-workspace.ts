@@ -4,6 +4,7 @@ import {
   ServiceUnavailableException,
 } from "@nestjs/common";
 import { constants } from "node:fs";
+import { Readable } from "node:stream";
 import {
   lstat,
   mkdir,
@@ -55,7 +56,11 @@ async function exact(p: string) {
   if (path.relative(real, p) !== "") throw invalid();
   return real;
 }
-export async function readOutput(root: string, relative: string) {
+export async function withOutput<T>(
+  root: string,
+  relative: string,
+  use: (stream: Readable) => Promise<T>,
+) {
   if (
     typeof relative !== "string" ||
     relative.length > 512 ||
@@ -93,24 +98,22 @@ export async function readOutput(root: string, relative: string) {
       before.size !== st.size
     )
       throw invalid();
-    const buf = Buffer.alloc(st.size);
-    let offset = 0;
-    while (offset < buf.length) {
-      const { bytesRead } = await fd.read(
-        buf,
-        offset,
-        buf.length - offset,
-        offset,
-      );
-      if (!bytesRead) throw invalid();
-      offset += bytesRead;
+    async function* verifiedChunks() {
+      yield* fd.createReadStream({ autoClose: false });
+      const end = await fd.stat();
+      if (end.size !== st.size || end.mtimeMs !== st.mtimeMs) throw invalid();
     }
-    const end = await fd.stat();
-    if (end.size !== st.size || end.mtimeMs !== st.mtimeMs) throw invalid();
-    return buf;
+    return await use(Readable.from(verifiedChunks()));
   } finally {
     await fd.close();
   }
+}
+export async function readOutput(root: string, relative: string) {
+  return withOutput(root, relative, async (source) => {
+    const parts: Buffer[] = [];
+    for await (const part of source) parts.push(Buffer.from(part));
+    return Buffer.concat(parts);
+  });
 }
 export async function checkpoint(root: string) {
   await exact(root);
