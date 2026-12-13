@@ -20,6 +20,9 @@ const source = object(
     href: string,
     version: string,
     topicId: id,
+    location: string,
+    match: { type: "string", enum: ["exact", "semantic", "lexical"] },
+    start: integer,
   },
   ["id", "type", "title", "excerpt", "at", "href", "version"],
 );
@@ -28,6 +31,7 @@ const message = object({
   topicId: id,
   sequence: integer,
   role: string,
+  kind: string,
   authorName: string,
   text: string,
   replyToId: nullable(id),
@@ -38,6 +42,7 @@ export const settingsResponse = object({
   id,
   projectId: id,
   name: string,
+  avatar: string,
   mandate: string,
   plannerModel: nullable(string),
   workerModel: nullable(string),
@@ -45,6 +50,7 @@ export const settingsResponse = object({
   maxCalls: integer,
   dailyCalls: integer,
   autonomous: bool,
+  autoReview: bool,
   paused: bool,
   revision: integer,
 });
@@ -87,15 +93,30 @@ const work = object({
   target: nullable(target),
   destination: nullable(string),
   designUrl: nullable(string),
+  browserUrl: nullable(string),
   interactions: array(interaction),
   href: nullable(string),
   digest: nullable(string),
   sources: array(source),
   decision: nullable(string),
   reviewedAt: nullable(date),
+  reviews: array(
+    object({
+      id,
+      phase: string,
+      revision: integer,
+      outcome: string,
+      risk: string,
+      reason: string,
+      model: nullable(string),
+      createdAt: date,
+    }),
+  ),
 });
 const run = object({
   id,
+  lane: string,
+  updatedAt: date,
   topicId: id,
   messageId: id,
   initiativeId: id,
@@ -120,6 +141,12 @@ export const inboxResponse = object({
     sessions: bool,
     imageSessions: bool,
     alwaysOn: bool,
+    browser: bool,
+    separateChat: bool,
+    semanticRouting: bool,
+    autoReview: bool,
+    avatars: bool,
+    memory: bool,
     sessionTools: array(string),
     plannerModel: nullable(string),
     workerModel: nullable(string),
@@ -148,7 +175,30 @@ export const acceptanceResponse = object({
   runId: id,
   revision: integer,
 });
-export const searchResponse = object({ items: array(source) });
+export const memoryResponse = object({
+  id,
+  title: string,
+  text: string,
+  category: string,
+  pinned: bool,
+  sourceMessageId: nullable(id),
+  revision: integer,
+  createdAt: date,
+  updatedAt: date,
+});
+export const memoriesResponse = object({
+  items: array(memoryResponse),
+  next: nullable(id),
+});
+export const forgottenResponse = object({ id, forgotten: bool });
+export const searchResponse = object({
+  items: array(source),
+  traceId: id,
+  status: {
+    type: "string",
+    enum: ["ok", "no_match", "degraded", "unavailable"],
+  },
+});
 export const decisionResponse = object({ id, state: string });
 export const controlResponse = object({ id, status: string });
 export const scheduleReceipt = object({ id });

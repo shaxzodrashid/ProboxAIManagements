@@ -86,6 +86,13 @@ export async function libraryAccess(
     grants.has("projects.files.write");
   return {
     canExecute,
+    canCustomize:
+      member &&
+      !project.archivedAt &&
+      grants.has("projects.files.write") &&
+      (project.creatorId === actorId ||
+        grants.has("projects.update") ||
+        grants.has("projects.manage-all")),
     canManageSessions: canExecute && grants.has("sessions.manage"),
     canStartSession: canExecute && grants.has("sessions.create"),
     canReadSessions: member && grants.has("sessions.read"),

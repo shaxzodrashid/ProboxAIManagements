@@ -7,6 +7,7 @@ import { readPayload } from "./employee-model";
 import {
   ImageEditorRpc,
   ImageWorkspace,
+  imageReference,
   type ImageCall,
   type ImageTool,
   type ImageEvent,
@@ -19,7 +20,12 @@ type Message = { role: "assistant" | "user"; content: unknown };
 export interface ImageAssignment {
   workId: string;
   pinnedPaths: string[];
+  reference?: { path: string; sha256: string; workId: string };
   beforeRequest: (additional: boolean) => Promise<boolean>;
+  guidance?: (
+    acknowledged: string[],
+    exporting: boolean,
+  ) => Promise<{ id: string; text: string }[]>;
 }
 
 // The host owns provider authentication. Only selected, project-authorized
@@ -97,10 +103,49 @@ export async function composeImage(
   assignment: ImageAssignment,
   signal: AbortSignal,
   emit: ImageEvent,
+  prior?: Awaited<ReturnType<typeof imageReference>>,
 ) {
   const tools = await editor.prepare();
-  const messages: Message[] = [{ role: "user", content: prompt }];
+  const messages: Message[] = [
+    {
+      role: "user",
+      content: prior
+        ? [
+            {
+              type: "text",
+              text:
+                prompt +
+                "\nThe attached image is the previous verified " +
+                prior.width +
+                " × " +
+                prior.height +
+                " PNG. Use it as visual reference only. Preserve unaffected typography, layout, color and dimensions. Check the new preview against it.",
+            },
+            {
+              type: "image",
+              source: {
+                type: "base64",
+                media_type: "image/png",
+                data: prior.preview,
+              },
+            },
+          ]
+        : prompt,
+    },
+  ];
   const usage = { input_tokens: 0, output_tokens: 0 };
+  let pending: string[] = [];
+  function steer(changes: { id: string; text: string }[]) {
+    if (!changes.length) return;
+    editor.invalidatePreview();
+    pending.push(...changes.map((c) => c.id));
+    messages.push({
+      role: "user",
+      content:
+        "Owner corrections, oldest first. Apply these before export and inspect a fresh preview.\n" +
+        changes.map((c) => c.text).join("\n"),
+    });
+  }
   let additional = false,
     delay = 2000;
   await emit({ type: "turn.started", payload: {}, rawLine: "" });
@@ -109,6 +154,8 @@ export async function composeImage(
       signal.throwIfAborted();
       if (!(await assignment.beforeRequest(additional)))
         throw new Error("IMAGE_EDITOR_ACCESS_CHANGED");
+      if (!pending.length && assignment.guidance)
+        steer(await assignment.guidance([], false));
       additional = true;
       const response = await askClaude(model, tools, messages, signal);
       if (response.retry !== undefined) {
@@ -120,6 +167,18 @@ export async function composeImage(
       for (const field of ["input_tokens", "output_tokens"] as const) {
         const count = response.usage?.[field];
         if (Number.isSafeInteger(count) && count >= 0) usage[field] += count;
+      }
+      if (assignment.guidance) {
+        const changes = await assignment.guidance(
+          pending,
+          response.calls.some((c) => c.name === "export_png"),
+        );
+        pending = [];
+        if (changes.length) {
+          // Discard the entire superseded batch before executing any tool.
+          steer(changes);
+          continue;
+        }
       }
       editor.acknowledgePreview();
       messages.push({ role: "assistant", content: response.content });
@@ -242,6 +301,16 @@ export async function runImageSession(
     options.imageEditorActor
   )
     throw new Error("Invalid isolated Image Editor assignment");
+  let prior;
+  if (assignment.reference) {
+    if (
+      assignment.pinnedPaths.length !== 1 ||
+      assignment.pinnedPaths[0] !== assignment.reference.path ||
+      !(await authorize())
+    )
+      throw new Error("IMAGE_REFERENCE_INVALID");
+    prior = await imageReference(inputs, assignment.reference);
+  }
   const editor = await startImageEditor(
     worker,
     { cwd: options.cwd, inputs, sessionId: options.sessionId, authorize },
@@ -266,6 +335,7 @@ export async function runImageSession(
       assignment,
       signal,
       emit,
+      prior,
     );
   } finally {
     const code = await editor.finish();

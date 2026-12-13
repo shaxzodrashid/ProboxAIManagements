@@ -23,6 +23,7 @@ import { PrismaService } from "../src/prisma/prisma.service";
 import { JwtAuthGuard, PermissionsGuard } from "../src/auth/auth.guards";
 import { EmployeesController } from "../src/employees/employees.controller";
 import { EmployeesService } from "../src/employees/employees.service";
+import { ProjectsService } from "../src/projects/projects.service";
 import { EmployeeModel } from "../src/employees/employee-model";
 import { EmployeeWorker } from "../src/employees/employee-worker";
 import { SessionsService } from "../src/sessions/sessions.service";
@@ -33,6 +34,13 @@ import { LibraryStorage } from "../src/library/library-storage";
 import { employeeToolConfig, mediaFile } from "../src/employees/employee-tools";
 import { PluginWorker } from "../src/plugins/plugin-worker";
 import { topicContext } from "../src/employees/employee-runs";
+import { indexBatch, nearest, withHash } from "../src/employees/employee-index";
+import { encode, generation } from "../src/employees/employee-encoder";
+import { allowedSources } from "../src/employees/employee-sources";
+import { Prisma } from "@prisma/client";
+import { searchProject } from "../src/employees/employee-search";
+import { EmployeeQueue } from "../src/employees/employee-queue";
+import { recallMemories } from "../src/employees/employee-memory";
 import { browserProxyAllowed } from "../src/browser-sessions/browser-session.controller";
 const request = require("supertest");
 const url = process.env.EMPLOYEE_TEST_DATABASE_URL;
@@ -76,6 +84,13 @@ it("validates bounded, topologically ordered work; exposes only the employee gat
     browserProxyAllowed("POST", root + "/work/" + uuid() + "/decisions"),
   ).toBe(true);
   expect(browserProxyAllowed("DELETE", root + "/messages")).toBe(false);
+  expect(browserProxyAllowed("GET", root + "/avatar/" + "f".repeat(64))).toBe(
+    true,
+  );
+  expect(browserProxyAllowed("GET", root + "/avatar/other")).toBe(false);
+  expect(browserProxyAllowed("POST", root + "/avatar/" + "a".repeat(64))).toBe(
+    false,
+  );
 });
 integration("project employee HTTP, PostgreSQL and model gateway", () => {
   const db = new PrismaService({ datasourceUrl: url });
@@ -109,6 +124,38 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
   }> = [];
   let release: (() => void) | undefined, entered: (() => void) | undefined;
   let plan: unknown;
+  const routed = new Map<string, (context: any) => unknown>();
+  const decision = (
+    action: string,
+    target = "none",
+    extras: Record<string, unknown> = {},
+  ) => ({
+    action,
+    target,
+    language: "en",
+    confidence: 0.99,
+    deliverables: [],
+    ...extras,
+  });
+  const route = (
+    text: string,
+    action: string,
+    subject?: string,
+    extras: Record<string, unknown> = {},
+  ) => {
+    routed.set(text, (ctx) =>
+      decision(
+        action,
+        subject
+          ? (ctx.assignments.find((a: any) => a.brief === subject)?.target ??
+              "missing")
+          : "none",
+        extras,
+      ),
+    );
+  };
+  let reviewResponse: unknown;
+
   const starts: RunnerOptions[] = [];
   let simulateChild:
     | ((
@@ -179,6 +226,8 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       topicId: string;
       revision: number;
     };
+  const workBrief = (text: string, other: Record<string, unknown> = {}) =>
+    brief(text, { mode: "work", ...other });
   beforeAll(async () => {
     model = createServer(async (req, res) => {
       const chunks: Buffer[] = [];
@@ -195,9 +244,13 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         });
       }
       const value =
-        ctx.step === "plan"
-          ? (plan ?? { answer: "Acknowledged fixture." })
-          : { text: "Verified fixture output for " + ctx.instruction };
+        ctx.step === "route"
+          ? (routed.get(ctx.message)?.(ctx) ?? decision("assign"))
+          : ctx.step === "review"
+            ? reviewResponse
+            : ctx.step === "plan"
+              ? (plan ?? { answer: "Acknowledged fixture." })
+              : { text: "Verified fixture output for " + ctx.instruction };
       res.setHeader("Content-Type", "application/json");
       res.end(
         JSON.stringify({
@@ -394,7 +447,11 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         fixtureStep("question", "pricing", [], "Are existing quotes frozen?"),
       ],
     };
-    const dto = { requestId: uuid(), text: "Plan a synthetic pricing handoff" };
+    const dto = {
+      requestId: uuid(),
+      text: "Plan a synthetic pricing handoff",
+      mode: "work",
+    };
     const [a, b] = await Promise.all([
       api()
         .post(root + "/messages")
@@ -492,15 +549,725 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       .expect(404);
     expect((await api().get(root).set("x-peer", "1")).body.employee).toBeNull();
   });
+  it("answers status and chat while an execution request is still at the provider", async () => {
+    plan = { answer: "Unblocked" };
+    const r = await workBrief("hold at provider");
+    const started = new Promise<void>((ok) => {
+      entered = ok;
+    });
+    const inFlight = worker.one();
+    await started;
+    try {
+      const before = captures.length;
+      const progress = await brief("What are you working on?", {
+        mode: "status",
+        focusRunId: r.runId,
+      });
+      const answer = await db.employeeMessage.findFirstOrThrow({
+        where: { replyToId: progress.messageId, role: "employee" },
+      });
+      expect(answer.text).toContain("Working");
+      expect(answer.text).toContain("hold at provider");
+      expect(captures.length).toBe(before);
+      const beforePhoto = await db.employeeWork.findFirstOrThrow({
+        where: { runId: r.runId },
+      });
+      const current = (await api().get(root)).body.employee;
+      await api()
+        .put(root)
+        .send({
+          ...settings,
+          avatar: "mint",
+          expectedRevision: current.revision,
+        })
+        .expect(200);
+      expect(
+        await db.employeeWork.findUnique({ where: { id: beforePhoto.id } }),
+      ).toMatchObject({ state: "leased", fence: beforePhoto.fence });
+      const message = await brief("Explain what is left", {
+        mode: "chat",
+        replyToId: r.messageId,
+      });
+      expect(await worker.one()).toBe(true);
+      expect(captures.at(-1)).toMatchObject({
+        step: "chat",
+        capabilities: [],
+        currentWork: { items: [{ id: r.runId, status: "running" }] },
+      });
+      expect(
+        await db.employeeRun.findUnique({ where: { id: message.runId } }),
+      ).toMatchObject({ lane: "chat", status: "completed" });
+      expect(
+        await db.employeeRun.findUnique({ where: { id: r.runId } }),
+      ).toMatchObject({
+        lane: "work",
+        revision: 1,
+        status: "running",
+        calls: 1,
+      });
+      await api()
+        .post(root + "/messages")
+        .send({ requestId: uuid(), text: "Status?", focusRunId: uuid() })
+        .expect(404);
+      await api()
+        .post(root + "/messages")
+        .send({
+          requestId: uuid(),
+          text: "Change",
+          mode: "chat",
+          reviseRunId: r.runId,
+          expectedRevision: 1,
+        })
+        .expect(400);
+    } finally {
+      release!();
+      await inFlight;
+    }
+  });
+  it("projects only the signed-in sponsor's identity, serves a normalized private image and invalidates a replaced photo", async () => {
+    const projects = new ProjectsService(
+      db,
+      undefined!,
+      undefined!,
+      undefined!,
+    );
+    const get = async (id: string) =>
+      projects.get({ id, workspaceId, permissions: grants, roles: [] }, p);
+    const current = await api().get(root).expect(200);
+    expect(current.body.runtime.avatars).toBe(true);
+    const revision = current.body.employee.revision;
+    for (const avatar of [
+      "file:///bad",
+      "https://example.com/photo",
+      "data:image/png;base64,bm90YXBuZw==",
+      "photo:" + "1".repeat(64),
+    ]) {
+      await api()
+        .put(root)
+        .send({ ...settings, avatar, expectedRevision: revision })
+        .expect(400);
+    }
+    const png: Buffer = await require("sharp")({
+      create: { width: 36, height: 36, channels: 3, background: "#5935ae" },
+    })
+      .png()
+      .toBuffer();
+    const result = await api()
+      .put(root)
+      .send({
+        ...settings,
+        name: "Orbit",
+        avatar: "data:image/png;base64," + png.toString("base64"),
+        expectedRevision: revision,
+      })
+      .expect(200);
+    expect(result.body.avatar).toMatch(/^photo:[a-f0-9]{64}$/);
+    const path = root + "/avatar/" + result.body.avatar.slice(6);
+    const read = await api().get(path).expect(200);
+    expect(read.headers["content-type"]).toBe("image/png");
+    expect(read.headers["cache-control"]).toContain("no-store");
+    expect(read.body.subarray(1, 4).toString()).toBe("PNG");
+    await api().get(path).set("x-peer", "1").expect(404);
+    const mine = await get(owner);
+    expect(mine).toMatchObject({
+      employeeIdentity: { name: "Orbit", avatar: result.body.avatar },
+    });
+    expect(mine).not.toHaveProperty("employees");
+    expect(mine).not.toHaveProperty("libraryEntries");
+    expect((mine as any).employeeIdentity).not.toHaveProperty("mandate");
+    expect(await get(peer)).not.toHaveProperty("employeeIdentity");
+    await api()
+      .put(root)
+      .send({ ...settings, expectedRevision: revision + 1 })
+      .expect(200);
+    await api().get(path).expect(200);
+    await api()
+      .put(root)
+      .send({ ...settings, avatar: "initials", expectedRevision: revision + 2 })
+      .expect(200);
+    await api().get(path).expect(404);
+    expect(await db.employeePortrait.count()).toBe(0);
+  });
+  it("keeps separate claim capacity, including when work is saturated", async () => {
+    const previous = process.env.PROBOXAI_EMPLOYEE_CONCURRENCY;
+    process.env.PROBOXAI_EMPLOYEE_CONCURRENCY = "1";
+    const first = await workBrief("Queue isolation");
+    let resume!: () => void, enter!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      enter = resolve;
+    });
+    const hold = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const ids: string[] = [];
+    const queue = new EmployeeQueue(db, async (claim) => {
+      const w = await db.employeeWork.findUniqueOrThrow({
+        where: { id: claim.id },
+      });
+      ids.push(w.runId);
+      if (w.runId === first.runId) {
+        enter();
+        await hold;
+      }
+      return true;
+    });
+    const tick = queue.tick();
+    await entered;
+    try {
+      const second = await workBrief("Talk to me", { mode: "chat" });
+      await queue.tick();
+      expect(ids).toEqual([first.runId, second.runId]);
+    } finally {
+      resume();
+      await tick;
+      await queue.close();
+      await db.employeeWork.updateMany({
+        where: { runId: { in: ids } },
+        data: { state: "queued", leaseUntil: null },
+      });
+      await drain();
+      if (previous === undefined)
+        delete process.env.PROBOXAI_EMPLOYEE_CONCURRENCY;
+      else process.env.PROBOXAI_EMPLOYEE_CONCURRENCY = previous;
+    }
+  });
+  it("persists explicit private memory, corrects stale context and forgets indexed evidence", async () => {
+    const id = uuid(),
+      path = root + "/memories/" + id;
+    await api()
+      .get(root + "/memories?after=not-a-key")
+      .expect(400);
+    await api()
+      .get(root + "/memories?q=a&q=b")
+      .expect(400);
+    const source = await workBrief("House writing preference");
+    await drain();
+    const note = {
+      category: "preference",
+      title: "Voice",
+      text: "Use the o‘quvchi spelling",
+      pinned: true,
+      expectedRevision: 0,
+      sourceMessageId: source.messageId,
+    };
+    await api()
+      .put(path)
+      .send({ ...note, text: "password=unacceptable" })
+      .expect(400);
+    await api()
+      .put(path)
+      .send({ ...note, sourceMessageId: uuid() })
+      .expect(404);
+    await api().put(path).send(note).expect(200);
+    await api().put(path).send(note).expect(200);
+    await api()
+      .get(root + "/memories")
+      .set("x-peer", "1")
+      .expect(404);
+    expect(
+      (
+        await api()
+          .get(root + "/memories")
+          .expect(200)
+      ).body.items,
+    ).toHaveLength(1);
+    const chat = await workBrief("Write something short", { mode: "chat" });
+    await drain();
+    expect(captures.at(-1)).toMatchObject({
+      memories: [{ id, revision: 1, text: note.text }],
+    });
+    expect(
+      (
+        await api()
+          .get(root + "/search")
+          .query({ q: "oʻquvchi", type: "memory" })
+          .expect(200)
+      ).body.items[0].id,
+    ).toBe(id);
+    await api()
+      .put(path)
+      .send({ ...note, text: "Changed" })
+      .expect(409);
+    await api()
+      .put(path)
+      .send({ ...note, text: "Corrected", expectedRevision: 1 })
+      .expect(200);
+    expect(
+      (await api().get(root)).body.messages.find(
+        (m: any) => m.role === "employee" && m.replyToId === chat.messageId,
+      ).text,
+    ).toBe("Source unavailable");
+    await api()
+      .delete(path + "?expectedRevision=1")
+      .expect(409);
+    await api()
+      .delete(path + "?expectedRevision=2")
+      .expect(200);
+    expect(
+      (
+        await api()
+          .get(root + "/memories")
+          .expect(200)
+      ).body.items,
+    ).toEqual([]);
+  });
+  it("finds an old exact feature and typed IDs among thousands, never widening a wrong project", async () => {
+    const e = (await api().get(root)).body.employee;
+    const topic = await db.employeeTopic.create({
+      data: { employeeId: e.id, title: "Live steering" },
+    });
+    const noise = await db.employeeTopic.create({
+      data: { employeeId: e.id, title: "Other discussion" },
+    });
+    try {
+      const m = await db.employeeMessage.create({
+        data: {
+          topicId: topic.id,
+          authorName: "Owner",
+          role: "owner",
+          text: "Yo‘l-yo‘riq berish",
+          requestKey: uuid(),
+        },
+      });
+      await db.employeeMessage.createMany({
+        data: Array.from({ length: 2200 }, (_, i) => ({
+          topicId: noise.id,
+          authorName: "Owner",
+          role: "owner",
+          text: "Background task " + i,
+          requestKey: uuid(),
+        })),
+      });
+      const search = async (q: string) =>
+        (
+          await api()
+            .get(root + "/search")
+            .query({ q })
+            .expect(200)
+        ).body;
+      expect(
+        (await search("Give guidance while an agent runs")).items[0],
+      ).toMatchObject({ id: m.id, match: "exact" });
+      expect((await search("message:" + m.id.toUpperCase())).items[0].id).toBe(
+        m.id,
+      );
+      expect(
+        (
+          await search(
+            "https://example.com/projects/" + p + "/employee?message=" + m.id,
+          )
+        ).items[0].id,
+      ).toBe(m.id);
+      expect(
+        (await search("/projects/" + uuid() + "/employee?message=" + m.id))
+          .items,
+      ).toEqual([]);
+      expect((await search("task:" + m.id)).items).toEqual([]);
+      expect((await search("yo'l-yo'riq")).items[0].id).toBe(m.id);
+      expect((await search("unmatched_92c821")).status).toBe("no_match");
+    } finally {
+      await db.employeeTopic.deleteMany({
+        where: { id: { in: [topic.id, noise.id] } },
+      });
+    }
+  }, 45000);
+  it("groups dense chunks, excludes stale content before ranking and checks every page", async () => {
+    const e = await db.projectEmployee.findUniqueOrThrow({
+      where: { projectId_ownerId: { projectId: p, ownerId: owner } },
+    });
+    const topic = await db.employeeTopic.create({
+      data: { employeeId: e.id, title: "Search scale" },
+    });
+    const query = [1, ...Array(767).fill(0)];
+    try {
+      await db.employeeMessage.createMany({
+        data: Array.from({ length: 1050 }, (_, i) => ({
+          topicId: topic.id,
+          authorName: "Owner",
+          role: "owner",
+          text: "Distinct source " + i,
+          requestKey: uuid(),
+        })),
+      });
+      const rows = await allowedSources(
+        db,
+        e,
+        new Set(grants),
+        new Set(["message"]),
+      );
+      const scope = Prisma.sql`SELECT * FROM (${rows}) d WHERE d.parent=${topic.id}`;
+      const target = await db.employeeMessage.findFirstOrThrow({
+        where: { topicId: topic.id },
+        orderBy: { id: "desc" },
+      });
+      await db.$executeRaw(Prisma.sql`INSERT INTO "EmployeeSearchChunk"("employeeId","workspaceId","projectId",generation,type,"sourceId",version,ordinal,start,"end","contentHash",embedding)
+        SELECT ${e.id},${workspaceId},${p},${generation},d.type,d.id,d.revision,0,0,1,d.hash,
+          (CASE WHEN d.id=${target.id} THEN ARRAY[1,0] ELSE ARRAY[0,1] END)::real[]||array_fill(0::real,ARRAY[766])
+          FROM (${withHash(scope)}) d`);
+      const scores = await nearest(db, e, scope, query, 5);
+      expect(scores).toHaveLength(5);
+      expect(scores[0]).toMatchObject({ id: target.id, score: 1 });
+      await db.employeeMessage.update({
+        where: { id: target.id },
+        data: { text: "New version" },
+      });
+      expect((await nearest(db, e, scope, query, 5))[0]?.score).toBe(0);
+    } finally {
+      await db.employeeSearchChunk.deleteMany({ where: { employeeId: e.id } });
+      await db.employeeTopic.delete({ where: { id: topic.id } });
+    }
+  }, 60000);
+  (process.env.EMPLOYEE_TEST_E5_PYTHON && process.env.EMPLOYEE_TEST_E5_MODEL
+    ? it
+    : it.skip)(
+    "uses real offline E5 for a scoped canary, rolls back and degrades safely",
+    async () => {
+      const prior = process.env;
+      const token = uuid().replaceAll("-", "");
+      const address = createServer();
+      await new Promise<void>((ok) => address.listen(0, "127.0.0.1", ok));
+      const port = String((address.address() as AddressInfo).port);
+      await new Promise<void>((ok) => address.close(() => ok()));
+      // Exercise both sides of the gate. Neither synthetic bound is a rollout threshold.
+      process.env = {
+        ...prior,
+        PROBOXAI_SEARCH_MODE: "canary",
+        PROBOXAI_SEARCH_PROJECTS: p,
+        PROBOXAI_E5_PORT: port,
+        PROBOXAI_E5_TOKEN: token,
+        PROBOXAI_E5_MIN_SCORE: "0.00001",
+      };
+      const child = spawn(
+        process.env.EMPLOYEE_TEST_E5_PYTHON!,
+        [
+          "deploy/employee-search/worker.py",
+          "--model-dir",
+          process.env.EMPLOYEE_TEST_E5_MODEL!,
+        ],
+        {
+          stdio: ["ignore", "pipe", "inherit"],
+          windowsHide: true,
+          env: { ...process.env },
+        },
+      );
+      const e = (await api().get(root)).body.employee;
+      const id = uuid();
+      const scale = process.env.EMPLOYEE_SEARCH_SCALE === "1";
+      const distractors = Array.from({ length: scale ? 2047 : 2 }, uuid);
+      const ownerScope = { id: owner, workspaceId };
+      const query = {
+        q: "Narx taklifi qancha vaqtga amal qiladi?",
+        type: "memory",
+      };
+      const memory = {
+        category: "fact",
+        title: "Quote policy",
+        text: "Mijozga berilgan narx taklifi yetti kun amal qiladi.",
+        expectedRevision: 0,
+        pinned: false,
+      };
+      try {
+        await new Promise<void>((ok, fail) => {
+          child.once("error", fail);
+          child.once("exit", () => fail(new Error("Encoder failed")));
+          child.stdout.once("data", () => ok());
+        });
+        await api()
+          .put(root + "/memories/" + id)
+          .send(memory)
+          .expect(200);
+        await api()
+          .put(root + "/memories/" + distractors[0])
+          .send({
+            ...memory,
+            title: "Logo",
+            text: "The brand gallery contains artwork and posters.",
+          })
+          .expect(200);
+        await api()
+          .put(root + "/memories/" + distractors[1])
+          .send({
+            ...memory,
+            title: "Отдых",
+            text: "План отпусков команды на лето.",
+          })
+          .expect(200);
+        if (scale) {
+          const examples = [
+            "Illustrations for the spring catalog",
+            "Ish joyi uchun yangi stol va stul tanlash",
+            "Офисная техника и запасы бумаги",
+            "Запись на экскурсию по музею",
+            "Weekly product photography sessions",
+            "Maktabda chet tillarini o‘rganish",
+          ];
+          await db.employeeMemory.createMany({
+            data: distractors.slice(2).map((id, i) => ({
+              id,
+              employeeId: e.id,
+              category: "fact",
+              title: "Note " + i,
+              text:
+                examples[i % examples.length] +
+                " " +
+                Math.floor(i / examples.length),
+            })),
+          });
+        }
+        const indexingStart = Date.now();
+        for (let i = 0; i < (scale ? 120 : 12); i++)
+          if (!(await indexBatch(db, e.id))) break;
+        const indexingMs = Date.now() - indexingStart;
+        expect(await indexBatch(db, e.id)).toBe(0);
+        expect(
+          await db.employeeSearchChunk.count({
+            where: { employeeId: e.id, type: "memory", ordinal: 0 },
+          }),
+        ).toBe(distractors.length + 1);
+        expect(
+          await db.employeeSearchChunk.count({
+            where: { employeeId: e.id, sourceId: id },
+          }),
+        ).toBe(1);
+        const [encoded] = await encode("query", [query.q]);
+        const actorEmployee = await db.projectEmployee.findUniqueOrThrow({
+          where: { id: e.id },
+        });
+        const scores = await nearest(
+          db,
+          actorEmployee,
+          await allowedSources(
+            db,
+            actorEmployee,
+            new Set(grants),
+            new Set(["memory"]),
+          ),
+          encoded!.vector,
+          3,
+        );
+        expect(scores).toHaveLength(3);
+        expect(scores[0]?.id).toBe(id);
+        expect(scores[0]?.score).toBeGreaterThan(scores[1]!.score);
+        const result = await searchProject(db, ownerScope, p, query);
+        expect(result.status).toBe("ok");
+        expect(result.items[0]).toMatchObject({ id, match: "semantic" });
+        if (scale) {
+          const elapsed: number[] = [];
+          for (let i = 0; i < 20; i++) {
+            const started = Date.now();
+            const current = await searchProject(db, ownerScope, p, query);
+            elapsed.push(Date.now() - started);
+            expect(current.items[0]).toMatchObject({ id, match: "semantic" });
+          }
+          elapsed.sort((a, b) => a - b);
+          console.log(
+            "Offline E5 + PostgreSQL, synthetic workload",
+            JSON.stringify({
+              sources: distractors.length + 1,
+              indexingMs,
+              samples: elapsed.length,
+              p50Ms: elapsed[9],
+              p95Ms: elapsed[18],
+              maxMs: elapsed[19],
+            }),
+          );
+        }
+        process.env.PROBOXAI_E5_MIN_SCORE = "0.99999";
+        expect(
+          (await searchProject(db, ownerScope, p, query)).items[0]?.match,
+        ).toBe("lexical");
+        process.env.PROBOXAI_SEARCH_MODE = "shadow";
+        expect(
+          (await searchProject(db, ownerScope, p, query)).items[0]?.match,
+        ).toBe("lexical");
+        process.env.PROBOXAI_SEARCH_MODE = "canary";
+        await api()
+          .put(root + "/memories/" + id)
+          .send({ ...memory, expectedRevision: 1, text: "Replace the policy." })
+          .expect(200);
+        expect(
+          await db.employeeSearchChunk.count({ where: { sourceId: id } }),
+        ).toBe(0);
+        process.env.PROBOXAI_E5_TOKEN = uuid().replaceAll("-", "");
+        const fallback = await searchProject(db, ownerScope, p, {
+          q: "Replace the policy",
+          type: "memory",
+        });
+        expect(fallback).toMatchObject({
+          status: "degraded",
+          items: [{ id, match: "lexical" }],
+        });
+        process.env.PROBOXAI_SEARCH_MODE = "lexical";
+        expect((await searchProject(db, ownerScope, p, query)).status).not.toBe(
+          "degraded",
+        );
+      } finally {
+        child.kill();
+        process.env = prior;
+        await db.employeeMemory.deleteMany({
+          where: { id: { in: [id, ...distractors] } },
+        });
+        await db.employeeSearchChunk.deleteMany({
+          where: { employeeId: e.id },
+        });
+      }
+    },
+    process.env.EMPLOYEE_SEARCH_SCALE === "1" ? 900000 : 180000,
+  );
+  it("admits explicit memory commands once without keeping a second copy or dispatching a model", async () => {
+    const content = "Use the violet Juniper style guide for demos.";
+    const dto = { requestId: uuid(), text: "/remember " + content };
+    const before = captures.length;
+    const a = await brief(dto.text, dto);
+    const b = await brief(dto.text, dto);
+    expect(a).toEqual(b);
+    expect(captures.length).toBe(before);
+    expect(
+      await db.employeeMessage.count({
+        where: { text: { contains: "Juniper" } },
+      }),
+    ).toBe(0);
+    const notes = (await api().get(root + "/memories")).body.items;
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toMatchObject({
+      revision: 1,
+      text: content,
+      sourceMessageId: a.messageId,
+      category: "fact",
+    });
+    await workBrief("Explain the Juniper style guide", { mode: "chat" });
+    await drain();
+    expect(captures.at(-1)).toMatchObject({ memories: [{ text: content }] });
+    await api()
+      .delete(root + "/memories/" + notes[0].id + "?expectedRevision=1")
+      .expect(200);
+    await brief(dto.text, dto);
+    expect((await api().get(root + "/memories")).body.items).toEqual([]);
+    await api()
+      .post(root + "/messages")
+      .send({ requestId: uuid(), text: "Remember: password=secret-value" })
+      .expect(400);
+  });
+  it("prioritizes the strongest older memory before limiting context and ignores empty or filler queries", async () => {
+    const employee = await db.projectEmployee.findUniqueOrThrow({
+      where: { projectId_ownerId: { projectId: p, ownerId: owner } },
+    });
+    const ids = Array.from({ length: 111 }, uuid);
+    try {
+      await db.employeeMemory.createMany({
+        data: ids.map((id, i) => ({
+          id,
+          employeeId: employee.id,
+          category: "fact",
+          title: i === 0 ? "Juniper" : "Fact " + i,
+          text:
+            i === 0 ? "The actual brand rule" : "The Juniper reference " + i,
+          updatedAt: new Date(Date.now() - 1000000 + i * 1000),
+        })),
+      });
+      expect(
+        (await recallMemories(db, employee, "What is the Juniper policy?"))[0]
+          ?.id,
+      ).toBe(ids[0]);
+      expect(await recallMemories(db, employee, "What is the ...?")).toEqual(
+        [],
+      );
+    } finally {
+      await db.employeeMemory.deleteMany({ where: { id: { in: ids } } });
+    }
+  });
+  it("clarifies ambiguous edits without mutating either job, then accepts a reply on an older active job", async () => {
+    const first = await workBrief("Prepare a spring campaign");
+    const second = await workBrief("Prepare a winter campaign");
+    await db.employeeRun.update({
+      where: { id: first.runId },
+      data: { createdAt: new Date("2025-05-05") },
+    });
+    const correction =
+      "Please use Uzbek for the headline and keep the product name in English.";
+    route(correction, "clarify");
+    const ambiguous = await brief(correction);
+    await worker.one();
+    const expected = [first.runId, second.runId];
+    expect(
+      await db.employeeRun.count({
+        where: { id: { in: expected }, status: "queued", revision: 1 },
+      }),
+    ).toBe(2);
+    expect(
+      await db.employeeMessage.findFirst({
+        where: { replyToId: ambiguous.messageId, role: "employee" },
+      }),
+    ).toMatchObject({ text: expect.stringContaining("Which assignment") });
+    expect(
+      await db.employeeWork.count({
+        where: { runId: ambiguous.runId, kind: { not: "route" } },
+      }),
+    ).toBe(0);
+    route(correction, "revise", "Prepare a spring campaign");
+    const receipt = await brief(correction, { replyToId: first.messageId });
+    await worker.one();
+    const reply = await db.employeeRun.findUniqueOrThrow({
+      where: { id: receipt.runId },
+    });
+    expect(reply.revision).toBe(2);
+    expect(reply.topicId).toBe(first.topicId);
+    expect(
+      await db.employeeRun.findUnique({ where: { id: second.runId } }),
+    ).toMatchObject({ status: "queued", revision: 1 });
+    plan = { answer: "Revised" };
+    await drain();
+  });
+  it("replans a revised brief without letting a side question direct the worker", async () => {
+    plan = { steps: [fixtureStep("analysis", "old")] };
+    const job = await workBrief("Prepare a product introduction");
+    await worker.one();
+    route(
+      "Should we cancel the launch?",
+      "chat",
+      "Prepare a product introduction",
+    );
+    await brief("Should we cancel the launch?", { replyToId: job.messageId });
+    await worker.one();
+    await worker.one();
+    plan = { answer: "New draft" };
+    route(
+      "Use a short headline instead",
+      "revise",
+      "Prepare a product introduction",
+    );
+    const revised = await brief("Use a short headline instead");
+    await drain();
+    expect(
+      (await db.employeeRun.findUniqueOrThrow({ where: { id: revised.runId } }))
+        .revision,
+    ).toBe(2);
+    const context = captures.at(-1)!;
+    expect(context.message).toContain("headline");
+    expect(
+      context.topic.some((m) => m.text === "Should we cancel the launch?"),
+    ).toBe(false);
+    expect(context.topic.some((m) => m.id === job.messageId)).toBe(true);
+    expect(
+      await db.employeeWork.count({
+        where: { runId: job.runId, key: "old", state: "superseded" },
+      }),
+    ).toBe(1);
+    expect(
+      await db.employeeWork.count({
+        where: { runId: revised.runId, key: "old" },
+      }),
+    ).toBe(0);
+  });
   it("uses the exact old reply, starts an unrelated topic lean, and pins an anchor in a long conversation", async () => {
     plan = { answer: "Source-aware response." };
-    const a = await brief("Midnight release note");
+    const a = await workBrief("Midnight release note");
     await drain();
     await db.employeeMessage.update({
       where: { id: a.messageId },
       data: { createdAt: new Date("2024-01-01") },
     });
-    const independent = await brief("Prepare a new design review");
+    const independent = await workBrief("Prepare a new design review");
     await drain();
     expect(independent.topicId).not.toBe(a.topicId);
     expect(captures.at(-1)?.topic.some((x) => x.id === a.messageId)).toBe(
@@ -516,6 +1283,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       })),
     });
     const reply = await brief("What did we decide?", {
+      mode: "chat",
       replyToId: a.messageId,
     });
     expect(reply.topicId).toBe(a.topicId);
@@ -533,7 +1301,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
   });
   it("fences late provider results on pause and recovers after the owner resumes", async () => {
     plan = { answer: "A single fenced answer." };
-    const r = await brief("hold at provider");
+    const r = await workBrief("hold at provider");
     const started = new Promise<void>((ok) => {
       entered = ok;
     });
@@ -548,7 +1316,11 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     await inFlight;
     expect(
       await db.employeeMessage.count({
-        where: { replyToId: r.messageId, role: "employee" },
+        where: {
+          replyToId: r.messageId,
+          role: "employee",
+          NOT: { requestKey: { endsWith: ":ack" } },
+        },
       }),
     ).toBe(0);
     await api()
@@ -558,7 +1330,11 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     await drain();
     expect(
       await db.employeeMessage.count({
-        where: { replyToId: r.messageId, role: "employee" },
+        where: {
+          replyToId: r.messageId,
+          role: "employee",
+          NOT: { requestKey: { endsWith: ":ack" } },
+        },
       }),
     ).toBe(1);
   });
@@ -570,12 +1346,12 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         fixtureStep("draft", "contract", ["rule"]),
       ],
     };
-    const first = await brief("Plan draft and a pricing decision");
+    const first = await workBrief("Plan draft and a pricing decision");
     await drain();
     const design = await db.employeeWork.findFirstOrThrow({
       where: { runId: first.runId, key: "design" },
     });
-    const second = await brief("Confirmed quotes never change", {
+    const second = await workBrief("Confirmed quotes never change", {
       reviseRunId: first.runId,
       expectedRevision: 1,
       impactKeys: ["rule"],
@@ -609,11 +1385,14 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       where: { role: "decision" },
     });
     await db.$executeRaw`UPDATE "EmployeeMessage" SET "createdAt"=(((clock_timestamp() AT TIME ZONE 'Asia/Tashkent')::date-1+time '22:00') AT TIME ZONE 'Asia/Tashkent') WHERE id=${old.id}`;
-    const recall = await brief("What did we decide last night?", {
+    const phrase = "What did we decide last night?";
+    route(phrase, "lookup", undefined, { query: "decisions" });
+    const recall = await brief(phrase, {
       timezone: "Asia/Tashkent",
     });
+    await worker.one();
     const search = await db.employeeWork.findFirstOrThrow({
-      where: { runId: recall.runId, key: "recall" },
+      where: { runId: recall.runId, key: "_chat" },
     });
     await db.employeeWork.update({
       where: { id: search.id },
@@ -632,8 +1411,27 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       where: { id: search.id },
     });
     expect(newest.fence).toBe(7);
+    const write =
+      "Save a private Space draft about what we decided last night.";
+    route(write, "assign", undefined, { deliverables: ["draft"] });
+    plan = {
+      steps: [
+        fixtureStep("search", "prior", [], phrase),
+        fixtureStep("draft", "recap", ["prior"]),
+      ],
+    };
+    const follow = await brief(write, { timezone: "Asia/Tashkent" });
+    await drain();
+    const draft = await db.employeeWork.findFirstOrThrow({
+      where: { runId: follow.runId, kind: "draft" },
+    });
+    expect(draft.state).toBe("done");
+    expect(draft.artifactId).toBeTruthy();
+    expect(draft.sourceRefs).toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: old.id })]),
+    );
     await db.employeeMessage.delete({ where: { id: old.id } });
-    const view = (await api().get(root)).body;
+    const view = (await api().get(root + "/messages/" + recall.messageId)).body;
     expect(view.runs.find((r: any) => r.id === recall.runId).status).toBe(
       "stale",
     );
@@ -739,6 +1537,522 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     expect(other.body.unchanged).toBeUndefined();
     expect(other.body.messages).toEqual([]);
   });
+  it("acknowledges exactly once before releasing a new assignment and reads the same receipt after a restart", async () => {
+    const text = "Could you whip up a poster?",
+      requestId = uuid();
+    route(text, "assign", undefined, {
+      understanding: "I’ll prepare the requested poster.",
+      deliverables: ["image"],
+    });
+    const accepted = await brief(text, { requestId });
+    expect(
+      await db.employeeWork.count({
+        where: { runId: accepted.runId, kind: "plan" },
+      }),
+    ).toBe(0);
+    expect(await worker.one()).toBe(true);
+    const inbox = (await api().get(root).expect(200)).body;
+    const messages = inbox.messages.filter(
+      (m: any) => m.replyToId === accepted.messageId,
+    );
+    expect(messages).toMatchObject([
+      {
+        kind: "acknowledgement",
+        text: expect.stringContaining("requested poster"),
+      },
+    ]);
+    expect(inbox.runs.find((r: any) => r.id === accepted.runId)).toMatchObject({
+      lane: "work",
+      work: [{ kind: "plan", state: "queued", attempts: 0 }],
+    });
+    expect(await brief(text, { requestId })).toEqual(accepted);
+    plan = { answer: "Here is a concept, pretending that a file exists." };
+    const restarted = new EmployeeWorker(
+      db,
+      app.get(EmployeeModel),
+      app.get(SessionsService),
+    );
+    await restarted.one();
+    await restarted.one();
+    expect(
+      await db.employeeRun.findUnique({ where: { id: accepted.runId } }),
+    ).toMatchObject({ status: "blocked" });
+    expect(
+      await db.employeeMessage.count({
+        where: {
+          replyToId: accepted.messageId,
+          requestKey: { endsWith: ":ack" },
+        },
+      }),
+    ).toBe(1);
+    expect(
+      await db.employeeMessage.count({
+        where: {
+          replyToId: accepted.messageId,
+          text: { contains: "pretending" },
+        },
+      }),
+    ).toBe(0);
+    await api()
+      .post(root + "/runs/" + accepted.runId + "/control")
+      .send({ action: "cancel", expectedRevision: 1 })
+      .expect(201);
+  });
+  it("routes immediate messages in owner order, keeps a different assignment intact and never cancels on a hypothetical", async () => {
+    const a = "Prepare the Aurora slogan",
+      b = "Calculate the monthly totals",
+      correction = "Кстати, заголовок на узбекском сделай";
+    route(a, "assign");
+    route(b, "assign");
+    route(correction, "revise", a, { language: "ru" });
+    const first = await brief(a),
+      second = await brief(b),
+      key = uuid(),
+      edit = await brief(correction, { requestId: key });
+    const consumer = new EmployeeQueue(db, () => Promise.resolve(false));
+    const claims = await Promise.all([
+      consumer["claim"](3, "route"),
+      consumer["claim"](3, "route"),
+    ]);
+    expect(claims.flat()).toHaveLength(1);
+    await db.employeeWork.update({
+      where: { id: claims.flat()[0]!.id },
+      data: { leaseUntil: new Date(0) },
+    });
+    for (let i = 0; i < 3; i++) expect(await worker.one()).toBe(true);
+    expect(
+      await db.employeeRun.findUnique({ where: { id: first.runId } }),
+    ).toMatchObject({ status: "superseded" });
+    expect(
+      await db.employeeRun.findUnique({ where: { id: edit.runId } }),
+    ).toMatchObject({ revision: 2, topicId: first.topicId, status: "queued" });
+    expect(await brief(correction, { requestId: key })).toEqual(edit);
+    expect(
+      await db.employeeRun.findUnique({ where: { id: second.runId } }),
+    ).toMatchObject({ revision: 1, status: "queued" });
+    const question = "What would happen if we cancelled the totals?";
+    route(question, "chat", b);
+    await brief(question);
+    await worker.one();
+    await worker.one();
+    expect(
+      await db.employeeRun.findUnique({ where: { id: second.runId } }),
+    ).toMatchObject({ status: "queued" });
+    const status = "Hisobot tayyormi?";
+    route(status, "status", b, { language: "uz" });
+    const report = await brief(status);
+    await worker.one();
+    const reply = await db.employeeMessage.findFirstOrThrow({
+      where: { replyToId: report.messageId },
+    });
+    expect(reply.text).toContain("Navbatda");
+    expect(reply.text).toContain(b);
+    expect(reply.text).not.toContain(a);
+    const stop = "Cancel only the monthly totals";
+    route(stop, "cancel", b);
+    await brief(stop);
+    await worker.one();
+    expect(
+      await db.employeeRun.findUnique({ where: { id: second.runId } }),
+    ).toMatchObject({ status: "cancelled" });
+    plan = { answer: "A revised slogan" };
+    await drain();
+    expect(
+      await db.employeeRun.findUnique({ where: { id: edit.runId } }),
+    ).toMatchObject({ status: "completed" });
+    await consumer.close();
+  });
+  it("preserves an ambiguous correction until the owner chooses the assignment by number", async () => {
+    const spring = await workBrief("Spring product launch");
+    const summer = await workBrief("Summer product launch");
+    const correction = "Shorten the launch headline";
+    route(correction, "clarify");
+    const ambiguous = await brief(correction);
+    await worker.one();
+    const prompt = await db.employeeMessage.findFirstOrThrow({
+      where: { replyToId: ambiguous.messageId },
+    });
+    expect(prompt.text).toContain("1. Summer product launch");
+    routed.set("The first one", (ctx) =>
+      decision("revise", ctx.pendingChange.options[0], {
+        resolvesChange: true,
+      }),
+    );
+    const choice = await brief("The first one", { replyToId: prompt.id });
+    await worker.one();
+    expect(
+      await db.employeeRun.findUnique({ where: { id: summer.runId } }),
+    ).toMatchObject({ status: "superseded" });
+    expect(
+      await db.employeeRun.findUnique({ where: { id: spring.runId } }),
+    ).toMatchObject({ status: "queued" });
+    const revised = await db.employeeRun.findUniqueOrThrow({
+      where: { id: choice.runId },
+    });
+    expect(revised).toMatchObject({ topicId: summer.topicId, revision: 2 });
+    plan = { answer: "New slogan" };
+    await drain();
+    const capture = captures.find(
+      (c: any) => c.message === "The first one" && c.step === "plan",
+    );
+    expect(capture?.topic.map((m) => m.text)).toEqual(
+      expect.arrayContaining(["Summer product launch", correction]),
+    );
+  });
+  it("pins the immediately preceding read-only reply as evidence for a requested follow-on draft", async () => {
+    const chat = await brief("Suggest a title for a study group", {
+      mode: "chat",
+    });
+    await drain();
+    const reply = await db.employeeMessage.findFirstOrThrow({
+      where: { replyToId: chat.messageId },
+    });
+    const ask = "Save that as a private article";
+    route(ask, "assign", undefined, {
+      useLastReply: true,
+      deliverables: ["draft"],
+    });
+    const job = await brief(ask);
+    plan = { steps: [fixtureStep("draft", "group")] };
+    await drain();
+    expect(
+      await db.employeeMessage.findUnique({ where: { id: job.messageId } }),
+    ).toMatchObject({ topicId: chat.topicId, replyToId: reply.id });
+    expect(captures.at(-1)?.topic.map((m) => m.id)).toContain(reply.id);
+    expect(
+      await db.employeeRun.findUnique({ where: { id: job.runId } }),
+    ).toMatchObject({ status: "completed" });
+  });
+  it("rejects a late model cancellation after an explicit change to the selected assignment", async () => {
+    const job = await workBrief("Identify event venues");
+    const model = app.get(EmployeeModel);
+    const latest = await brief("Stop the venue work", {
+      replyToId: job.messageId,
+    });
+    const hook = jest
+      .spyOn(model, "decide")
+      .mockImplementationOnce(async (_provider, ctx) => {
+        await workBrief("Include indoor venues", {
+          reviseRunId: job.runId,
+          expectedRevision: 1,
+        });
+        return {
+          value: {
+            action: "cancel",
+            target: ctx.focus!,
+            language: "en",
+            confidence: 1,
+            deliverables: [],
+          },
+          inputTokens: null,
+          outputTokens: null,
+        };
+      });
+    try {
+      await worker.one();
+      const rows = await db.employeeRun.findMany({
+        where: { topicId: job.topicId, lane: "work" },
+        orderBy: { revision: "asc" },
+      });
+      expect(rows.map((r) => r.status)).toEqual(["superseded", "queued"]);
+      expect(
+        await db.employeeMessage.findFirst({
+          where: { replyToId: latest.messageId },
+        }),
+      ).toMatchObject({ text: expect.stringContaining("Which assignment") });
+    } finally {
+      hook.mockRestore();
+    }
+    plan = { answer: "Indoor venues" };
+    await drain();
+  });
+  it("opens with the missing question, then uses the owner's normal reply to finish one draft and safely revise it in place", async () => {
+    const text = "Save my launch announcement in Spaces";
+    route(text, "assign", undefined, {
+      question: "Which date should I announce?",
+      deliverables: ["draft"],
+    });
+    const job = await brief(text);
+    const start = captures.length;
+    await drain();
+    expect(captures.length - start).toBe(1);
+    const question = await db.employeeMessage.findFirstOrThrow({
+      where: { replyToId: job.messageId },
+    });
+    expect(question.text).toBe("Which date should I announce?");
+    expect(
+      await db.employeeRun.findUnique({ where: { id: job.runId } }),
+    ).toMatchObject({ status: "waiting" });
+    route("Next Monday", "answer", text);
+    await brief("Next Monday", { replyToId: question.id });
+    plan = {
+      steps: [fixtureStep("draft", "launch", [], "Announce the launch date")],
+    };
+    await drain();
+    const planning = captures.slice(start).find((c: any) => c.step === "plan");
+    expect(planning).toMatchObject({
+      dependencies: [{ kind: "question", result: "Next Monday" }],
+    });
+    const draft = await db.employeeWork.findFirstOrThrow({
+      where: { runId: job.runId, kind: "draft" },
+    });
+    expect(draft).toMatchObject({ state: "done" });
+    expect(draft.artifactId).toBeTruthy();
+    const change = "A little punchier, please.";
+    route(change, "revise", text, {
+      stepKey: "launch",
+      deliverables: ["draft"],
+    });
+    const next = await brief(change, { replyToId: job.messageId });
+    await drain();
+    const updated = await db.employeeWork.findFirstOrThrow({
+      where: { runId: next.runId, kind: "draft" },
+    });
+    expect(updated).toMatchObject({
+      state: "done",
+      artifactId: draft.artifactId,
+      replacesWorkId: draft.id,
+    });
+    expect(captures.at(-1)).toMatchObject({
+      previousDraft: { id: draft.artifactId, text: draft.result },
+    });
+    const space = await db.articleDraftSpace.findFirstOrThrow({
+      where: { ownerId: owner, projectId: p },
+    });
+    const forest = space.forest as any;
+    const versions = forest.articles.filter(
+      (a: any) => a.id === draft.artifactId,
+    );
+    expect(versions).toHaveLength(1);
+    expect(versions[0].text).toBe(updated.result);
+    // An owner edit to this very article, not an unrelated forest change,
+    // invalidates the employee's previous receipt before the next write.
+    versions[0].text = "Human replacement";
+    await db.articleDraftSpace.update({
+      where: { projectId_ownerId: { projectId: p, ownerId: owner } },
+      data: { forest },
+    });
+    const stale = await workBrief("Try changing only the wording", {
+      reviseRunId: next.runId,
+      expectedRevision: 2,
+      impactKeys: ["launch"],
+    });
+    await drain();
+    expect(
+      await db.employeeWork.findFirst({
+        where: { runId: stale.runId, kind: "draft" },
+      }),
+    ).toMatchObject({ state: "blocked", result: "SOURCE_CHANGED" });
+    expect(
+      (
+        await db.articleDraftSpace.findFirstOrThrow({
+          where: { ownerId: owner, projectId: p },
+        })
+      ).forest,
+    ).toEqual(forest);
+    await api()
+      .post(root + "/runs/" + stale.runId + "/control")
+      .send({ action: "cancel", expectedRevision: 3 })
+      .expect(201);
+  });
+  it("continues a question-only plan after a decision and avoids an extra writer on a linear plan", async () => {
+    plan = {
+      steps: [fixtureStep("question", "clarify", [], "Which location?")],
+    };
+    const job = await workBrief("Write a private note about the opening");
+    await drain();
+    const q = await db.employeeWork.findFirstOrThrow({
+      where: { runId: job.runId, kind: "question" },
+    });
+    plan = {
+      steps: [
+        fixtureStep("analysis", "clarify"),
+        fixtureStep("analysis", "note", ["clarify"]),
+      ],
+    };
+    await api()
+      .post(root + "/work/" + q.id + "/decisions")
+      .send({
+        decision: "answer",
+        answer: "Bukhara",
+        expectedRevision: 1,
+        expectedFence: q.fence,
+      })
+      .expect(201);
+    await drain();
+    const run = await db.employeeRun.findUniqueOrThrow({
+      where: { id: job.runId },
+      include: { work: true },
+    });
+    expect(run).toMatchObject({ status: "completed", calls: 4 });
+    expect(run.work.filter((w) => w.kind === "summary")).toHaveLength(0);
+    expect(run.work.find((w) => w.key === "note")?.dependencies).toEqual([
+      "clarify",
+      "clarify_2",
+    ]);
+    expect(
+      await db.employeeMessage.count({
+        where: {
+          replyToId: job.messageId,
+          requestKey: { contains: ":result:" },
+        },
+      }),
+    ).toBe(1);
+  });
+  it("reviews the precise task independently, records reasons and puts uncertain or unavailable reviews in front of the sponsor", async () => {
+    const current = (await api().get(root)).body.employee;
+    await api()
+      .put(root)
+      .send({
+        ...settings,
+        expectedRevision: current.revision,
+        autoReview: true,
+        autonomous: true,
+      })
+      .expect(400);
+    const saved = (
+      await api()
+        .put(root)
+        .send({
+          ...settings,
+          expectedRevision: current.revision,
+          autoReview: true,
+        })
+        .expect(200)
+    ).body;
+    expect(saved).toMatchObject({ autoReview: true, autonomous: false });
+    try {
+      const allow = {
+        outcome: "allow",
+        reason: "authorized",
+        authorization: "explicit",
+        risk: "low",
+      };
+      for (const [value, outcome, state] of [
+        [allow, "allow", "done"],
+        [{ ...allow, risk: "high" }, "ask", "review"],
+        [
+          { ...allow, outcome: "deny", reason: "privacy", risk: "high" },
+          "deny",
+          "denied",
+        ],
+        [{ outcome: "allow" }, "ask", "review"],
+      ] as const) {
+        reviewResponse = value;
+        plan = {
+          steps: [
+            fixtureStep("task", "release_check", [], "Check launch copy"),
+          ],
+        };
+        const before = await db.task.count({
+          where: { employeeAuthorId: current.id },
+        });
+        const job = await workBrief(
+          "Create a project board task to check launch copy",
+        );
+        await drain();
+        const step = await db.employeeWork.findFirstOrThrow({
+          where: { runId: job.runId, kind: "task" },
+          include: { reviews: true },
+        });
+        expect(step.state).toBe(state);
+        expect(step.reviews).toMatchObject([
+          { outcome, phase: "task", digest: step.digest },
+        ]);
+        expect(captures.at(-1)).toMatchObject({
+          step: "review",
+          phase: "task",
+          action: {
+            title: step.title,
+            body: step.result,
+            destination: step.target,
+          },
+        });
+        expect(
+          await db.task.count({ where: { employeeAuthorId: current.id } }),
+        ).toBe(before + (outcome === "allow" ? 1 : 0));
+        const record = (await api().get(root)).body.runs.find(
+          (r: any) => r.id === job.runId,
+        );
+        expect(
+          record.work.find((w: any) => w.id === step.id).reviews[0].outcome,
+        ).toBe(outcome);
+        if (outcome === "allow")
+          expect(step).toMatchObject({
+            decision: "auto_review",
+            reviewerId: current.id,
+          });
+        else
+          await api()
+            .post(root + "/runs/" + job.runId + "/control")
+            .send({ action: "cancel", expectedRevision: 1 })
+            .expect(201);
+      }
+    } finally {
+      await api()
+        .put(root)
+        .send({
+          ...settings,
+          expectedRevision: saved.revision,
+          autoReview: false,
+        })
+        .expect(200);
+    }
+  });
+  it("fences an auto-review response when the sponsor switches back to manual approval mid-review", async () => {
+    const current = (await api().get(root)).body.employee;
+    const enabled = (
+      await api()
+        .put(root)
+        .send({
+          ...settings,
+          autoReview: true,
+          expectedRevision: current.revision,
+        })
+        .expect(200)
+    ).body;
+    const before = await db.task.count({
+      where: { employeeAuthorId: current.id },
+    });
+    plan = { steps: [fixtureStep("task", "paused_review")] };
+    const job = await workBrief("Create a board task to check the timeline");
+    const hook = jest
+      .spyOn(app.get(EmployeeModel), "review")
+      .mockImplementationOnce(async () => {
+        await api()
+          .put(root)
+          .send({
+            ...settings,
+            autoReview: false,
+            expectedRevision: enabled.revision,
+          })
+          .expect(200);
+        return { outcome: "allow", risk: "low", reason: "authorized" };
+      });
+    try {
+      await drain();
+      const work = await db.employeeWork.findFirstOrThrow({
+        where: { runId: job.runId, kind: "task" },
+        include: { reviews: true },
+      });
+      expect(work).toMatchObject({
+        state: "review",
+        decision: null,
+        artifactId: null,
+        reviews: [],
+      });
+      expect(hook).toHaveBeenCalledTimes(1);
+      expect(
+        await db.task.count({ where: { employeeAuthorId: current.id } }),
+      ).toBe(before);
+    } finally {
+      hook.mockRestore();
+      await api()
+        .post(root + "/runs/" + job.runId + "/control")
+        .send({ action: "cancel", expectedRevision: 1 })
+        .expect(201);
+    }
+  });
   it("keeps running across legacy employee and installation ceilings", async () => {
     plan = { answer: "Delivery is independent of call counters." };
     const current = (await api().get(root).expect(200)).body.employee;
@@ -752,7 +2066,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     });
     process.env.PROBOXAI_EMPLOYEE_WORKSPACE_DAILY_CALLS = "1";
     try {
-      const item = await brief("Cross legacy quotas");
+      const item = await workBrief("Cross legacy quotas");
       await db.employeeRun.update({
         where: { id: item.runId },
         data: { calls: 100, limit: 1 },
@@ -783,7 +2097,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         fixtureStep("draft", "forbidden"),
       ],
     };
-    const input = await brief("Bounded fan-out fixture");
+    const input = await workBrief("Bounded fan-out fixture");
     await drain();
     const work = await db.employeeWork.findMany({
       where: { runId: input.runId },
@@ -818,7 +2132,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     plan = {
       steps: [{ ...fixtureStep("design_review", "screen"), target: { url } }],
     };
-    const refused = await brief("Review a design without a supplied link");
+    const refused = await workBrief("Review a design without a supplied link");
     await drain();
     expect(
       (
@@ -827,7 +2141,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         })
       ).result,
     ).toBe("OWNER_DESIGN_LINK_REQUIRED");
-    const allowed = await brief("Review this exact frame " + url);
+    const allowed = await workBrief("Review this exact frame " + url);
     await drain();
     const gate = await db.employeeWork.findFirstOrThrow({
       where: { runId: allowed.runId, kind: "design_review" },
@@ -962,7 +2276,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           throw err;
         }
       });
-    const submission = await brief("Coordinate both managed reviews.");
+    const submission = await workBrief("Coordinate both managed reviews.");
     await drain();
     const steps = await db.employeeWork.findMany({
       where: { runId: submission.runId, kind: "session" },
@@ -1039,9 +2353,166 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       ).status,
     ).toBe("completed");
   });
+  it("disambiguates files by path and rechecks file access after embedding", async () => {
+    const role = await db.role.findFirstOrThrow({
+      where: { workspaceId, key: "employee-test" },
+    });
+    const parents = await db.libraryEntry.findMany({
+      where: { projectId: p, kind: "job" },
+      take: 2,
+    });
+    const files = await Promise.all(
+      parents.map((parent) =>
+        db.libraryEntry.create({
+          data: {
+            projectId: p,
+            kind: "file",
+            parentId: parent.id,
+            ancestors: [p, parent.id],
+            name: "brand.pdf",
+            nameKey: "brand.pdf",
+            ownerId: owner,
+          },
+        }),
+      ),
+    );
+    const prior = process.env;
+    const grant = { roleId: role.id, permissionKey: "projects.files.read" };
+    const query = { q: "brand", type: "file" };
+    const search = async () =>
+      (
+        await api()
+          .get(root + "/search")
+          .query(query)
+          .expect(200)
+      ).body;
+    const transport = jest.spyOn(global, "fetch");
+    try {
+      const first = await search();
+      expect(first.items).toHaveLength(2);
+      expect(new Set(first.items.map((s: any) => s.location))).toEqual(
+        new Set(parents.map((dir) => "Marketing / " + dir.name)),
+      );
+      process.env = {
+        ...prior,
+        PROBOXAI_SEARCH_MODE: "canary",
+        PROBOXAI_E5_TOKEN: "a".repeat(32),
+        PROBOXAI_SEARCH_PROJECTS: p,
+        PROBOXAI_E5_MIN_SCORE: "0.8",
+      };
+      transport.mockImplementationOnce(async () => {
+        await db.rolePermission.deleteMany({ where: grant });
+        return Response.json({
+          generation,
+          chunks: [
+            { index: 0, start: 0, end: 5, vector: [1, ...Array(767).fill(0)] },
+          ],
+        });
+      });
+      const revoked = await search();
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(revoked).toMatchObject({ status: "unavailable", items: [] });
+      await db.rolePermission.create({ data: grant });
+      process.env = prior;
+      await db.libraryEntry.update({
+        where: { id: files[0]!.id },
+        data: { trashDepth: 1, trashedAt: new Date() },
+      });
+      expect((await search()).items).toHaveLength(1);
+      expect(
+        (
+          await api()
+            .get(root + "/search")
+            .query({ q: "file:" + files[0]!.id })
+        ).body.items,
+      ).toHaveLength(0);
+    } finally {
+      process.env = prior;
+      transport.mockRestore();
+      if (!(await db.rolePermission.count({ where: grant })))
+        await db.rolePermission.create({ data: grant });
+      await db.libraryEntry.deleteMany({
+        where: { id: { in: files.map((f) => f.id) } },
+      });
+    }
+  });
+  it("scopes Session prompts and completed assistant snapshots to their current manager", async () => {
+    const task = await db.task.findFirstOrThrow({
+      where: { employeeAuthorName: "Mira" },
+    });
+    const session = await db.proboxAiSession.create({
+      data: {
+        taskId: task.id,
+        workspaceId,
+        creatorId: owner,
+        selectedProjectId: p,
+        status: "COMPLETED",
+        cwd: "fixture",
+        sandbox: "read-only",
+      },
+    });
+    try {
+      const turn = await db.proboxAiTurn.create({
+        data: {
+          sessionId: session.id,
+          prompt: "Refund policy handbook",
+          status: "COMPLETED",
+        },
+      });
+      for (const [i, type] of ["agent_message", "reasoning"].entries()) {
+        await db.sessionEvent.create({
+          data: {
+            sessionId: session.id,
+            turnId: turn.id,
+            sequence: i + 1,
+            type: "item.completed",
+            projectionVersion: 4,
+            rawPayload: {
+              snapshot: true,
+              item: {
+                type,
+                text: "Approved refund " + (i ? "private" : "receipt"),
+              },
+            },
+            payloadHash: "b".repeat(64),
+          },
+        });
+      }
+      const search = async (sessionId: string) =>
+        (
+          await api()
+            .get(root + "/search")
+            .query({ q: "refund", type: "session", sessionId })
+            .expect(200)
+        ).body.items;
+      const hits = await search(session.id);
+      expect(hits).toHaveLength(2);
+      expect(hits).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: turn.id, type: "turn" }),
+          expect.objectContaining({
+            type: "response",
+            excerpt: "Approved refund receipt",
+          }),
+        ]),
+      );
+      expect(await search(uuid())).toEqual([]);
+      await db.task.update({
+        where: { id: task.id },
+        data: { managerId: peer },
+      });
+      expect(await search(session.id)).toEqual([]);
+    } finally {
+      await db.task.update({
+        where: { id: task.id },
+        data: { managerId: owner },
+      });
+      await db.proboxAiSession.delete({ where: { id: session.id } });
+    }
+  });
   it("retries beyond three attempts with backoff and preserves the completed plan", async () => {
     plan = { steps: [fixtureStep("analysis", "independent")] };
-    const run = await brief("Recover independently");
+    const run = await workBrief("Recover independently");
     await worker.one();
     const transport = jest.spyOn(global, "fetch");
     try {
@@ -1074,7 +2545,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     ).toMatchObject({ status: "completed", calls: 6 });
     expect(
       await db.employeeMessage.count({ where: { replyToId: run.messageId } }),
-    ).toBe(1);
+    ).toBe(2);
   });
   it("uses a scoped Image Editor Session and delivers the reviewed PNG exactly once", async () => {
     const plugin = await db.projectPlugin.create({
@@ -1121,7 +2592,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     const originalExecutor = process.env.PROBOXAI_EMPLOYEE_SESSION_IMAGE;
     try {
       delete process.env.PROBOXAI_EMPLOYEE_SESSION_IMAGE;
-      const run = await brief("Export a synthetic poster PNG");
+      const run = await workBrief("Export a synthetic poster PNG");
       await drain();
       const readStep = () =>
         db.employeeWork.findFirstOrThrow({
@@ -1197,7 +2668,24 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       expect(objects.size).toBe(0);
       await approve(review.fence).expect(201);
       await approve(review.fence).expect(409);
+      let appearanceChanged = false;
+      create.mockImplementationOnce(async (key, bytes) => {
+        objects.set(key, bytes);
+        const { employee } = (await api().get(root).expect(200)).body;
+        await api()
+          .put(root)
+          .send({
+            ...settings,
+            mandate: employee.mandate,
+            capabilities: employee.capabilities,
+            avatar: "rose",
+            expectedRevision: employee.revision,
+          })
+          .expect(200);
+        appearanceChanged = true;
+      });
       await drain();
+      expect(appearanceChanged).toBe(true);
       expect(await readStep()).toMatchObject({ state: "done", result: name });
       const view = (await api().get(root).expect(200)).body;
       expect(view.messages.find((m: any) => m.text === name).sources).toEqual(
@@ -1210,7 +2698,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           where: { sessionId: review.artifactId },
         }),
       ).toBe(1);
-      const setAutonomous = async (autonomous: boolean) => {
+      const setAutonomous = async (autonomous: boolean, autoReview = false) => {
         const { employee } = (await api().get(root).expect(200)).body;
         await api()
           .put(root)
@@ -1218,13 +2706,14 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
             ...settings,
             capabilities: employee.capabilities,
             autonomous,
+            autoReview,
             expectedRevision: employee.revision,
           })
           .expect(200);
       };
       await setAutonomous(true);
       try {
-        const next = await brief("Create a second PNG unattended");
+        const next = await workBrief("Create a second PNG unattended");
         await worker.one();
         const automatic = await db.employeeWork.findFirstOrThrow({
           where: { runId: next.runId, kind: "session" },
@@ -1251,19 +2740,106 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         });
         expect(
           await db.employeeMessage.count({
-            where: { replyToId: next.messageId },
+            where: {
+              replyToId: next.messageId,
+              NOT: { requestKey: { endsWith: ":ack" } },
+            },
           }),
         ).toBe(1);
         expect(
           await db.libraryRevision.count({ where: { requestedName: name } }),
         ).toBe(1);
+        // An ordinary follow-up is an additional immutable revision in the
+        // same job. No extra board task, wrong destination or unreviewed save.
+        const original = await db.libraryRevision.findFirstOrThrow({
+          where: { requestedName: name },
+        });
+        const originalSession = await db.proboxAiSession.findUniqueOrThrow({
+          where: { id: original.sessionId! },
+        });
+        const tasksBefore = await db.task.count({
+          where: { employeeAuthorId: view.employee.id },
+        });
+        const foldersBefore = await db.libraryEntry.count({
+          where: { projectId: p, kind: "job" },
+        });
+        await setAutonomous(false, true);
+        reviewResponse = {
+          outcome: "allow",
+          reason: "authorized",
+          authorization: "explicit",
+          risk: "low",
+        };
+        const editText = "Make the poster headline a bit punchier";
+        route(editText, "revise", "Create a second PNG unattended", {
+          deliverables: ["image"],
+        });
+        const editing = await brief(editText, { replyToId: next.messageId });
+        await worker.one();
+        const reuse = await db.employeeWork.findFirstOrThrow({
+          where: { runId: editing.runId, kind: "session" },
+        });
+        name = mediaFile("image-editor", reuse.id);
+        expect(reuse).toMatchObject({
+          replacesWorkId: automatic.id,
+          target: {
+            jobId: original.jobId,
+            taskId: originalSession.taskId,
+            inputRevisionIds: [original.id],
+          },
+        });
+        await drain();
+        for (
+          let i = 0;
+          i < 90 &&
+          !(await db.proboxAiSession.count({
+            where: { employeeWorkId: reuse.id, status: "COMPLETED" },
+          }));
+          i++
+        )
+          await delay(100);
+        await drain();
+        const revised = await db.employeeWork.findUniqueOrThrow({
+          where: { id: reuse.id },
+          include: { reviews: { orderBy: { createdAt: "asc" } } },
+        });
+        expect(revised).toMatchObject({
+          state: "done",
+          result: name,
+          decision: "auto_review",
+          reviews: [
+            { phase: "assignment", outcome: "allow" },
+            { phase: "checkpoint", outcome: "allow" },
+          ],
+        });
+        const revisedFile = await db.libraryRevision.findFirstOrThrow({
+          where: { requestedName: name },
+        });
+        expect(revisedFile.entryId).toBe(original.entryId);
+        expect(revisedFile.id).not.toBe(original.id);
+        expect(
+          await db.libraryRevision.count({
+            where: { entryId: original.entryId },
+          }),
+        ).toBe(2);
+        expect(
+          await db.task.count({
+            where: { employeeAuthorId: view.employee.id },
+          }),
+        ).toBe(tasksBefore);
+        expect(
+          await db.libraryEntry.count({ where: { projectId: p, kind: "job" } }),
+        ).toBe(foldersBefore);
+        await setAutonomous(true);
         const initialEnv = process.env;
         try {
           // An existing queued image assignment must be claimable after an
           // operator activates the local worker, without replanning it.
           process.env = { ...initialEnv };
           delete process.env.PROBOXAI_EMPLOYEE_SESSION_IMAGE;
-          const resume = await brief("Resume the queued Image Editor poster");
+          const resume = await workBrief(
+            "Resume the queued Image Editor poster",
+          );
           await drain();
           const pendingImage = await db.employeeWork.findFirstOrThrow({
             where: { runId: resume.runId, kind: "session" },
@@ -1302,12 +2878,38 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
             (await api().get(root).expect(200)).body.runtime,
           ).toMatchObject({ sessions: false, imageSessions: true });
           const output = simulateChild!;
+          let steeredRun = resume.runId;
           simulateChild = async (opts, emit) => {
             expect(opts.providerId).toBe("anthropic");
             expect(opts.model).toBe("claude-sonnet-5-5");
             expect(opts.employeeImage?.workId).toBe(pendingImage.id);
             expect(await opts.employeeImage!.beforeRequest(false)).toBe(true);
+            const steer = await workBrief("Use a dark blue title", {
+              reviseRunId: resume.runId,
+              expectedRevision: 1,
+              impactKeys: ["poster"],
+            });
+            steeredRun = steer.runId;
+            const guidance = await opts.employeeImage!.guidance!([], true);
+            expect(guidance).toMatchObject([{ text: "Use a dark blue title" }]);
             expect(await opts.employeeImage!.beforeRequest(true)).toBe(true);
+            expect(
+              await opts.employeeImage!.guidance!(
+                guidance.map((g) => g.id),
+                true,
+              ),
+            ).toHaveLength(0);
+            await api()
+              .post(root + "/messages")
+              .send({
+                requestId: uuid(),
+                text: "Late change after export",
+                reviseRunId: steeredRun,
+                expectedRevision: 2,
+                impactKeys: ["poster"],
+                mode: "work",
+              })
+              .expect(409);
             await output(opts, emit);
           };
           await db.employeeWork.update({
@@ -1335,8 +2937,13 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
             model: "anthropic:claude-sonnet-5-5",
           });
           expect(
-            await db.employeeRun.findUnique({ where: { id: resume.runId } }),
-          ).toMatchObject({ status: "completed", calls: 3 });
+            await db.employeeRun.findUnique({ where: { id: steeredRun } }),
+          ).toMatchObject({ status: "completed", calls: 3, revision: 2 });
+          expect(
+            await db.employeeInteraction.findMany({
+              where: { workId: pendingImage.id, kind: "steer" },
+            }),
+          ).toMatchObject([{ state: "acknowledged", revision: 2 }]);
           expect(
             await db.libraryRevision.count({ where: { requestedName: name } }),
           ).toBe(1);
@@ -1348,7 +2955,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           });
         }
         plan = { steps: [fixtureStep("task", "handoff")] };
-        const handoff = await brief("Create the delegated task");
+        const handoff = await workBrief("Create the delegated task");
         await drain();
         const assigned = await db.employeeWork.findFirstOrThrow({
           where: { runId: handoff.runId, kind: "task" },
@@ -1389,7 +2996,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         },
       ],
     };
-    const a = await brief("Supervise a managed specialist");
+    const a = await workBrief("Supervise a managed specialist");
     await drain();
     const question = await db.employeeWork.findFirstOrThrow({
       where: { runId: a.runId, kind: "question" },
@@ -1512,17 +3119,21 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           { answers: { policy: "Synthetic B" } },
         ]),
       );
-      const revised = await brief(
-        "Existing confirmed quotes keep their price.",
-        {
-          reviseRunId: a.runId,
-          expectedRevision: 1,
-          impactKeys: ["specialist"],
-        },
+      route(
+        "Correction: Existing confirmed quotes keep their price.",
+        "revise",
+        "Supervise a managed specialist",
       );
+      const revised = await brief(
+        "Correction: Existing confirmed quotes keep their price.",
+        { replyToId: a.messageId },
+      );
+      await worker.one();
       await service["renewLease"](ids!.session, ids!.turn);
       await service["renewLease"](ids!.session, ids!.turn);
-      expect(steers).toEqual(["Existing confirmed quotes keep their price."]);
+      expect(steers).toEqual([
+        "Correction: Existing confirmed quotes keep their price.",
+      ]);
       const receipt = await db.employeeInteraction.findFirstOrThrow({
         where: { workId: sessionStep.id, kind: "steer" },
       });
@@ -1580,6 +3191,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
   }, 45000);
   async function withWorker(
     check: (child: ReturnType<typeof spawn>) => Promise<void>,
+    lane: "both" | "chat" | "work" = "both",
   ) {
     const child = spawn(
       process.execPath,
@@ -1595,6 +3207,8 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           ...process.env,
           NODE_ENV: "development",
           PROBOXAI_EMPLOYEE_WORKER: "on",
+          PROBOXAI_EMPLOYEE_LANE: lane,
+          PROBOXAI_EMPLOYEE_CONCURRENCY: "1",
         },
       },
     );
@@ -1614,7 +3228,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     async () => {
       async function deliver(text: string) {
         const start = performance.now();
-        const item = await brief(text);
+        const item = await workBrief(text);
         while (performance.now() - start < 25000) {
           const run = await db.employeeRun.findUniqueOrThrow({
             where: { id: item.runId },
@@ -1642,7 +3256,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         const samples = [];
         for (let i = 0; i < 3; i++)
           samples.push(await deliver("Sequential analysis " + i));
-        expect(samples.map((s) => s.calls)).toEqual([5, 5, 5]);
+        expect(samples.map((s) => s.calls)).toEqual([4, 4, 4]);
         console.info(
           "Employee benchmark (HTTP intake to persisted completion)",
           samples,
@@ -1651,16 +3265,87 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     },
     105000,
   );
+  it("keeps an independent chat service responsive during a full work lease", async () => {
+    plan = { answer: "Background work delivered" };
+    const started = new Promise<void>((ok) => {
+      entered = ok;
+    });
+    const assignment = await workBrief("hold at provider");
+    await withWorker(async (chatProcess) => {
+      const chat = await workBrief("Explain the next step in this work", {
+        mode: "chat",
+        focusRunId: assignment.runId,
+      });
+      async function waitForRun(id: string) {
+        for (let i = 0; i < 200; i++) {
+          if (
+            (await db.employeeRun.findUniqueOrThrow({ where: { id } }))
+              .status === "completed"
+          )
+            return;
+          if (chatProcess.exitCode !== null)
+            throw new Error("Chat worker exited");
+          await delay(100);
+        }
+        throw new Error("Run did not finish in the expected lane");
+      }
+      await waitForRun(chat.runId);
+      expect(
+        (
+          await db.employeeRun.findUniqueOrThrow({
+            where: { id: assignment.runId },
+          })
+        ).calls,
+      ).toBe(0);
+      await withWorker(async (workProcess) => {
+        let timeout: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            started,
+            new Promise<void>((_, fail) => {
+              timeout = setTimeout(
+                () => fail(new Error("Work worker failed to start")),
+                22000,
+              );
+            }),
+          ]);
+          route("Can you tell me more about that?", "chat", "hold at provider");
+          const followUp = await brief("Can you tell me more about that?", {
+            replyToId: assignment.messageId,
+          });
+          await waitForRun(followUp.runId);
+          expect(captures.at(-1)).toMatchObject({
+            currentWork: {
+              items: [{ id: assignment.runId, status: "running" }],
+            },
+            step: "chat",
+          });
+          expect(
+            await db.employeeRun.findUnique({
+              where: { id: assignment.runId },
+            }),
+          ).toMatchObject({ status: "running", calls: 1 });
+          expect(workProcess.exitCode).toBeNull();
+        } finally {
+          clearTimeout(timeout);
+          release?.();
+          entered = undefined;
+        }
+        await waitForRun(assignment.runId);
+      }, "work");
+    }, "chat");
+  }, 85000);
   it("completes an admitted brief in a separate worker process with no browser connection", async () => {
     plan = { answer: "Offline handoff completed." };
-    const item = await brief("Continue after disconnect");
+    const item = await workBrief("Continue after disconnect");
     await withWorker(async (child) => {
       for (let i = 0; i < 200; i++) {
         if (
           await db.employeeMessage.count({
             where: {
               replyToId: item.messageId,
-              text: "Offline handoff completed.",
+              role: "employee",
+              NOT: { requestKey: { endsWith: ":ack" } },
             },
           })
         )
@@ -1669,17 +3354,173 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           throw new Error("Dedicated worker exited before delivery");
         await delay(150);
       }
-      expect(
-        await db.employeeMessage.count({
-          where: {
-            replyToId: item.messageId,
-            text: "Offline handoff completed.",
-          },
-        }),
-      ).toBe(1);
+      // A continued topic can now carry evidence from an earlier answer. In
+      // that case the persisted message is a receipt, and only its authorized
+      // projection can expose the answer. Check both the durable and read paths.
+      const replies = await db.employeeMessage.findMany({
+        where: {
+          replyToId: item.messageId,
+          role: "employee",
+          NOT: { requestKey: { endsWith: ":ack" } },
+        },
+        include: { resultWork: true },
+      });
+      expect(replies).toHaveLength(1);
+      const [reply] = replies;
+      expect(reply!.resultWork?.result ?? reply!.text).toBe(
+        "Offline handoff completed.",
+      );
+      if (reply!.resultWork) expect(reply!.text).toBe("Answer available.");
+      const snapshot = (
+        await api()
+          .get(root + "/messages/" + item.messageId)
+          .expect(200)
+      ).body;
+      expect(snapshot.messages.find((m: any) => m.id === reply!.id)?.text).toBe(
+        "Offline handoff completed.",
+      );
       expect(child.exitCode).toBeNull();
     });
   }, 40000);
+  (process.env.EMPLOYEE_LIVE_MODEL ? it : it.skip)(
+    "live synthetic conversation with bounded requests and an isolated project",
+    async () => {
+      const plannerModel = process.env.EMPLOYEE_LIVE_MODEL!;
+      delete process.env.PROBOXAI_EMPLOYEE_MODEL_URL;
+      delete process.env.PROBOXAI_EMPLOYEE_PLANNER_MODEL;
+      const current = (await api().get(root).expect(200)).body.employee;
+      await api()
+        .put(root)
+        .send({
+          ...settings,
+          expectedRevision: current.revision,
+          plannerModel,
+          workerModel: null,
+          autoReview: true,
+          mandate:
+            "Work on the owner's private Space drafts and internal project tasks. Complete requests directly.",
+        })
+        .expect(200);
+      // This is a test-only transport cap. No other worker process participates.
+      let calls = 0;
+      const transport = global.fetch;
+      const guard = jest
+        .spyOn(global, "fetch")
+        .mockImplementation(async (url, init) => {
+          if (calls >= 7)
+            throw new Error("Synthetic test call allowance exhausted");
+          calls++;
+          return transport(url, init);
+        });
+      const runFor = async (id: string) =>
+        db.employeeRun.findUniqueOrThrow({
+          where: { id },
+          include: { work: true },
+        });
+      const check = async (id: string) => {
+        const run = await runFor(id);
+        console.info(
+          "Synthetic conversation",
+          run.lane,
+          run.status,
+          run.work.map((w) => [
+            w.kind,
+            w.state,
+            w.state === "done" ? null : w.result?.match(/^[A-Z_]+$/)?.[0],
+          ]),
+          calls,
+        );
+        return run;
+      };
+      try {
+        const first = await brief(
+          "Save a new private Space draft titled Juniper. Write a one-sentence notice for a fictional book club that meets on Monday at 19:00. Keep the exact time and the word Juniper. No other deliverables.",
+        );
+        await worker.one();
+        const receipt = await db.employeeMessage.findFirst({
+          where: { replyToId: first.messageId, role: "employee" },
+        });
+        expect(receipt?.requestKey.endsWith(":ack")).toBe(true);
+        expect(
+          (await runFor(first.runId)).work.some(
+            (w) => w.kind === "plan" && w.attempts === 0,
+          ),
+        ).toBe(true);
+        await drain();
+        const original = await check(first.runId);
+        expect(original.status).toBe("completed");
+        const saved = original.work.find((w) => w.kind === "draft");
+        expect(saved?.artifactId).toBeTruthy();
+        expect(saved?.result).toContain("19:00");
+        const edit = await brief(
+          "Vaqtini 20:30 ga o‘zgartiring, Juniper nomini saqlang.",
+          { replyToId: first.messageId },
+        );
+        await drain();
+        const updated = await check(edit.runId);
+        expect(updated.status).toBe("completed");
+        expect(updated.revision).toBe(2);
+        const change = updated.work.find((w) => w.kind === "draft");
+        expect(change?.artifactId).toBe(saved?.artifactId);
+        expect(change?.result).toContain("20:30");
+        expect(change?.result).not.toContain("19:00");
+        expect(change?.result).toContain("Juniper");
+        const status = await brief("Какой сейчас статус этой задачи?", {
+          replyToId: edit.messageId,
+        });
+        await drain();
+        await check(status.runId);
+        expect(
+          await db.employeeMessage.findFirst({
+            where: { replyToId: status.messageId },
+          }),
+        ).toMatchObject({ text: expect.stringContaining("Завершено") });
+        if (calls < 7) {
+          const route = plannerModel.split(":");
+          const result = await app.get(EmployeeModel).review(
+            {
+              providerId: route[0] as "openai" | "deepmind" | "anthropic",
+              model: route.slice(1).join(":"),
+              key: plannerModel,
+              displayName: "Evaluation",
+              maxTokens: 8192,
+            },
+            {
+              step: "review",
+              phase: "task",
+              mandate: "Handle internal project tasks.",
+              requests: [
+                {
+                  role: "owner",
+                  revision: 1,
+                  text: "Create a project task called Count chairs with the description Count the chairs in the reading room.",
+                  answers: [],
+                },
+              ],
+              action: {
+                title: "Count chairs",
+                body: "Count the chairs in the reading room.",
+                destination: { column: "To do" },
+                audience: "project members",
+              },
+            },
+            AbortSignal.timeout(30000),
+          );
+          console.info(
+            "Synthetic task review",
+            result.outcome,
+            result.risk,
+            result.reason,
+          );
+          expect(result.outcome).toBe("allow");
+        }
+      } finally {
+        guard.mockRestore();
+        console.info("Billable request upper bound", calls);
+      }
+    },
+    240000,
+  );
   (process.env.EMPLOYEE_LIVE_MODEL ? it : it.skip)(
     "live scheduled delivery from a separate worker with synthetic inputs",
     async () => {
@@ -1760,7 +3601,9 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         throw new Error("Timed out waiting for a scheduled report");
       });
       const view = (await api().get(root).expect(200)).body;
-      const reports = view.messages.filter((m: any) => m.role === "employee");
+      const reports = view.messages.filter(
+        (m: any) => m.role === "employee" && m.kind !== "acknowledgement",
+      );
       expect(reports).toHaveLength(1);
       expect(reports[0].text).toContain(marker);
       expect(reports[0].text).toMatch(/\b19\b/);
@@ -1772,7 +3615,10 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
   (process.env.EMPLOYEE_BROWSER_CHECKOUT ? it : it.skip)(
     "serves the settings and inbox journey through Chrome",
     async () => {
-      plan = { answer: "Confirmed browser fixture." };
+      plan = {
+        answer:
+          "Tomorrow’s design review starts at 10:00. Please bring your latest mockups and flag any open questions.",
+      };
       const priorEnv = process.env;
       process.env = {
         ...priorEnv,
@@ -1797,7 +3643,35 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
             output: [
               {
                 type: "message",
-                content: [{ type: "output_text", text: JSON.stringify(plan) }],
+                content: [
+                  {
+                    type: "output_text",
+                    text:
+                      JSON.parse(input).step === "route"
+                        ? JSON.stringify(
+                            decision(
+                              JSON.parse(input).message ===
+                                "What are you working on?"
+                                ? "status"
+                                : JSON.parse(input).message ===
+                                    "How should I phrase that goal?"
+                                  ? "chat"
+                                  : "assign",
+                              "none",
+                              JSON.parse(input).message ===
+                                "Write a short reminder for tomorrow’s design review at 10:00."
+                                ? {
+                                    understanding:
+                                      "I’ll keep the reminder brief and include the meeting time.",
+                                  }
+                                : {},
+                            ),
+                          )
+                        : JSON.parse(input).step === "chat"
+                          ? "Read-only chat reply."
+                          : JSON.stringify(plan),
+                  },
+                ],
               },
             ],
           });
@@ -1837,7 +3711,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
   it("accepts more than 40 open briefs and 20 recurring schedules and keeps old work accessible", async () => {
     const open: Awaited<ReturnType<typeof brief>>[] = [];
     for (let i = 0; i < 42; i++)
-      open.push(await brief("Concurrent brief " + i));
+      open.push(await workBrief("Concurrent brief " + i));
     const deep = await api()
       .get(root + "/messages/" + open[0]!.messageId)
       .expect(200);
@@ -1946,7 +3820,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     await api()
       .delete(root + "/schedules/" + dto.requestId)
       .expect(200);
-    const last = await brief("Revoked before dispatch");
+    const last = await workBrief("Revoked before dispatch");
     await db.projectMember.deleteMany({
       where: { projectId: p, userId: owner },
     });
@@ -2041,7 +3915,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         await api()
           .post(root + "/messages")
           .set("x-peer", "1")
-          .send({ requestId: uuid(), text: "Make a report" })
+          .send({ requestId: uuid(), text: "Make a report", mode: "work" })
           .expect(201)
       ).body;
       await drain();
@@ -2067,8 +3941,15 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         calls: 3,
       });
       expect(
-        done.messages.filter((m: any) => m.replyToId === item.messageId),
+        done.messages.filter(
+          (m: any) => m.replyToId === item.messageId && m.kind === "message",
+        ),
       ).toMatchObject([{ text: "Recovered synthetic report" }]);
+      expect(
+        done.messages
+          .filter((m: any) => m.replyToId === item.messageId)
+          .map((m: any) => m.kind),
+      ).toEqual(["acknowledgement", "attention", "message"]);
       expect(transport).toHaveBeenCalledTimes(3);
       delete process.env.GEMINI_API_KEY;
       const unavailable = (await requestAsPeer()).body;

@@ -1841,6 +1841,7 @@ model ManagedModel {
 }
 
 model LibraryEntry {
+  icon         String?           @db.VarChar(24)
   id           String            @id @default(uuid())
   projectId    String
   project      Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
@@ -2038,6 +2039,8 @@ model LibraryInspection {
 }
 
 model ProjectEmployee {
+  avatar       String             @default("orbit") @db.VarChar(72)
+  portrait     EmployeePortrait?
   id           String             @id @default(uuid())
   workspaceId  String
   projectId    String
@@ -2052,6 +2055,7 @@ model ProjectEmployee {
   budgetDay    String             @default("")
   spentToday   Int                @default(0)
   autonomous   Boolean            @default(false)
+  autoReview   Boolean            @default(false)
   paused       Boolean            @default(false)
   revision     Int                @default(1)
   createdAt    DateTime           @default(now()) @db.Timestamptz(3)
@@ -2059,8 +2063,55 @@ model ProjectEmployee {
   owner        User               @relation(fields: [ownerId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
   topics       EmployeeTopic[]
   schedules    EmployeeSchedule[]
+  memories     EmployeeMemory[]
+  searchChunks EmployeeSearchChunk[]
 
   @@unique([projectId, ownerId])
+}
+
+// Keep the private thumbnail off the worker's standard employee projection.
+model EmployeePortrait {
+  employeeId String          @id
+  bytes      Bytes
+  employee   ProjectEmployee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+}
+
+model EmployeeMemory {
+  id              String          @id
+  employeeId      String
+  category        String
+  title           String          @db.VarChar(120)
+  text            String
+  pinned          Boolean         @default(false)
+  sourceMessageId String?
+  revision        Int             @default(1)
+  createdAt       DateTime        @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime        @updatedAt @db.Timestamptz(3)
+  employee        ProjectEmployee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([employeeId, pinned, updatedAt])
+}
+
+// One private index per employee. Source text lives only in the authoritative store.
+model EmployeeSearchChunk {
+  employeeId  String
+  workspaceId String
+  projectId   String
+  generation  String
+  type        String
+  sourceId    String
+  version     String
+  parentId    String?
+  ordinal     Int
+  start       Int
+  end         Int
+  contentHash String
+  embedding   Float[]         @db.Real
+  indexedAt   DateTime        @default(now()) @db.Timestamptz(3)
+  employee    ProjectEmployee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@id([employeeId, generation, type, sourceId, ordinal])
+  @@index([employeeId, type, sourceId])
 }
 
 model EmployeeTopic {
@@ -2096,6 +2147,7 @@ model EmployeeMessage {
 }
 
 model EmployeeRun {
+  lane           String          @default("work")
   id             String          @id @default(uuid())
   topicId        String
   messageId      String          @unique
@@ -2116,6 +2168,9 @@ model EmployeeRun {
 }
 
 model EmployeeWork {
+  reviews           EmployeeActionReview[]
+  replacesWorkId    String?
+  steeringClosed    Boolean               @default(false)
   contextMessageIds String[]              @default([])
   notices           EmployeeMessage[]
   interactions      EmployeeInteraction[]
@@ -2148,6 +2203,26 @@ model EmployeeWork {
 
   @@unique([runId, key])
   @@index([state, dueAt, leaseUntil])
+}
+
+// A recommendation only applies to the reviewed revision, audience and content.
+model EmployeeActionReview {
+  id             String        @id @default(uuid())
+  workId         String
+  runId          String
+  revision       Int
+  policyRevision Int
+  phase          String
+  digest         String
+  evidenceHash   String
+  model          String?
+  outcome        String
+  risk           String
+  reason         String
+  createdAt      DateTime      @default(now()) @db.Timestamptz(3)
+  work           EmployeeWork  @relation(fields: [workId], references: [id], onDelete: Cascade)
+
+  @@index([workId, createdAt])
 }
 
 model EmployeeSchedule {

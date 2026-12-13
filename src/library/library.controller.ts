@@ -26,6 +26,7 @@ import { LibrarySessions } from "./library-sessions.service";
 import {
   Approval,
   ChangeEntry,
+  LibraryAppearance,
   EntryQuery,
   MAX_BYTES,
   NewEntry,
@@ -65,6 +66,13 @@ export class LibraryController {
   }
   @Post() enable(@CurrentUser() a: AuthenticatedUser, @P() p: string) {
     return this.catalog.enable(a.id, p);
+  }
+  @Patch() customize(
+    @CurrentUser() a: AuthenticatedUser,
+    @P() p: string,
+    @Body() d: LibraryAppearance,
+  ) {
+    return this.catalog.customize(a.id, p, d);
   }
   @Get("recovery") recovery(
     @CurrentUser() a: AuthenticatedUser,

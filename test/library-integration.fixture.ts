@@ -27,6 +27,7 @@ import { ModelCatalogService } from "../src/sessions/model-catalog.service";
 import { workspacePaths } from "../src/library/library-workspace";
 import { hash } from "../src/library/library-policy";
 import { browserProxyAllowed } from "../src/browser-sessions/browser-session.controller";
+import { ProjectsService } from "../src/projects/projects.service";
 import {
   S3Client,
   CreateMultipartUploadCommand,
@@ -175,7 +176,85 @@ async function main() {
   }
   try {
     assert.equal((await http("", "POST", {})).status, 201);
-    assert.equal((await (await http("")).json()).root.id, p);
+    const initialRoot = await (await http("")).json();
+    assert.equal(initialRoot.root.id, p);
+    assert.equal(initialRoot.root.name, "Library");
+    assert.equal(initialRoot.root.icon, "library");
+    assert.equal(initialRoot.canCustomize, true);
+    assert.ok(browserProxyAllowed("PATCH", "projects/" + p + "/library"));
+    const appearance = {
+      name: "Design studio",
+      icon: "palette",
+      expectedUpdatedAt: initialRoot.root.updatedAt,
+    };
+    assert.equal(
+      (await http("", "PATCH", { ...appearance, icon: "https://example.com" }))
+        .status,
+      400,
+    );
+    assert.equal(
+      (await http("", "PATCH", { ...appearance, projectId: p })).status,
+      400,
+    );
+    assert.equal((await http("", "PATCH", appearance, other)).status, 404);
+    await db.rolePermission.deleteMany({
+      where: { roleId: r.id, permissionKey: "projects.update" },
+    });
+    assert.equal((await (await http("")).json()).canCustomize, false);
+    assert.equal((await http("", "PATCH", appearance)).status, 403);
+    await db.rolePermission.create({
+      data: { roleId: r.id, permissionKey: "projects.update" },
+    });
+    assert.equal((await http("", "PATCH", appearance)).status, 200);
+    assert.equal((await http("", "PATCH", appearance)).status, 200);
+    assert.equal(
+      (await http("", "PATCH", { ...appearance, name: "Stale" })).status,
+      409,
+    );
+    const customRoot = await (await http("")).json();
+    assert.equal(customRoot.root.name, appearance.name);
+    assert.equal(customRoot.root.icon, appearance.icon);
+    assert.equal(customRoot.root.id, p);
+    const identityReader = new ProjectsService(
+      db,
+      undefined!,
+      undefined!,
+      undefined!,
+    );
+    const identity = await identityReader.get(
+      { id: a, workspaceId: w.id, permissions: grants, roles: [] },
+      p,
+    );
+    assert.deepEqual(identity.libraryIdentity, {
+      name: appearance.name,
+      icon: appearance.icon,
+    });
+    assert.ok(!("libraryEntries" in identity));
+    await db.rolePermission.deleteMany({
+      where: { roleId: r.id, permissionKey: "projects.files.read" },
+    });
+    const revoked = await identityReader.get(
+      { id: a, workspaceId: w.id, permissions: grants, roles: [] },
+      p,
+    );
+    assert.ok(!("libraryIdentity" in revoked));
+    await db.rolePermission.create({
+      data: { roleId: r.id, permissionKey: "projects.files.read" },
+    });
+    assert.equal(
+      (await http("/entries/" + p, "PATCH", { action: "trash" })).status,
+      409,
+    );
+    assert.equal(
+      (
+        await http("", "PATCH", {
+          name: "Marketing",
+          icon: "megaphone",
+          expectedUpdatedAt: customRoot.root.updatedAt,
+        })
+      ).status,
+      200,
+    );
     assert.equal((await http("", "GET", undefined, other)).status, 404);
     const campaign = await catalog.create(a, p, {
         kind: "campaign",
@@ -431,6 +510,24 @@ async function main() {
     assert.equal(d.slots[0]!.revision?.id, first.id);
     assert.equal(d.slots[0]!.revision?.sha256, hash(bytesA));
     assert.equal(d.breadcrumb[1]!.id, archive.id);
+    const approvedFile = await db.libraryRevision.findUniqueOrThrow({
+      where: { id: first.id },
+    });
+    const newer = await upload(
+      "approved.png",
+      await sharp(bytesA).negate().png().toBuffer(),
+      job.id,
+      approvedFile.entryId,
+    );
+    assert.notEqual(newer.id, first.id);
+    const approvedList = await catalog.list(a, p, { view: "approved" });
+    const pinnedFile = approvedList.items.find(
+      (f) => f.id === approvedFile.entryId,
+    );
+    assert.equal(pinnedFile?.revisions[0]?.id, newer.id);
+    assert.equal(pinnedFile?.approvedRevisionId, first.id);
+    assert.notEqual(pinnedFile?.coverRevisionId, newer.id);
+    assert.equal(pinnedFile?.parentName, job.name);
     const races = await Promise.allSettled(
       drafts.map((i) =>
         assets.approve(a, p, job.id, {

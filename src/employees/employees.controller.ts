@@ -6,9 +6,11 @@ import {
   Header,
   Param,
   ParseUUIDPipe,
+  ParseIntPipe,
   Post,
   Put,
   Query,
+  StreamableFile,
   UseGuards,
 } from "@nestjs/common";
 import {
@@ -22,6 +24,9 @@ import {
   conditionalInboxResponse,
   settingsResponse,
   acceptanceResponse,
+  memoryResponse,
+  memoriesResponse,
+  forgottenResponse,
   searchResponse,
   decisionResponse,
   controlResponse,
@@ -42,6 +47,8 @@ import { EmployeeInteractionDto } from "./employee.dto";
 import {
   EmployeeDecisionDto,
   EmployeeMessageDto,
+  EmployeeMemoryDto,
+  EmployeeMemoriesQueryDto,
   EmployeeRunControlDto,
   EmployeeScheduleDto,
   EmployeeSearchDto,
@@ -123,6 +130,58 @@ export class EmployeesController {
       this.service.snapshot(a, p.toLowerCase(), id.toLowerCase()),
       previous,
     );
+  }
+  @Get("avatar/:digest")
+  @Header("Cache-Control", "private, no-store")
+  @Header("X-Content-Type-Options", "nosniff")
+  @ApiOkResponse({
+    description: "The authorized employee's current PNG thumbnail",
+    content: { "image/png": { schema: { type: "string", format: "binary" } } },
+  })
+  async avatar(
+    @CurrentUser() a: AuthenticatedUser,
+    @Param("projectId", uuid) p: string,
+    @Param("digest") digest: string,
+  ) {
+    return new StreamableFile(
+      await this.service.avatar(a, p.toLowerCase(), digest),
+      { type: "image/png" },
+    );
+  }
+  @Get("memories")
+  @ApiOkResponse({ schema: memoriesResponse })
+  @Header("Cache-Control", "private, no-store")
+  memories(
+    @CurrentUser() a: AuthenticatedUser,
+    @Param("projectId", uuid) p: string,
+    @Query() query: EmployeeMemoriesQueryDto,
+  ) {
+    return this.service.memories(
+      a,
+      p.toLowerCase(),
+      query.q,
+      query.after?.toLowerCase(),
+    );
+  }
+  @Put("memories/:id")
+  @ApiOkResponse({ schema: memoryResponse })
+  remember(
+    @CurrentUser() a: AuthenticatedUser,
+    @Param("projectId", uuid) p: string,
+    @Param("id", uuid) id: string,
+    @Body() dto: EmployeeMemoryDto,
+  ) {
+    return this.service.remember(a, p.toLowerCase(), id.toLowerCase(), dto);
+  }
+  @Delete("memories/:id")
+  @ApiOkResponse({ schema: forgottenResponse })
+  forget(
+    @CurrentUser() a: AuthenticatedUser,
+    @Param("projectId", uuid) p: string,
+    @Param("id", uuid) id: string,
+    @Query("expectedRevision", ParseIntPipe) revision: number,
+  ) {
+    return this.service.forget(a, p.toLowerCase(), id.toLowerCase(), revision);
   }
   @Get("search")
   @ApiOkResponse({ schema: searchResponse })

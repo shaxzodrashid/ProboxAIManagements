@@ -83,8 +83,9 @@ export async function approveAssignment(
         id: p,
         projectId: p,
         kind: "root",
-        name: "Marketing",
-        nameKey: "marketing",
+        name: "Library",
+        nameKey: "library",
+        icon: "library",
         ownerId: e.ownerId,
       },
     });

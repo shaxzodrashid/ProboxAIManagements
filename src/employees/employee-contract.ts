@@ -2,6 +2,7 @@ import { BadRequestException } from "@nestjs/common";
 import { createHash } from "node:crypto";
 import { sessionTarget, type SessionTarget } from "./employee-session-policy";
 import { designTarget, type DesignTarget } from "./employee-design-review";
+import { browserTarget, type BrowserTarget } from "./employee-browser";
 
 export const capabilities = [
   "search",
@@ -10,6 +11,7 @@ export const capabilities = [
   "task",
   "session",
   "design_review",
+  "browser",
 ] as const;
 export type Capability = (typeof capabilities)[number];
 export type StepKind = Capability | "question";
@@ -19,9 +21,9 @@ export interface PlanStep {
   title: string;
   instruction: string;
   dependencies: string[];
-  target?: SessionTarget | DesignTarget;
+  target?: SessionTarget | DesignTarget | BrowserTarget;
 }
-export type Plan = { answer: string } | { steps: PlanStep[] };
+export type Plan = { answer: string } | { steps: PlanStep[]; resume?: true };
 export const fingerprint = (parts: unknown[]) =>
   createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 export const plain = (v: unknown, max: number): v is string =>
@@ -31,7 +33,16 @@ export function validatePlan(value: unknown): Plan {
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw invalid();
   const p = value as Record<string, unknown>;
-  if (Object.keys(p).length !== 1) throw invalid();
+  if (
+    Object.keys(p).length !== 1 &&
+    !(
+      Object.keys(p).length === 2 &&
+      "resume" in p &&
+      p.resume === true &&
+      Array.isArray(p.steps)
+    )
+  )
+    throw invalid();
   if (plain(p.answer, 100000) && !p.answer.includes("\0"))
     return { answer: p.answer.trim() };
   if (!Array.isArray(p.steps) || p.steps.length < 1) throw invalid();
@@ -52,7 +63,7 @@ export function validatePlan(value: unknown): Plan {
             "target",
           ].includes(k),
       ) ||
-      (!["session", "design_review"].includes(s.kind) &&
+      (!["session", "design_review", "browser"].includes(s.kind) &&
         s.target !== undefined) ||
       typeof s.key !== "string" ||
       !/^[a-z][a-z0-9_-]{0,39}$/.test(s.key) ||
@@ -80,20 +91,15 @@ export function validatePlan(value: unknown): Plan {
         ? { target: sessionTarget(s.target, true) }
         : {}),
       ...(s.kind === "design_review" ? { target: designTarget(s.target) } : {}),
+      ...(s.kind === "browser" ? { target: browserTarget(s.target) } : {}),
     });
   }
-  return { steps };
-}
-export function dependsOnRecent(text: string) {
   if (
-    /^(?:correction\b|change the brief\b|tuzatish\b|поправка)/iu.test(
-      text.trim(),
-    )
+    p.resume === true &&
+    steps.some((s) => !["question", "search", "browser"].includes(s.kind))
   )
-    return true;
-  return /^(?:yes\b|no\b|also\b|and\b|continue\b|go ahead\b|that\b|those\b|it\b|by the way\b|what about\b|make (?:it|that)\b|ha\b|yo.q\b|davom\b|yana\b|да\b|нет\b|продолж|а что)/iu.test(
-    text.trim(),
-  );
+    throw invalid();
+  return { steps, ...(p.resume === true ? { resume: true as const } : {}) };
 }
 export function topicWindowMs() {
   const n = Number(process.env.PROBOXAI_EMPLOYEE_TOPIC_MINUTES ?? 60);

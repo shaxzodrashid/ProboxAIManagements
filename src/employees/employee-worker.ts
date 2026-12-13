@@ -15,9 +15,30 @@ import { lockWorkspace } from "../prisma/workspace-lock";
 import { SessionsService } from "../sessions/sessions.service";
 import { employeeAccess, ownerOf, Tx } from "./employee-access";
 import { EmployeeQueue, type Claim } from "./employee-queue";
-import { fingerprint, Plan } from "./employee-contract";
+import {
+  conversation,
+  clarifications,
+  blocker,
+  type Conversation,
+} from "./employee-conversation";
+import { applyDecision } from "./employee-apply-decision";
+import { decisionsModel } from "./employee-routing";
+import {
+  reviewEvidence,
+  askOwner,
+  type Assessment,
+  type ReviewEvidence,
+  type Phase,
+} from "./employee-review";
+import {
+  missingOutputs,
+  planningRows,
+  requiredOutputs,
+} from "./employee-planning";
+import { fingerprint, Plan, recallsLastNight } from "./employee-contract";
 import {
   createEmployeeDraft,
+  priorDraft,
   createEmployeeTask,
   reviewTask,
 } from "./employee-effects";
@@ -26,6 +47,7 @@ import { EmployeeModelCatalog, ModelRoute } from "./employee-model-catalog";
 import { notice, refreshRun, stoppedRuns, topicContext } from "./employee-runs";
 import {
   refsJson,
+  searchProject,
   searchSources,
   sourceRefs,
   SourceRef,
@@ -40,10 +62,20 @@ import {
 } from "./employee-session-policy";
 import { employeeTools } from "./employee-tools";
 import { checkedMedia } from "./employee-output";
+import { replacementFile } from "./employee-revisions";
 import { approveAssignment, sessionProposal } from "./employee-delegation";
 import { LibraryAssets } from "../library/library-assets.service";
 import { availableRevision } from "../library/library-policy";
 import { designTarget, ownerLinkedDesign } from "./employee-design-review";
+import { workProgress } from "./employee-chat";
+import { recallMemories, memoryVersion } from "./employee-memory";
+import {
+  admittedBrowserPage,
+  browserConfig,
+  browserTarget,
+  readBrowserPage,
+  type BrowserTarget,
+} from "./employee-browser";
 
 const include = {
   run: { include: { topic: { include: { employee: true } }, message: true } },
@@ -52,15 +84,49 @@ type Item = Prisma.EmployeeWorkGetPayload<{ include: typeof include }>;
 
 type Job =
   | {
-      context: unknown;
+      review: true;
+      model: ModelRoute;
+      request: ReviewEvidence;
+      refs: SourceRef[];
+    }
+  | {
+      route: true;
+      model: ModelRoute;
+      decisions: boolean;
+      context: Conversation;
+      refs: SourceRef[];
+    }
+  | {
+      context: Record<string, unknown>;
+      lookup?: {
+        employee: ProjectEmployee;
+        query: string;
+        messageId: string;
+        timezone: string;
+      };
       recovery: { reason: string | null; attempts: number; step: string };
       model: ModelRoute;
-      kind: "plan" | "analysis";
+      kind: "plan" | "analysis" | "chat";
       refs: SourceRef[];
     }
   | { session: true }
   | {
+      browser: true;
+      target: BrowserTarget;
+      ownerText: string;
+      refs: SourceRef[];
+    }
+  | {
+      search: true;
+      employee: ProjectEmployee;
+      query: string;
+      timezone: string;
+      messageId: string;
+      refs: SourceRef[];
+    }
+  | {
       export: true;
+      revisionOfFile?: string;
       sessionId: string;
       generation: number;
       file: ReturnType<typeof checkedMedia>;
@@ -145,7 +211,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           return;
         }
         if (
-          !["plan", "question", "summary"].includes(s.kind) &&
+          !["plan", "question", "summary", "chat", "route"].includes(s.kind) &&
           !e.capabilities.includes(s.kind)
         ) {
           await this.settle(tx, s, e, { state: "denied", result: refused });
@@ -155,6 +221,11 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       },
       { timeout: 12000 },
     );
+  }
+  private async attention(tx: Tx, s: Item, e: ProjectEmployee, code: string) {
+    const alert = await blocker(tx, s.runId, code);
+    if (alert)
+      await notice(tx, e, s.run, "attention:" + alert.reason, alert.text);
   }
   private async settle(
     tx: Tx,
@@ -166,6 +237,14 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       where: { id: s.id },
       data: { leaseUntil: null, ...data },
     });
+    if (
+      s.kind !== "route" &&
+      ["blocked", "queued", "denied"].includes(String(data.state)) &&
+      typeof data.result === "string" &&
+      (data.state !== "queued" || data.result !== "DELIVERABLE_NOT_PLANNED") &&
+      data.decision !== "auto_denied"
+    )
+      await this.attention(tx, s, e, data.result);
     await refreshRun(
       tx,
       e,
@@ -178,15 +257,168 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
   }
   // Count every attempt, including retries, without serializing sponsors on
   // a per-day budget row or turning an accounting counter into a stop signal.
-  private async recordAttempt(tx: Tx, s: Item, model: string) {
+  private async recordAttempt(
+    tx: Tx,
+    s: Item,
+    model: string,
+    contextMessageIds?: string[],
+  ) {
     await tx.employeeRun.update({
       where: { id: s.runId },
       data: { calls: { increment: 1 }, status: "running" },
     });
     await tx.employeeWork.update({
       where: { id: s.id },
-      data: { model, attempts: { increment: 1 }, result: null },
+      data: {
+        model,
+        attempts: { increment: 1 },
+        result: null,
+        contextMessageIds,
+      },
     });
+  }
+  private async prepareReview(
+    tx: Tx,
+    s: Item,
+    e: ProjectEmployee,
+    grants: Set<string>,
+    phase: Phase,
+    refs: SourceRef[],
+  ): Promise<Job | undefined> {
+    const request = await reviewEvidence(tx, e, s, grants, phase);
+    const { planner } = (await EmployeeModelCatalog.load(tx)).resolve(e);
+    if (request.guard || !planner) {
+      await this.resolveReview(
+        tx,
+        s,
+        e,
+        grants,
+        request,
+        request.guard ?? askOwner,
+        null,
+        refs,
+      );
+      return;
+    }
+    // Count reviewer calls separately from the work that generated the exact
+    // proposal. In particular, do not clear the saved task body on retry.
+    await tx.employeeRun.update({
+      where: { id: s.runId },
+      data: { calls: { increment: 1 }, status: "running" },
+    });
+    return { review: true, model: planner, request, refs };
+  }
+  private async resolveReview(
+    tx: Tx,
+    s: Item,
+    e: ProjectEmployee,
+    grants: Set<string>,
+    request: ReviewEvidence,
+    assessment: Assessment,
+    model: string | null,
+    refs: SourceRef[],
+  ) {
+    const { phase, digest, evidenceHash } = request;
+    await tx.employeeActionReview.create({
+      data: {
+        workId: s.id,
+        runId: s.runId,
+        revision: s.run.revision,
+        policyRevision: e.revision,
+        phase,
+        digest,
+        evidenceHash,
+        model,
+        ...assessment,
+      },
+    });
+    if (assessment.outcome !== "allow") {
+      const deny = assessment.outcome === "deny";
+      await this.settle(tx, s, e, {
+        state: deny ? "denied" : "review",
+        decision: deny ? "auto_denied" : null,
+        reviewerId: deny ? e.id : null,
+        reviewedAt: deny ? new Date() : null,
+        digest,
+        result:
+          phase === "task"
+            ? s.result
+            : phase === "checkpoint"
+              ? "VERIFY_SESSION_CHECKPOINT"
+              : s.instruction,
+      });
+      if (deny) await this.attention(tx, s, e, "AUTO_DENIED");
+      return;
+    }
+    const approval = {
+      decision: "auto_review",
+      reviewerId: e.id,
+      reviewedAt: new Date(),
+      digest,
+    };
+    if (phase === "checkpoint") {
+      const media = sessionTarget(s.target).plugin;
+      await this.settle(tx, s, e, {
+        ...approval,
+        state: media ? "queued" : "done",
+        dueAt: new Date(),
+        result: media ? "SAVING_SESSION_OUTPUT" : null,
+        sourceRefs: refsJson([
+          ...refs.filter((r) => r.type !== "session" || r.id !== s.artifactId),
+          { type: "session", id: s.artifactId!, version: digest },
+        ]),
+      });
+      return;
+    }
+    if (phase === "task") {
+      const taskId = await createEmployeeTask(
+        tx,
+        e,
+        { ...s, ...approval },
+        s.result!,
+      );
+      await this.settle(tx, s, e, {
+        ...approval,
+        state: "done",
+        artifactId: taskId,
+        sourceRefs: refsJson([
+          ...refs,
+          {
+            type: "task",
+            id: taskId,
+            version: fingerprint([s.title, s.result!, 1]),
+          },
+        ]),
+      });
+      return;
+    }
+    const resolved = await approveAssignment(
+      tx,
+      e,
+      { ...s, ...approval },
+      grants,
+    );
+    await this.settle(tx, s, e, {
+      ...approval,
+      ...resolved,
+      state: "queued",
+      result: null,
+      dueAt: new Date(),
+    });
+  }
+  private async routeDelay(tx: Tx, s: Item, e: ProjectEmployee) {
+    const language = (s.target as { language: "en" | "ru" | "uz" }).language;
+    await notice(
+      tx,
+      e,
+      s.run,
+      "routing-delay",
+      {
+        en: "I received your message. I couldn’t interpret it yet. I’ll retry automatically before taking any action.",
+        ru: "Сообщение получил. Пока не удалось его обработать. Повторю попытку автоматически. Никаких действий ещё не предпринимал.",
+        uz: "Xabaringizni oldim. Hozircha uni qayta ishlay olmadim. Avtomatik ravishda qayta urinaman. Hali hech qanday ish boshlamadim.",
+      }[language],
+    );
   }
   private async prepare(
     tx: Tx,
@@ -194,10 +426,12 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     e: ProjectEmployee,
     grants: Set<string>,
   ): Promise<Job | undefined> {
-    const deps = await tx.employeeWork.findMany({
-      where: { runId: s.runId, key: { in: s.dependencies } },
-      orderBy: { key: "asc" },
-    });
+    const deps = s.dependencies.length
+      ? await tx.employeeWork.findMany({
+          where: { runId: s.runId, key: { in: s.dependencies } },
+          orderBy: { key: "asc" },
+        })
+      : [];
     if (
       deps.some((d) => d.state !== "done") ||
       deps.length !== s.dependencies.length
@@ -220,6 +454,41 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       : [];
     if (sources.length !== refs.length)
       throw new ConflictException("SOURCE_CHANGED");
+    if (s.kind === "route") {
+      const catalog = await EmployeeModelCatalog.load(tx);
+      const { planner } = catalog.resolve(e);
+      if (!planner) {
+        await this.routeDelay(tx, s, e);
+        await this.settle(tx, s, e, {
+          state: "queued",
+          result: "MODEL_UNCONFIGURED",
+          dueAt: new Date(Date.now() + 30000),
+        });
+        return;
+      }
+      const context = await conversation(tx, e, s, grants);
+      const fast =
+        !context.input.pendingChange &&
+        planner.providerId === "openai" &&
+        s.attempts === 0 &&
+        process.env.PROBOXAI_EMPLOYEE_OPENAI_DECISIONS === "on"
+          ? catalog.models.find((m) => m.key === "openai:" + decisionsModel)
+          : undefined;
+      const model = fast ?? planner;
+      if (!e.plannerModel && planner.providerId !== "gateway")
+        await tx.projectEmployee.update({
+          where: { id: e.id },
+          data: catalog.defaults(),
+        });
+      await this.recordAttempt(tx, s, model.key);
+      return { route: true, context, model, decisions: !!fast, refs };
+    }
+    if (s.kind === "browser") {
+      const target = browserTarget(s.target);
+      const ownerText = s.run.message.text + "\n" + e.mandate;
+      admittedBrowserPage(target, ownerText);
+      return { browser: true, target, ownerText, refs };
+    }
     if (s.kind === "design_review") {
       const target = designTarget(s.target);
       const quoted = await tx.employeeMessage.findMany({
@@ -259,23 +528,17 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       return;
     }
     if (s.kind === "search") {
-      const hits = await searchSources(tx, e, grants, {
-        q: s.instruction.slice(0, 180),
+      return {
+        search: true,
+        employee: e,
+        query: s.instruction.slice(0, 180),
         timezone: s.run.message.timezone,
-      });
-      await this.settle(tx, s, e, {
-        state: "done",
-        sourceRefs: refsJson([
-          ...new Map(
-            [...refs, ...hits].map((r) => [r.type + ":" + r.id, r]),
-          ).values(),
-        ]),
-        digest: fingerprint(refsJson(hits)),
-        result: hits.length ? "SOURCE_RESULTS" : "NO_MATCH",
-      });
-      return;
+        messageId: s.run.messageId,
+        refs,
+      };
     }
     if (s.kind === "session") {
+      const revisionOfFile = await replacementFile(tx, e, s);
       if (
         ![
           "sessions.create",
@@ -343,6 +606,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             if (!grants.has("sessions.manage")) throw new ForbiddenException();
             return {
               export: true,
+              revisionOfFile,
               sessionId: s.artifactId,
               generation: session.libraryBinding.generation,
               file,
@@ -351,6 +615,8 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             };
           }
         }
+        if (e.autoReview)
+          return this.prepareReview(tx, s, e, grants, "checkpoint", refs);
         if (e.autonomous) {
           const native = await sessionEvidence(tx, e, s.artifactId);
           if (
@@ -413,12 +679,15 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         // from search results. New destinations belong to this assignment.
         const ownerText = (e.mandate + "\n" + s.run.message.text).toLowerCase();
         const { taskId, jobId, inputRevisionIds } = proposal.target;
+        if (e.autoReview && !s.decision)
+          return this.prepareReview(tx, s, e, grants, "assignment", refs);
         if (
           e.autonomous &&
           !s.decision &&
-          [taskId, jobId, ...inputRevisionIds].every(
-            (id) => id === "new" || ownerText.includes(id),
-          )
+          (revisionOfFile ||
+            [taskId, jobId, ...inputRevisionIds].every(
+              (id) => id === "new" || ownerText.includes(id),
+            ))
         ) {
           const delegated = {
             decision: "delegated",
@@ -456,6 +725,14 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       (s.kind === "draft" && !grants.has("articles.create"))
     )
       throw new ForbiddenException();
+    if (s.kind === "task" && s.result && s.digest && !s.decision) {
+      if (e.autoReview)
+        return this.prepareReview(tx, s, e, grants, "task", refs);
+      if (!e.autonomous) {
+        await this.settle(tx, s, e, { state: "review" });
+        return;
+      }
+    }
     if (
       s.kind === "task" &&
       s.result &&
@@ -482,11 +759,14 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       });
       return;
     }
-    const kind = s.kind === "plan" ? "plan" : "analysis";
+    const kind = s.kind === "plan" || s.kind === "chat" ? s.kind : "analysis";
     const catalog = await EmployeeModelCatalog.load(tx);
     const { planner, worker } = catalog.resolve(e);
-    const model = kind === "plan" ? planner : worker;
-    if (!model || (!e.plannerModel && (!planner || !worker))) {
+    const model = kind === "plan" || kind === "chat" ? planner : worker;
+    if (
+      !model ||
+      (kind !== "chat" && !e.plannerModel && (!planner || !worker))
+    ) {
       // Keep accepted work durable during installation or key rotation. Don't
       // reserve a call, consume retry attempts, or require a manual replay.
       await this.settle(tx, s, e, {
@@ -496,7 +776,6 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       });
       return;
     }
-    await this.recordAttempt(tx, s, model.key);
     if (!e.plannerModel && model.providerId !== "gateway") {
       await tx.projectEmployee.update({
         where: { id: e.id },
@@ -513,9 +792,11 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           ].every((p) => grants.has(p))
         : c === "task"
           ? grants.has("tasks.create")
-          : c === "draft"
-            ? grants.has("articles.create")
-            : true,
+          : c === "browser"
+            ? !!browserConfig()
+            : c === "draft"
+              ? grants.has("articles.create")
+              : true,
     );
     const tools =
       kind === "plan" &&
@@ -523,40 +804,62 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       grants.has("sessions.manage")
         ? await employeeTools(tx, e.projectId, e.ownerId)
         : [];
-    const transcript = await topicContext(tx, s.run);
-    await tx.employeeWork.update({
-      where: { id: s.id },
-      data: { contextMessageIds: transcript.map((m) => m.id) },
+    const transcript = await topicContext(tx, s.run, {
+      employee: e,
+      grants,
+      refs,
     });
-    if (s.run.message.replyToId) {
-      const anchor = await tx.employeeMessage.findFirst({
-        where: { id: s.run.message.replyToId, topicId: s.run.topicId },
-        select: {
-          id: true,
-          resultWork: { select: { result: true, sourceRefs: true } },
-        },
-      });
-      const quote = transcript.find((m) => m.id === anchor?.id);
-      if (
-        quote &&
-        anchor?.resultWork?.result &&
-        sourceRefs(anchor.resultWork.sourceRefs).every((ref) =>
-          sources.some(
-            (hit) =>
-              hit.type === ref.type &&
-              hit.id === ref.id &&
-              hit.version === ref.version,
-          ),
-        )
-      )
-        quote.text = anchor.resultWork.result.slice(0, 6000);
+    const memories = await recallMemories(tx, e, s.run.message.text);
+    for (const m of memories) {
+      if (!refs.some((ref) => ref.type === "memory" && ref.id === m.id))
+        refs.push({
+          type: "memory",
+          id: m.id,
+          version: memoryVersion(m),
+        });
     }
+    const focus =
+      s.target &&
+      typeof s.target === "object" &&
+      !Array.isArray(s.target) &&
+      typeof s.target.initiativeId === "string"
+        ? { initiativeId: s.target.initiativeId }
+        : null;
+    await this.recordAttempt(
+      tx,
+      s,
+      model.key,
+      transcript.map((m) => m.id),
+    );
     return {
       kind,
       model,
       refs,
+      ...(kind === "chat" &&
+      capabilities.includes("search") &&
+      ((s.target as { lookup?: boolean } | null)?.lookup ??
+        (!s.run.message.replyToId && transcript.length === 1))
+        ? {
+            lookup: {
+              employee: e,
+              query: recallsLastNight(s.run.message.text)
+                ? s.run.message.text.slice(0, 180)
+                : ((s.target as { query?: string } | null)?.query ??
+                  s.run.message.text.slice(0, 180)),
+              messageId: s.run.messageId,
+              timezone: s.run.message.timezone,
+            },
+          }
+        : {}),
       recovery: { reason: s.result, attempts: s.attempts, step: s.kind },
       context: {
+        ...(kind === "plan" && capabilities.includes("browser")
+          ? {
+              browserInstructions:
+                "Read owner-provided public HTTPS pages only. Use a browser step with target {url,actions:[{kind,text}]}. Omit query strings and fragments by asking for a public link. Up to six actions can expand an exact disclosure label, find visible text, read a table by text or list headings. Use kinds expand, find, table or headings. This browser cannot log in, execute page scripts, submit forms or change sites. Quote the verified URL in your answer.",
+              browserHosts: browserConfig()?.hosts,
+            }
+          : {}),
         ...(kind === "plan" && capabilities.includes("session")
           ? {
               sessionTools: tools.map(({ tool, disabled }) => ({
@@ -588,10 +891,29 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
                 "For design_review use target {url} with the owner's exact versioned Figma frame link. The owner reviews it and the broker records the decision; do not claim Figma was changed.",
             }
           : {}),
+        ...(kind === "plan"
+          ? {
+              requiredOutputs: requiredOutputs(s),
+              ...(s.result === "DELIVERABLE_NOT_PLANNED"
+                ? {
+                    correction:
+                      "Your previous response did not provide the required deliverables. Use the correct operation for every requested output or ask a concrete prerequisite question.",
+                  }
+                : {}),
+            }
+          : {}),
         name: e.name,
+        ...(s.kind === "draft" && s.replacesWorkId
+          ? { previousDraft: await priorDraft(tx, e, s) }
+          : {}),
         mandate: e.mandate,
         autonomous: e.autonomous,
-        capabilities,
+        autoReview: e.autoReview,
+        capabilities: kind === "chat" ? [] : capabilities,
+        ...(kind === "chat"
+          ? { currentWork: await workProgress(tx, e, focus) }
+          : {}),
+        memories,
         now: new Date().toISOString(),
         timezone: s.run.message.timezone,
         revision: s.run.revision,
@@ -602,22 +924,37 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         dependencies: deps.map((d) => ({
           key: d.key,
           title: d.title,
-          result: d.result?.slice(0, 2400),
+          kind: d.kind,
+          ...(d.kind === "question" ? { question: d.instruction } : {}),
+          result: d.result?.slice(0, d.kind === "browser" ? 8000 : 6000),
           artifactId: d.artifactId,
         })),
-        sources: sources.map((x) => ({
-          type: x.type,
-          at: x.at,
-          id: x.id,
-          version: x.version,
-          title: x.title,
-          excerpt: x.excerpt,
-        })),
+        sources: sources
+          .filter(
+            (x) => x.type !== "memory" || !memories.some((m) => m.id === x.id),
+          )
+          .slice(0, 16)
+          .map((x) => ({
+            type: x.type,
+            at: x.at,
+            id: x.id,
+            version: x.version,
+            title: x.title,
+            excerpt: x.excerpt,
+            href: x.href,
+          })),
       },
     };
   }
   private async exportMedia(claim: Claim, job: Extract<Job, { export: true }>) {
-    const { employee: e, sessionId, file, generation, refs } = job;
+    const {
+      employee: e,
+      sessionId,
+      file,
+      generation,
+      refs,
+      revisionOfFile,
+    } = job;
     if (!this.assets) throw new ConflictException("SESSION_NEEDS_VERIFICATION");
     const selected = await this.assets.select(
       e.ownerId,
@@ -628,64 +965,22 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         relativePath: file.name,
         generation,
       },
+      revisionOfFile,
     );
     if (selected.sha256 !== file.sha256 || selected.size !== file.size)
       throw new ConflictException("SESSION_NEEDS_VERIFICATION");
-    const saved = await this.assets.save(
-      e.ownerId,
-      e.projectId,
-      selected.id,
-      async (tx, intent) => {
-        // Library scope holds the workspace share lock until commit. Check the
-        // exact lease again after object storage I/O, before publishing a revision.
-        const current = await tx.employeeWork.findFirst({
-          where: {
-            id: claim.id,
-            fence: claim.fence,
-            state: "leased",
-            leaseUntil: { gt: new Date() },
-            artifactId: sessionId,
-            run: {
-              status: { notIn: stoppedRuns },
-              policyRevision: e.revision,
-              topic: {
-                employee: { id: e.id, revision: e.revision, paused: false },
-              },
-            },
-          },
-        });
-        if (
-          !current ||
-          !authorizedAssignment(current, e) ||
-          intent.sessionId !== sessionId ||
-          intent.sha256 !== file.sha256
-        )
-          throw new ConflictException("SESSION_NEEDS_VERIFICATION");
-        const grants = await employeeAccess(tx, ownerOf(e), e.projectId);
-        if (!grants.has("sessions.manage") || !grants.has("sessions.read"))
-          throw new ForbiddenException();
-        if (
-          (await searchSources(tx, e, grants, { q: "" }, refs)).length !==
-          refs.length
-        )
-          throw new ConflictException("SOURCE_CHANGED");
-      },
-    );
-    if (!saved.revisionId)
-      throw new ConflictException("SESSION_NEEDS_VERIFICATION");
-    const revisionId = saved.revisionId;
-    await this.fenced(claim, async (tx, s, current) => {
-      const revision = await availableRevision(tx, e.projectId, revisionId);
-      if (revision.sessionId !== sessionId || revision.sha256 !== file.sha256)
-        throw new ConflictException("SESSION_NEEDS_VERIFICATION");
-      const entry = await tx.libraryEntry.findUniqueOrThrow({
-        where: { id: revision.entryId },
-      });
+    let published = false;
+    const deliver = async (
+      tx: Tx,
+      s: Item,
+      current: ProjectEmployee,
+      entry: { id: string; updatedAt: Date },
+    ) => {
       await this.settle(tx, s, current, {
         state: "done",
         result: file.name,
         sourceRefs: refsJson([
-          ...refs,
+          ...refs.filter((r) => r.type !== "file" || r.id !== entry.id),
           {
             type: "file",
             id: entry.id,
@@ -702,10 +997,93 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         "employee",
         s.id,
       );
+    };
+    const saved = await this.assets.save(
+      e.ownerId,
+      e.projectId,
+      selected.id,
+      async (tx, intent) => {
+        // Library scope holds the workspace share lock until commit. Check the
+        // exact lease again after object storage I/O, before publishing a revision.
+        await tx.$queryRaw`SELECT id FROM "EmployeeWork" WHERE id=${claim.id} FOR UPDATE`;
+        const current = await tx.employeeWork.findFirst({
+          where: {
+            id: claim.id,
+            fence: claim.fence,
+            state: "leased",
+            leaseUntil: { gt: new Date() },
+            artifactId: sessionId,
+            run: {
+              status: { notIn: stoppedRuns },
+              topic: {
+                employee: {
+                  id: e.id,
+                  ownerId: e.ownerId,
+                  projectId: e.projectId,
+                  workspaceId: e.workspaceId,
+                  paused: false,
+                },
+              },
+            },
+          },
+          include,
+        });
+        // A name/photo edit advances the settings revision, but it does not
+        // replace the lease. A policy change always increments the work fence.
+        const live = current?.run.topic.employee;
+        if (
+          !current ||
+          !live ||
+          current.run.policyRevision !== live.revision ||
+          !live.capabilities.includes("session") ||
+          !authorizedAssignment(current, live) ||
+          intent.sessionId !== sessionId ||
+          intent.requestId !== claim.id ||
+          (intent.fileId ?? undefined) !== revisionOfFile ||
+          (revisionOfFile &&
+            (intent.fileId !== revisionOfFile ||
+              (await replacementFile(tx, live, current)) !== revisionOfFile)) ||
+          intent.sha256 !== file.sha256
+        )
+          throw new ConflictException("SESSION_NEEDS_VERIFICATION");
+        const grants = await employeeAccess(tx, ownerOf(e), e.projectId);
+        if (!grants.has("sessions.manage") || !grants.has("sessions.read"))
+          throw new ForbiddenException();
+        if (
+          (await searchSources(tx, e, grants, { q: "" }, refs)).length !==
+          refs.length
+        )
+          throw new ConflictException("SOURCE_CHANGED");
+        return async (entry) => {
+          if (revisionOfFile && entry.id !== revisionOfFile)
+            throw new ConflictException("SESSION_NEEDS_VERIFICATION");
+          await deliver(tx, current, live, entry);
+          published = true;
+        };
+      },
+    );
+    if (published) return;
+    // Reconcile a receipt already saved by an earlier worker version.
+    if (!saved.revisionId)
+      throw new ConflictException("SESSION_NEEDS_VERIFICATION");
+    const revisionId = saved.revisionId;
+    await this.fenced(claim, async (tx, s, current) => {
+      const revision = await availableRevision(tx, e.projectId, revisionId);
+      if (
+        revision.sessionId !== sessionId ||
+        revision.sha256 !== file.sha256 ||
+        (revisionOfFile && revision.entryId !== revisionOfFile)
+      )
+        throw new ConflictException("SESSION_NEEDS_VERIFICATION");
+      const entry = await tx.libraryEntry.findUniqueOrThrow({
+        where: { id: revision.entryId },
+      });
+      await deliver(tx, s, current, entry);
     });
   }
 
   private async execute(claim: Claim) {
+    let usingDecisions = false;
     let submittingSession = false;
     let savingFile = false;
     const ac = new AbortController();
@@ -727,7 +1105,132 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           .catch(() => ac.abort());
       }, 10000);
       heartbeat.unref();
-      if ("export" in job) {
+      if ("review" in job) {
+        const recommendation = await this.models.review(
+          job.model,
+          job.request.evidence,
+          ac.signal,
+        );
+        await this.fenced(claim, async (tx, s, e, grants) => {
+          if (
+            !e.autoReview ||
+            e.autonomous ||
+            (job.refs.length &&
+              (await searchSources(tx, e, grants, { q: "" }, job.refs))
+                .length !== job.refs.length)
+          )
+            throw new ConflictException("SOURCE_CHANGED");
+          const current = await reviewEvidence(
+            tx,
+            e,
+            s,
+            grants,
+            job.request.phase,
+          );
+          const verdict: Assessment =
+            current.evidenceHash !== job.request.evidenceHash
+              ? { outcome: "ask", risk: "unknown", reason: "changed" }
+              : (current.guard ?? recommendation);
+          await this.resolveReview(
+            tx,
+            s,
+            e,
+            grants,
+            current,
+            verdict,
+            job.model.key,
+            job.refs,
+          );
+        });
+      } else if ("route" in job) {
+        usingDecisions = job.decisions;
+        const result = await this.models.decide(
+          job.model,
+          job.context.input,
+          ac.signal,
+          job.decisions,
+        );
+        usingDecisions = false;
+        await this.fenced(claim, async (tx, s, e, grants) => {
+          if (
+            job.refs.length &&
+            (await searchSources(tx, e, grants, { q: "" }, job.refs)).length !==
+              job.refs.length
+          )
+            throw new ConflictException("SOURCE_CHANGED");
+          await applyDecision(tx, e, s, grants, job.context, result);
+        });
+      } else if ("browser" in job) {
+        const result = await readBrowserPage(
+          job.target,
+          job.ownerText,
+          ac.signal,
+        );
+        await this.fenced(claim, async (tx, s, e, grants) => {
+          admittedBrowserPage(
+            browserTarget(s.target),
+            s.run.message.text + "\n" + e.mandate,
+          );
+          if (
+            (await searchSources(tx, e, grants, { q: "" }, job.refs)).length !==
+            job.refs.length
+          )
+            throw new ConflictException("SOURCE_CHANGED");
+          await this.settle(tx, s, e, {
+            state: "done",
+            sourceRefs: refsJson(job.refs),
+            result,
+            digest: fingerprint([job.target, result]),
+          });
+        });
+      } else if ("search" in job) {
+        const { items, status } = await searchProject(
+          this.db,
+          ownerOf(job.employee),
+          job.employee.projectId,
+          {
+            q: job.query,
+            timezone: job.timezone,
+            excludeMessageId: job.messageId,
+            limit: 8,
+          },
+          ac.signal,
+        );
+        await this.fenced(claim, async (tx, s, e, grants) => {
+          const refs = [
+            ...new Map(
+              [...job.refs, ...items].map((r) => [r.type + ":" + r.id, r]),
+            ).values(),
+          ];
+          if (
+            job.refs.some(
+              (r) =>
+                !refs.some(
+                  (v) =>
+                    v.type === r.type &&
+                    v.id === r.id &&
+                    v.version === r.version,
+                ),
+            ) ||
+            (await searchSources(tx, e, grants, { q: "" }, refs)).length !==
+              refs.length
+          )
+            throw new ConflictException("SOURCE_CHANGED");
+          await this.settle(tx, s, e, {
+            state: "done",
+            sourceRefs: refsJson(refs),
+            digest: fingerprint(refsJson(items)),
+            result:
+              status === "degraded"
+                ? "SEARCH_DEGRADED"
+                : status === "unavailable"
+                  ? "SOURCE_UNAVAILABLE"
+                  : items.length
+                    ? "SOURCE_RESULTS"
+                    : "NO_MATCH",
+          });
+        });
+      } else if ("export" in job) {
         savingFile = true;
         await this.exportMedia(claim, job);
       } else if ("session" in job) {
@@ -740,6 +1243,38 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           }),
         );
       } else {
+        if (job.lookup) {
+          const { employee, query, messageId, timezone } = job.lookup;
+          const found = await searchProject(
+            this.db,
+            ownerOf(employee),
+            employee.projectId,
+            { q: query, timezone, excludeMessageId: messageId, limit: 5 },
+            ac.signal,
+          );
+          const additions = found.items.filter(
+            (item) =>
+              !job.refs.some((r) => r.type === item.type && r.id === item.id),
+          );
+          job.refs.push(...additions);
+          if (
+            !(await this.fenced(claim, async (tx, _s, e, g) => {
+              if (
+                !e.capabilities.includes("search") ||
+                (await searchSources(tx, e, g, { q: "" }, job.refs)).length !==
+                  job.refs.length
+              )
+                throw new ConflictException("SOURCE_CHANGED");
+              return true;
+            }))
+          )
+            return true;
+          job.context = {
+            ...job.context,
+            searchStatus: found.status,
+            sources: [...(job.context.sources as unknown[]), ...additions],
+          };
+        }
         const output = await this.models.generate(
           job.kind,
           job.model,
@@ -761,6 +1296,17 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           };
           if (s.kind === "plan") {
             const plan = output.value as Plan;
+            const missing = missingOutputs(plan, requiredOutputs(s));
+            if (missing.length) {
+              const retry = s.attempts === 1;
+              await this.settle(tx, s, e, {
+                ...usage,
+                state: retry ? "queued" : "blocked",
+                result: "DELIVERABLE_NOT_PLANNED",
+                dueAt: new Date(),
+              });
+              return;
+            }
             if ("answer" in plan)
               await notice(
                 tx,
@@ -772,31 +1318,24 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
                 job.refs.length ? s.id : undefined,
               );
             else {
-              const rows: Prisma.EmployeeWorkCreateManyInput[] = plan.steps.map(
-                (p) => {
-                  const denied =
-                    p.kind !== "question" && !e.capabilities.includes(p.kind);
-                  return {
-                    runId: s.runId,
-                    ...p,
-                    sourceRefs: refsJson(job.refs),
-                    target: p.target ? { ...p.target } : undefined,
-                    state: denied ? "denied" : "queued",
-                    result: denied ? refused : null,
-                  };
-                },
-              );
-              if (plan.steps.length > 1 || plan.steps[0]?.kind === "search")
-                rows.push({
-                  runId: s.runId,
-                  key: "_delivery",
-                  kind: "summary",
-                  title: "Integrated result",
-                  instruction:
-                    "Synthesize the deliverables and decisions. Identify what was actually verified and any remaining limitations.",
-                  dependencies: plan.steps.map((p) => p.key),
+              const earlier = s.dependencies.length
+                ? await tx.employeeWork.findMany({
+                    where: { runId: s.runId },
+                    select: { key: true, instruction: true, kind: true },
+                  })
+                : [];
+              const rows = planningRows(s, e, plan, job.refs, earlier);
+              if (!rows) {
+                await this.settle(tx, s, e, {
+                  ...usage,
+                  state: "blocked",
+                  result: "REPEATED_PLAN",
                 });
+                return;
+              }
               await tx.employeeWork.createMany({ data: rows });
+              if (rows.some((row) => row.state === "denied"))
+                await this.attention(tx, s, e, refused);
             }
             await this.settle(tx, s, e, {
               ...usage,
@@ -810,7 +1349,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             if (!grants.has("tasks.create")) throw new ForbiddenException();
             await this.settle(tx, s, e, {
               ...usage,
-              state: e.autonomous ? "queued" : "review",
+              state: e.autonomous || e.autoReview ? "queued" : "review",
               dueAt: new Date(),
               result: body,
               ...(await reviewTask(tx, e, s.title, body)),
@@ -830,7 +1369,9 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             ...(artifactId && s.kind === "draft"
               ? {
                   sourceRefs: refsJson([
-                    ...job.refs,
+                    ...job.refs.filter(
+                      (r) => r.type !== "draft" || r.id !== artifactId,
+                    ),
                     {
                       type: "draft",
                       id: artifactId,
@@ -843,9 +1384,13 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           });
           if (
             s.kind === "summary" ||
+            s.kind === "chat" ||
             (s.kind === "analysis" &&
               !(await tx.employeeWork.count({
-                where: { runId: s.runId, kind: "summary" },
+                where: {
+                  runId: s.runId,
+                  OR: [{ kind: "summary" }, { dependencies: { has: s.key } }],
+                },
               })))
           )
             await notice(
@@ -876,6 +1421,46 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           return;
         }
         const failure = safeFailure(err);
+        if (s.kind === "route") {
+          if (usingDecisions && failure !== "MODEL_REFUSED") {
+            // A distinct reservation accounts for the selected planner fallback.
+            await this.settle(tx, s, e, {
+              state: "queued",
+              result: failure,
+              dueAt: new Date(),
+            });
+            return;
+          }
+          const language = (s.target as { language: "en" | "ru" | "uz" })
+            .language;
+          if (
+            err instanceof HttpException ||
+            failure === "MODEL_REFUSED" ||
+            (s.attempts >= 2 &&
+              [
+                "MODEL_JSON_INVALID",
+                "MODEL_OUTPUT_TRUNCATED",
+                "MODEL_RESPONSE_INVALID",
+              ].includes(failure))
+          ) {
+            await notice(
+              tx,
+              e,
+              s.run,
+              "clarify",
+              failure === "MODEL_REFUSED"
+                ? {
+                    en: "I couldn’t process this request. I haven’t changed anything.",
+                    ru: "Не удалось обработать запрос. Ничего не менял.",
+                    uz: "So‘rovni bajara olmadim. Hech narsani o‘zgartirmadim.",
+                  }[language]
+                : clarifications[language],
+            );
+            await this.settle(tx, s, e, { state: "done", result: failure });
+            return;
+          }
+          await this.routeDelay(tx, s, e);
+        }
         const result =
           s.artifactId &&
           s.kind === "session" &&

@@ -6,6 +6,7 @@ import { pluginProfileMismatch } from "../plugins/plugin-types";
 import {
   captureInteraction,
   claimInteraction,
+  imageGuidance,
   interactionKey,
   questionsOf,
   validateAnswers,
@@ -1489,15 +1490,20 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       )
         return null;
       let employeeTool: Delegation | undefined;
+      let replacesWorkId: string | null = null;
+      let referenceRevisionId: string | undefined;
       try {
-        if (session.employeeWorkId)
-          employeeTool = (
-            await employeeSessionAuthority(
-              tx,
-              session.employeeWorkId,
-              session.id,
-            )
-          ).tool;
+        if (session.employeeWorkId) {
+          const assignment = await employeeSessionAuthority(
+            tx,
+            session.employeeWorkId,
+            session.id,
+          );
+          employeeTool = assignment.tool;
+          replacesWorkId = assignment.step.replacesWorkId;
+          if (replacesWorkId)
+            referenceRevisionId = assignment.target.inputRevisionIds[0];
+        }
         await this.assertManager(
           turn.requestedById ?? "",
           sessionId,
@@ -1623,6 +1629,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         mode,
         managedGeneration,
         employeeTool,
+        replacesWorkId,
+        referenceRevisionId,
       };
     });
     if (!claimed) return;
@@ -1640,6 +1648,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     try {
       let managedPrompt = executionPrompt;
       let pinnedPaths: string[] = [];
+      let reference:
+        { path: string; sha256: string; workId: string } | undefined;
       if (claimed.employeeTool && session.employeeWorkId) {
         const name = mediaFile(
           claimed.employeeTool.tool,
@@ -1662,6 +1672,22 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           managedGeneration!,
         );
         pinnedPaths = inputs.map((input) => input.path);
+        if (
+          claimed.replacesWorkId &&
+          claimed.employeeTool?.tool === "image-editor"
+        ) {
+          if (
+            inputs.length !== 1 ||
+            !claimed.referenceRevisionId ||
+            inputs[0]!.revisionId !== claimed.referenceRevisionId
+          )
+            throw new Error("IMAGE_REFERENCE_INVALID");
+          reference = {
+            path: inputs[0]!.path,
+            sha256: inputs[0]!.sha256,
+            workId: claimed.replacesWorkId,
+          };
+        }
         managedPrompt +=
           "\n\nRead-only pinned inputs (workspace-relative paths): " +
           JSON.stringify(inputs);
@@ -1679,6 +1705,19 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
                 employeeImage: {
                   workId: session.employeeWorkId,
                   pinnedPaths,
+                  reference,
+                  guidance: (acknowledged, exporting) =>
+                    this.prisma.$transaction((tx) =>
+                      imageGuidance(
+                        tx,
+                        session.employeeWorkId!,
+                        sessionId,
+                        turnId,
+                        this.owner,
+                        acknowledged,
+                        exporting,
+                      ),
+                    ),
                   beforeRequest: (additional: boolean) =>
                     this.maySpawn(
                       sessionId,
@@ -2695,6 +2734,11 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       });
   }
   async onModuleInit() {
+    if (
+      process.env.PROBOXAI_EMPLOYEE_PROCESS_ONLY === "true" &&
+      process.env.PROBOXAI_EMPLOYEE_LANE === "chat"
+    )
+      return;
     await this.reconcileExpiredRuns().catch(() =>
       this.logger.error("Session recovery unavailable"),
     );

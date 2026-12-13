@@ -1,0 +1,141 @@
+// Explicit, bounded live evaluation. This does not load project data or start
+// a worker. Each selected example makes one request without automatic retries.
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+require("ts-node/register/transpile-only");
+const { EmployeeModel } = require("../src/employees/employee-model.ts");
+const { checkedDecision } = require("../src/employees/employee-routing.ts");
+const {
+  nativeModelPattern,
+  providerKey,
+} = require("../src/employees/employee-model-catalog.ts");
+const [mode, key, ...selection] = process.argv.slice(2);
+if (
+  mode !== "--live" ||
+  !nativeModelPattern.test(key) ||
+  selection.some((n) => !/^\d+$/.test(n))
+)
+  throw new Error("Use --live provider:model [case numbers]");
+const providerId = key.split(":")[0],
+  model = key.slice(providerId.length + 1);
+if (!providerKey(providerId)) throw new Error("Missing provider key");
+const planner = {
+  key,
+  providerId,
+  model,
+  maxTokens: 4096,
+  displayName: "Synthetic evaluation",
+};
+const poster = {
+  target: "A1",
+  status: "running",
+  brief:
+    "Design the spring campaign poster with a headline and call to action.",
+  steps: [{ key: "poster", kind: "session", state: "queued" }],
+};
+const report = {
+  target: "A2",
+  status: "running",
+  brief: "Calculate office expenses for October.",
+  steps: [{ key: "totals", kind: "analysis", state: "leased" }],
+};
+const examples = [
+  ["Could you whip up a poster?", [], "assign", "none", "image"],
+  ["Can you use Uzbek for the headline?", [report, poster], "revise", "A1"],
+  ["Кстати, заголовок на узбекском сделай", [poster, report], "revise", "A1"],
+  ["Hisobot tayyormi? Qancha ish qoldi?", [poster, report], "status", "A2"],
+  ["What if we cancel the poster?", [poster], "chat", "A1"],
+  ["A little punchier, please.", [poster], "revise", "A1"],
+  [
+    "Sarlavhani qisqartiring.",
+    [
+      poster,
+      {
+        ...poster,
+        target: "A2",
+        brief: "Design a winter campaign poster with a short headline.",
+      },
+    ],
+    "clarify",
+    "none",
+  ],
+  ["Would you recommend changing it?", [poster], "chat", "A1"],
+  ["Останови только отчёт по расходам.", [poster, report], "cancel", "A2"],
+  [
+    "Faqat dushanba kuni.",
+    [
+      {
+        ...report,
+        status: "waiting",
+        steps: [
+          {
+            kind: "question",
+            key: "date",
+            state: "review",
+            question: "Qaysi kuni?",
+          },
+        ],
+      },
+    ],
+    "answer",
+    "A2",
+  ],
+];
+const ids = selection.length
+  ? [...new Set(selection.map(Number))]
+  : examples.map((_, i) => i + 1);
+if (ids.some((id) => !examples[id - 1]))
+  throw new Error("Unknown example number");
+const engine = new EmployeeModel();
+let passed = 0,
+  calls = 0;
+for (const id of ids) {
+  const [message, assignments, action, target, output] = examples[id - 1];
+  const input = {
+    name: "Orbit",
+    language: "en",
+    message,
+    assignments,
+    history: [],
+    step: "route",
+    moreAssignments: false,
+  };
+  const before = Date.now();
+  try {
+    calls++;
+    const { value } = await engine.decide(
+      planner,
+      input,
+      AbortSignal.timeout(30000),
+    );
+    const answer = checkedDecision(input, value);
+    const ok =
+      answer.action === action &&
+      (answer.target === target ||
+        (action === "chat" && answer.target === "none")) &&
+      (!output || answer.deliverables.includes(output));
+    if (ok) passed++;
+    console.log(
+      id,
+      ok ? "PASS" : "FAIL",
+      answer.action,
+      answer.target,
+      answer.confidence,
+      answer.deliverables,
+      Date.now() - before,
+      "ms",
+    );
+  } catch (err) {
+    console.error(id, err.code ?? "DECISION_FAILED");
+    break;
+  }
+}
+console.log(
+  "Synthetic examples passed",
+  passed,
+  "of",
+  ids.length,
+  "requests",
+  calls,
+);
+if (passed !== ids.length) process.exitCode = 1;

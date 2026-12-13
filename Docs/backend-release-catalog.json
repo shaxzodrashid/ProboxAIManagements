@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.5.0",
+      "gitRef": "refs/tags/v0.5.0",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.4.19",
       "gitRef": "refs/tags/v0.4.19",
       "channel": "production",
@@ -283,6 +289,41 @@
     }
   ],
   "features": [
+    {
+      "id": "employee-conversation",
+      "title": "Contextual intake, acknowledgement before work, independent chat and assignment corrections",
+      "since": "0.5.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "employee-action-review",
+      "title": "Optional independent review of shared tasks, managed Sessions and output checkpoints",
+      "since": "0.5.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "employee-memory-search",
+      "title": "Sponsor-owned memory, source-linked retrieval and optional project-scoped semantic search",
+      "since": "0.5.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "employee-browser",
+      "title": "Delegated inspection of approved public pages in disposable Chromium",
+      "since": "0.5.0",
+      "state": "foundation",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "employee-delivery-revisions",
+      "title": "Continue from answers, revise private drafts and append verified media revisions",
+      "since": "0.5.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
     {
       "id": "browser-model-catalog-management",
       "title": "Operator Model Catalog and saved model selection repair through the browser gateway",

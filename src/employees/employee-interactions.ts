@@ -147,6 +147,7 @@ export async function claimInteraction(
       sessionId,
       turnId,
       state: "authorized",
+      NOT: { nativeTurnId: { startsWith: "image:" } },
       expiresAt: { gt: new Date() },
     },
     orderBy: { expiresAt: "asc" },
@@ -157,4 +158,82 @@ export async function claimInteraction(
     data: { state: "dispatching", version: { increment: 1 } },
   });
   return changed.count ? row : null;
+}
+
+// Claude's offline editor has no interactive Codex connection. Fold all owner
+// corrections into its next request, ordered by revision. Serialize acceptance
+// with closing the export window so a stale preview cannot win the race.
+export async function imageGuidance(
+  tx: Tx,
+  workId: string,
+  sessionId: string,
+  turnId: string,
+  owner: string,
+  acknowledged: string[],
+  exporting: boolean,
+) {
+  await tx.$queryRaw`SELECT id FROM "EmployeeWork" WHERE id=${workId} FOR UPDATE`;
+  const { step, e, tool, grants } = await employeeSessionAuthority(
+    tx,
+    workId,
+    sessionId,
+  );
+  const live = await tx.proboxAiTurn.findFirst({
+    where: {
+      id: turnId,
+      sessionId,
+      status: "RUNNING",
+      session: {
+        status: "RUNNING",
+        employeeWorkId: workId,
+        runOwner: owner,
+        runLeaseExpiresAt: { gt: new Date() },
+        interruptRequestedAt: null,
+        providerId: "anthropic",
+      },
+    },
+    select: { id: true },
+  });
+  if (!live || tool?.tool !== "image-editor" || !grants.has("sessions.manage"))
+    throw new ConflictException("SESSION_NEEDS_VERIFICATION");
+  const scope = {
+    workId,
+    sessionId,
+    turnId,
+    nativeTurnId: "image:" + turnId,
+    actorId: e.ownerId,
+    kind: "steer",
+    revision: { lte: step.run.revision },
+  };
+  if (acknowledged.length) {
+    const claimed = await tx.employeeInteraction.updateMany({
+      where: { ...scope, state: "dispatching", id: { in: acknowledged } },
+      data: { state: "acknowledged", version: { increment: 1 } },
+    });
+    if (claimed.count !== acknowledged.length)
+      throw new ConflictException("SESSION_NEEDS_VERIFICATION");
+  }
+  const pending = await tx.employeeInteraction.findMany({
+    where: { ...scope, state: { in: ["authorized", "dispatching"] } },
+    orderBy: { revision: "asc" },
+  });
+  if (
+    pending.some(
+      (i) =>
+        !i.summary || i.state !== "authorized" || i.expiresAt <= new Date(),
+    )
+  )
+    throw new ConflictException("SESSION_NEEDS_VERIFICATION");
+  if (pending.length) {
+    await tx.employeeInteraction.updateMany({
+      where: { ...scope, id: { in: pending.map((i) => i.id) } },
+      data: { state: "dispatching", version: { increment: 1 } },
+    });
+  } else if (exporting) {
+    await tx.employeeWork.update({
+      where: { id: workId },
+      data: { steeringClosed: true },
+    });
+  }
+  return pending.map((i) => ({ id: i.id, text: i.summary! }));
 }

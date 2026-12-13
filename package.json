@@ -1,6 +1,6 @@
 {
   "name": "proboxai",
-  "version": "0.4.19",
+  "version": "0.5.0",
   "packageManager": "pnpm@10.13.1",
   "private": true,
   "description": "ProboxAI programmatic coding-session control plane",
@@ -11,6 +11,7 @@
     "build": "nest build",
     "start": "node dist/main.js",
     "start:employee": "node dist/employees/employee-worker.main.js",
+    "start:search": "node dist/employees/employee-index.main.js",
     "start:dev": "nest start --watch",
     "lint": "eslint \"{src,test,prisma}/**/*.ts\" \"scripts/**/*.mjs\" --max-warnings=0",
     "format": "prettier --check \"{src,test}/**/*.ts\"",
@@ -24,6 +25,7 @@
     "test": "jest",
     "test:employee": "node scripts/test-project-employee.mjs",
     "check:employee": "node scripts/check-employee-models.mjs",
+    "evaluate:employee": "node scripts/evaluate-employee-routing.mjs",
     "test:watch": "jest --watch",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",

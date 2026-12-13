@@ -56,6 +56,9 @@ export function sessionTarget(v: unknown, proposal = false): SessionTarget {
 export function authorizedAssignment(step: EmployeeWork, e: ProjectEmployee) {
   return (
     (step.decision === "approve" && step.reviewerId === e.ownerId) ||
+    (step.decision === "auto_review" &&
+      e.autoReview &&
+      step.reviewerId === e.id) ||
     (step.decision === "delegated" && e.autonomous && step.reviewerId === e.id)
   );
 }

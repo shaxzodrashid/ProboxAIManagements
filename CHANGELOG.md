@@ -1,5 +1,23 @@
 # Backend changelog
 
+## 0.5.0 — Conversational project employees
+
+- The inbox accepts one conversation. Each new assignment starts with a saved
+  acknowledgement or a specific question. Chat, project lookup and progress
+  checks can run while the execution workers are busy. Explicit API modes and
+  schedules still work under `/api/v1`.
+- Resolve follow-ups against authorized assignments. Continue after a missing
+  answer or a research step, preserve unrelated work and check actual outputs.
+  Update an unchanged employee draft or append a media revision to its own file.
+- Add an optional **Approve for me** mode with independent review of shared
+  tasks, managed Session assignments and checkpoints. Preserve the existing
+  manual and unattended modes. Review never grants a permission.
+- Add private memory, source-linked retrieval, an optional local E5 index,
+  a public-page reader, sponsor-specific avatars and configurable library identity.
+- Stop older consumers before migration. Follow the
+  [employee rollout and verification guide](Docs/project-employee.md).
+  Optional services and billable model checks require separate configuration.
+
 ## 0.4.19 — Isolated Image Editor Sessions
 
 - A project employee can use its selected Claude worker with an approved local

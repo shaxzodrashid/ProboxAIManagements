@@ -1,6 +1,11 @@
 import { PluginWorker } from "../src/plugins/plugin-worker";
+import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomUUID, createHash } from "node:crypto";
 import {
   ImageWorkspace,
+  imageReference,
   type ImageEditorRpc,
 } from "../src/employees/employee-image-editor";
 import {
@@ -44,6 +49,41 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
+it("supplies only a verified prior PNG as a visual reference for an edit", async () => {
+  const root = await mkdtemp(join(tmpdir(), "employee-reference-"));
+  try {
+    const workId = randomUUID(),
+      revision = randomUUID();
+    const name = "deliverable-" + workId + ".png";
+    const bytes = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    await mkdir(join(root, revision));
+    await writeFile(join(root, revision, name), bytes);
+    const ref = {
+      workId,
+      path: "inputs/" + revision + "/" + name,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+    };
+    expect(await imageReference(root, ref)).toMatchObject({
+      width: 1,
+      height: 1,
+      preview: expect.any(String),
+    });
+    await expect(
+      imageReference(root, { ...ref, workId: randomUUID() }),
+    ).rejects.toThrow("IMAGE_REFERENCE_INVALID");
+    await expect(
+      imageReference(root, { ...ref, path: "inputs/../" + name }),
+    ).rejects.toThrow("IMAGE_REFERENCE_INVALID");
+    await expect(
+      imageReference(root, { ...ref, sha256: "e".repeat(64) }),
+    ).rejects.toThrow("IMAGE_REFERENCE_CHANGED");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 it("uses a local pinned worker only for the authorized Claude image path", async () => {
   expect(imageExecutor(model)).toMatchObject({
     providerId: "anthropic",
@@ -213,6 +253,59 @@ it("keeps tool denial and provider refusals terminal without leaking provider de
     "https://api.anthropic.com/v1/messages",
   );
   expect(network.mock.calls[0]![1]?.body).not.toContain("fixture-secret");
+});
+it("discards an in-flight image export when owner guidance arrives, then acknowledges only the corrected model round", async () => {
+  let done = false,
+    queued = true;
+  const calls: string[] = [];
+  const editor = {
+    get exported() {
+      return done;
+    },
+    prepare: async () => [],
+    perform: async (c: { id: string }) => {
+      calls.push(c.id);
+      done = true;
+      return {};
+    },
+    invalidatePreview: jest.fn(),
+    acknowledgePreview: jest.fn(),
+  };
+  const tool = (id: string) =>
+    Response.json({
+      stop_reason: "tool_use",
+      content: [{ type: "tool_use", id, name: "export_png", input: {} }],
+    });
+  const network = jest
+    .spyOn(global, "fetch")
+    .mockResolvedValueOnce(tool("outdated"))
+    .mockResolvedValueOnce(tool("corrected"));
+  const ack: string[] = [];
+  await composeImage(
+    editor as unknown as ImageWorkspace,
+    model.model,
+    "poster",
+    {
+      workId: "job",
+      pinnedPaths: [],
+      beforeRequest: async () => true,
+      guidance: async (received, exporting) => {
+        ack.push(...received);
+        if (queued && exporting) {
+          queued = false;
+          return [{ id: "revision-two", text: "Use Uzbek" }];
+        }
+        return [];
+      },
+    },
+    new AbortController().signal,
+    async () => {},
+  );
+  expect(calls).toEqual(["corrected"]);
+  expect(ack).toEqual(["revision-two"]);
+  expect(editor.invalidatePreview).toHaveBeenCalledTimes(1);
+  expect(String(network.mock.calls[1]![1]!.body)).toContain("Use Uzbek");
+  expect(String(network.mock.calls[1]![1]!.body)).not.toContain("outdated");
 });
 it("never launches an image job with a personal plugin profile, a different tool or an unrestricted sandbox", async () => {
   const opts = {

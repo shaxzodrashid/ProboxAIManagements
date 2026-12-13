@@ -22,6 +22,7 @@ import {
 import {
   EmployeeDecisionDto,
   EmployeeMessageDto,
+  EmployeeMemoryDto,
   EmployeeRunControlDto,
   EmployeeScheduleDto,
   EmployeeSearchDto,
@@ -29,6 +30,7 @@ import {
 } from "./employee.dto";
 import {
   admit,
+  cancelPending,
   notice,
   openWork,
   refreshRun,
@@ -37,6 +39,7 @@ import {
 import { fingerprint, validTimezone } from "./employee-contract";
 import {
   searchSources,
+  searchProject,
   sourceRefs,
   type SearchHit,
   type SourceRef,
@@ -56,12 +59,27 @@ import { employeeTools } from "./employee-tools";
 import { checkedMedia } from "./employee-output";
 import { sessionTarget } from "./employee-session-policy";
 import { designTarget } from "./employee-design-review";
+import { activeState } from "./employee-chat";
+import { prepareAvatar } from "./employee-avatar";
+import { browserConfig, browserTarget } from "./employee-browser";
+import { listMemories, saveMemory, forgetMemory } from "./employee-memory";
 
 const messageView = (m: EmployeeMessage) => ({
   id: m.id,
   topicId: m.topicId,
   sequence: m.sequence,
   role: m.role,
+  kind:
+    m.requestKey.includes(":attention:") ||
+    m.requestKey.endsWith(":routing-delay")
+      ? "attention"
+      : m.requestKey.endsWith(":ack")
+        ? "acknowledgement"
+        : m.requestKey.endsWith(":status")
+          ? "status"
+          : m.requestKey.includes(":question")
+            ? "question"
+            : "message",
   authorName: m.authorName,
   text: m.text,
   replyToId: m.replyToId,
@@ -78,7 +96,8 @@ export class EmployeesService {
     grants: Set<string>,
     work: Pick<EmployeeWork, "sourceRefs">[],
   ) {
-    const refKey = (r: SourceRef) => JSON.stringify([r.type, r.id, r.version]);
+    const refKey = (r: SourceRef) =>
+      JSON.stringify([r.type, r.id, r.version, r.start, r.match]);
     const all = [
       ...new Map(
         work
@@ -110,110 +129,140 @@ export class EmployeesService {
     runs: (EmployeeRun & { work: EmployeeWork[] })[],
     resolve: (refs: SourceRef[]) => SearchHit[],
   ) {
+    const reviews = await tx.employeeActionReview.findMany({
+      where: { workId: { in: runs.flatMap((r) => r.work.map((w) => w.id)) } },
+      orderBy: { createdAt: "asc" },
+      select: {
+        workId: true,
+        id: true,
+        phase: true,
+        revision: true,
+        outcome: true,
+        risk: true,
+        reason: true,
+        model: true,
+        createdAt: true,
+      },
+    });
     return Promise.all(
       runs.map(async (r) => {
         const items = await Promise.all(
-          r.work.map(async (w) => {
-            const refs = sourceRefs(w.sourceRefs),
-              sources = resolve(refs);
-            const session =
-              w.kind === "session" && w.artifactId
-                ? await sessionEvidence(tx, e, w.artifactId)
-                : null;
-            const readable =
-              refs.length === sources.length &&
-              !(w.kind === "session" && w.artifactId && !session);
-            const interactions = session
-              ? await tx.employeeInteraction.findMany({
-                  where: { workId: w.id },
-                  orderBy: { expiresAt: "desc" },
-                  take: 32,
-                })
-              : [];
-            const state =
-              w.state === "leased"
-                ? w.leaseUntil && w.leaseUntil > new Date()
-                  ? "working"
-                  : "queued"
-                : w.state;
-            const project = "/projects/" + e.projectId;
-            let href: string | null = null;
-            if (w.artifactId && readable) {
-              if (w.kind === "task")
-                href = project + "/tasks?task=" + w.artifactId;
-              if (w.kind === "draft")
-                href = project + "/spaces?draft=" + w.artifactId;
-              if (w.kind === "session" && grants.has("sessions.read"))
-                href = project + "/sessions?sessionId=" + w.artifactId;
-            }
-            return {
-              id: w.id,
-              key: w.key,
-              kind: w.kind,
-              title: readable ? w.title : "Source unavailable",
-              state: readable ? state : "stale",
-              fence: w.fence,
-              dependencies: w.dependencies,
-              model: w.model,
-              result: readable ? w.result : "SOURCE_CHANGED",
-              attempts: w.attempts,
-              retryAt:
-                readable &&
+          r.work
+            .filter((w) => w.kind !== "route" || w.state !== "done")
+            .map(async (w) => {
+              const refs = sourceRefs(w.sourceRefs),
+                sources = resolve(refs);
+              const session =
+                w.kind === "session" && w.artifactId
+                  ? await sessionEvidence(tx, e, w.artifactId)
+                  : null;
+              const readable =
+                refs.length === sources.length &&
+                !(w.kind === "session" && w.artifactId && !session);
+              const interactions = session
+                ? await tx.employeeInteraction.findMany({
+                    where: { workId: w.id },
+                    orderBy: { expiresAt: "desc" },
+                    take: 32,
+                  })
+                : [];
+              const state =
                 w.state === "queued" &&
-                w.result &&
-                w.dueAt > new Date()
-                  ? w.dueAt
-                  : null,
-              target: readable && w.kind === "session" ? w.target : null,
-              destination:
-                readable &&
-                w.kind === "task" &&
-                w.target &&
-                typeof w.target === "object" &&
-                !Array.isArray(w.target) &&
-                typeof w.target.column === "string"
-                  ? w.target.column
-                  : null,
-              designUrl:
-                readable && w.kind === "design_review" && w.digest
-                  ? designTarget(w.target).url
-                  : null,
-              interactions: interactions.map((i) => ({
-                id: i.id,
-                kind: i.kind,
-                state:
-                  ["pending", "authorized", "dispatching", "sent"].includes(
-                    i.state,
-                  ) && i.expiresAt <= new Date()
-                    ? ["sent", "dispatching"].includes(i.state)
-                      ? "needs_verification"
-                      : "expired"
-                    : i.state,
-                questions: questionsOf(i.questions),
-                summary: i.summary,
-                version: i.version,
-                expiresAt: i.expiresAt,
-                disposition: i.disposition,
-              })),
-              href,
-              digest: readable ? w.digest : null,
-              sources: readable ? sources : [],
-              decision: w.decision,
-              reviewedAt: w.reviewedAt,
-            };
-          }),
+                session?.status === "RUNNING" &&
+                session.runLeaseExpiresAt &&
+                session.runLeaseExpiresAt > new Date()
+                  ? "working"
+                  : activeState(w);
+              const project = "/projects/" + e.projectId;
+              let href: string | null = null;
+              if (w.artifactId && readable) {
+                if (w.kind === "task")
+                  href = project + "/tasks?task=" + w.artifactId;
+                if (w.kind === "draft")
+                  href = project + "/spaces?draft=" + w.artifactId;
+                if (w.kind === "session" && grants.has("sessions.read"))
+                  href = project + "/sessions?sessionId=" + w.artifactId;
+              }
+              return {
+                id: w.id,
+                key: w.key,
+                kind: w.kind,
+                title: readable ? w.title : "Source unavailable",
+                state: readable ? state : "stale",
+                fence: w.fence,
+                dependencies: w.dependencies,
+                model: w.model,
+                result: readable ? w.result : "SOURCE_CHANGED",
+                attempts: w.attempts,
+                retryAt:
+                  readable &&
+                  state === "queued" &&
+                  w.result &&
+                  w.dueAt > new Date()
+                    ? w.dueAt
+                    : null,
+                target: readable && w.kind === "session" ? w.target : null,
+                destination:
+                  readable &&
+                  w.kind === "task" &&
+                  w.target &&
+                  typeof w.target === "object" &&
+                  !Array.isArray(w.target) &&
+                  typeof w.target.column === "string"
+                    ? w.target.column
+                    : null,
+                designUrl:
+                  readable && w.kind === "design_review" && w.digest
+                    ? designTarget(w.target).url
+                    : null,
+                browserUrl:
+                  readable && w.kind === "browser" && w.digest
+                    ? browserTarget(w.target).url
+                    : null,
+                interactions: (readable ? interactions : []).map((i) => ({
+                  id: i.id,
+                  kind: i.kind,
+                  state:
+                    ["pending", "authorized", "dispatching", "sent"].includes(
+                      i.state,
+                    ) && i.expiresAt <= new Date()
+                      ? ["sent", "dispatching"].includes(i.state)
+                        ? "needs_verification"
+                        : "expired"
+                      : i.state,
+                  questions: questionsOf(i.questions),
+                  summary: i.summary,
+                  version: i.version,
+                  expiresAt: i.expiresAt,
+                  disposition: i.disposition,
+                })),
+                href,
+                digest: readable ? w.digest : null,
+                sources: readable ? sources : [],
+                decision: w.decision,
+                reviewedAt: w.reviewedAt,
+                reviews: readable
+                  ? reviews.filter((v) => v.workId === w.id)
+                  : [],
+              };
+            }),
         );
         const status =
           r.status === "completed" && items.some((w) => w.state === "stale")
             ? "stale"
             : e.paused && !stoppedRuns.includes(r.status)
               ? "paused"
-              : r.status === "running" &&
-                  !items.some((w) => w.state === "working")
-                ? "queued"
-                : r.status;
+              : r.status === "queued" &&
+                  items.some((w) => w.state === "working")
+                ? "running"
+                : r.status === "running" &&
+                    !items.some((w) => w.state === "working")
+                  ? "queued"
+                  : r.status;
         return {
           id: r.id,
+          lane: r.lane,
+          updatedAt: r.updatedAt,
           topicId: r.topicId,
           messageId: r.messageId,
           initiativeId: r.initiativeId,
@@ -247,6 +296,12 @@ export class EmployeesService {
             sessionTools.includes("image-editor") &&
             !!imageExecutor(catalog.resolve(e).worker),
           alwaysOn: true,
+          browser: !!browserConfig(),
+          separateChat: true,
+          semanticRouting: true,
+          autoReview: true,
+          avatars: true,
+          memory: true,
           sessionTools,
         };
         if (!e) {
@@ -300,15 +355,21 @@ export class EmployeesService {
             orderBy: [{ createdAt: "asc" as const }, { key: "asc" as const }],
           },
         };
-        const [active, last, schedules] = await Promise.all([
+        const [active, chat, last, schedules] = await Promise.all([
           tx.employeeRun.findMany({
-            where: { ...topic, status: { notIn: stoppedRuns } },
+            where: { ...topic, lane: "work", status: { notIn: stoppedRuns } },
             include: order,
             orderBy: { createdAt: "desc" },
             take: 40,
           }),
           tx.employeeRun.findMany({
-            where: { ...topic, status: { in: stoppedRuns } },
+            where: { ...topic, lane: "chat", status: { notIn: stoppedRuns } },
+            include: order,
+            orderBy: { createdAt: "desc" },
+            take: 10,
+          }),
+          tx.employeeRun.findMany({
+            where: { ...topic, lane: "work", status: { in: stoppedRuns } },
             include: order,
             orderBy: { createdAt: "desc" },
             take: 10,
@@ -325,7 +386,7 @@ export class EmployeesService {
             },
           }),
         ]);
-        const runs = [...active, ...last];
+        const runs = [...active, ...chat, ...last];
         // A deep link must still surface the matching controls beyond the
         // recent window, even with arbitrarily many simultaneous initiatives.
         if (found && !runs.some((r) => r.messageId === found.id)) {
@@ -398,7 +459,29 @@ export class EmployeesService {
       { isolationLevel: "RepeatableRead", timeout: 14000 },
     );
   }
-  settings(actor: Scope, p: string, dto: EmployeeSettingsDto) {
+  avatar(actor: Scope, p: string, digest: string) {
+    return this.db.$transaction(
+      async (tx) => {
+        const { employee } = await ownedEmployee(tx, actor, p);
+        if (
+          !/^[a-f0-9]{64}$/.test(digest) ||
+          employee.avatar !== "photo:" + digest
+        )
+          throw unavailable();
+        const image = await tx.employeePortrait.findUnique({
+          where: { employeeId: employee.id },
+          select: { bytes: true },
+        });
+        if (!image) throw unavailable();
+        return Buffer.from(image.bytes);
+      },
+      { isolationLevel: "RepeatableRead" },
+    );
+  }
+  async settings(actor: Scope, p: string, dto: EmployeeSettingsDto) {
+    if (dto.avatar?.startsWith("data:"))
+      await employeeAccess(this.db, actor, p);
+    const avatar = await prepareAvatar(dto.avatar);
     return this.db.$transaction(async (tx) => {
       const grants = await employeeAccess(tx, actor, p, true);
       const key = { projectId: p, ownerId: actor.id },
@@ -429,10 +512,20 @@ export class EmployeesService {
         (workerModel && !plannerModel)
       )
         throw new ConflictException("Employee model is unavailable");
-      const { expectedRevision: _expectedRevision, ...fields } = dto;
+      const {
+        expectedRevision: _expectedRevision,
+        avatar: _avatar,
+        ...fields
+      } = dto;
       const data = {
         ...fields,
-        autonomous: dto.autonomous ?? old?.autonomous ?? false,
+        ...(avatar ? { avatar: avatar.key } : {}),
+        autonomous:
+          dto.autonomous ??
+          (dto.autoReview ? false : (old?.autonomous ?? false)),
+        autoReview:
+          dto.autoReview ??
+          (dto.autonomous ? false : (old?.autoReview ?? false)),
         maxCalls: 0,
         dailyCalls: 0,
         plannerModel,
@@ -441,6 +534,8 @@ export class EmployeesService {
         mandate: fields.mandate.trim(),
         capabilities: [...fields.capabilities].sort(),
       };
+      if (data.autoReview && data.autonomous)
+        throw new BadRequestException("Select only one approval mode");
       const added = data.capabilities.filter(
         (k) => !old?.capabilities.includes(k),
       );
@@ -461,6 +556,16 @@ export class EmployeesService {
         create: { ...key, ...data, workspaceId: actor.workspaceId },
         update: { ...data, revision: { increment: 1 } },
       });
+      if (avatar?.bytes) {
+        const bytes = new Uint8Array(avatar.bytes);
+        await tx.employeePortrait.upsert({
+          where: { employeeId: e.id },
+          create: { employeeId: e.id, bytes },
+          update: { bytes },
+        });
+      } else if (avatar && old?.avatar.startsWith("photo:")) {
+        await tx.employeePortrait.deleteMany({ where: { employeeId: e.id } });
+      }
       if (old) {
         const changed =
           old.mandate !== e.mandate ||
@@ -469,6 +574,22 @@ export class EmployeesService {
           topic: { employeeId: e.id },
           status: { notIn: stoppedRuns },
         };
+        // Renaming an employee or changing its portrait must not cancel a
+        // running request, discard an approval or spend another model call.
+        if (
+          !changed &&
+          old.plannerModel === e.plannerModel &&
+          old.workerModel === e.workerModel &&
+          old.autonomous === e.autonomous &&
+          old.autoReview === e.autoReview &&
+          old.paused === e.paused
+        ) {
+          await tx.employeeRun.updateMany({
+            where: active,
+            data: { policyRevision: e.revision },
+          });
+          return employeeSettings(e);
+        }
         await tx.employeeWork.updateMany({
           where: { run: active, state: "leased" },
           data: { state: "queued", fence: { increment: 1 }, leaseUntil: null },
@@ -501,8 +622,25 @@ export class EmployeesService {
             data: { dueAt: new Date() },
           });
         }
-        if (!changed && old.autonomous !== e.autonomous) {
-          if (e.autonomous) {
+        if (
+          !changed &&
+          (old.autonomous !== e.autonomous || old.autoReview !== e.autoReview)
+        ) {
+          await tx.employeeWork.updateMany({
+            where: {
+              run: active,
+              state: "queued",
+              decision: { in: ["delegated", "auto_review"] },
+            },
+            data: {
+              decision: null,
+              reviewerId: null,
+              reviewedAt: null,
+              fence: { increment: 1 },
+              dueAt: new Date(),
+            },
+          });
+          if (e.autonomous || e.autoReview) {
             // Only steps awaiting action can resume. Declined and ambiguous
             // effects are deliberately excluded from standing delegation.
             await tx.employeeWork.updateMany({
@@ -527,18 +665,6 @@ export class EmployeesService {
                 },
               },
               data: { status: "queued" },
-            });
-          } else {
-            await tx.employeeWork.updateMany({
-              where: { run: active, state: "queued", decision: "delegated" },
-              data: {
-                state: "queued",
-                decision: null,
-                reviewerId: null,
-                reviewedAt: null,
-                fence: { increment: 1 },
-                dueAt: new Date(),
-              },
             });
           }
         }
@@ -575,14 +701,26 @@ export class EmployeesService {
       return admit(tx, employee, dto);
     });
   }
+  memories(actor: Scope, p: string, q?: string, after?: string) {
+    return this.db.$transaction(async (tx) => {
+      const { employee } = await ownedEmployee(tx, actor, p);
+      return listMemories(tx, employee, q, after);
+    });
+  }
+  remember(actor: Scope, p: string, id: string, dto: EmployeeMemoryDto) {
+    return this.db.$transaction(async (tx) => {
+      const { employee } = await ownedEmployee(tx, actor, p, true);
+      return saveMemory(tx, employee, id, dto);
+    });
+  }
+  forget(actor: Scope, p: string, id: string, revision: number) {
+    return this.db.$transaction(async (tx) => {
+      const { employee } = await ownedEmployee(tx, actor, p, true);
+      return forgetMemory(tx, employee, id, revision);
+    });
+  }
   search(actor: Scope, p: string, dto: EmployeeSearchDto) {
-    return this.db.$transaction(
-      async (tx) => {
-        const { employee, grants } = await ownedEmployee(tx, actor, p);
-        return { items: await searchSources(tx, employee, grants, dto) };
-      },
-      { isolationLevel: "RepeatableRead" },
-    );
+    return searchProject(this.db, actor, p, dto);
   }
   decide(actor: Scope, p: string, id: string, dto: EmployeeDecisionDto) {
     return this.db.$transaction(async (tx) => {
@@ -761,34 +899,7 @@ export class EmployeesService {
       if (stoppedRuns.includes(run.status))
         throw new ConflictException("Initiative is closed");
       if (dto.action === "cancel") {
-        const children = await tx.employeeWork.findMany({
-          where: { runId: id, kind: "session", artifactId: { not: null } },
-          select: { artifactId: true },
-        });
-        const pending =
-          children.length &&
-          (await tx.proboxAiSession.count({
-            where: {
-              id: { in: children.map((w) => w.artifactId!) },
-              OR: [
-                { status: { in: ["QUEUED", "RUNNING"] } },
-                { stopConfirmation: "STOP_UNCONFIRMED" },
-              ],
-            },
-          }));
-        const status = pending ? "stopping" : "cancelled";
-        await tx.employeeWork.updateMany({
-          where: { runId: id, state: { in: openWork } },
-          data: {
-            state: "cancelled",
-            fence: { increment: 1 },
-            leaseUntil: null,
-          },
-        });
-        await tx.employeeRun.update({
-          where: { id },
-          data: { status },
-        });
+        const status = await cancelPending(tx, id);
         await notice(
           tx,
           e,
@@ -820,6 +931,8 @@ export class EmployeesService {
               "CALL_BUDGET_EXHAUSTED",
               "EMPLOYEE_EXECUTOR_UNAVAILABLE",
               "TASK_BOARD_UNAVAILABLE",
+              "BROWSER_UNAVAILABLE",
+              "BROWSER_PAGE_UNAVAILABLE",
               "TASK_TARGET_CHANGED",
               "AUTHORITY_CHANGED",
             ],

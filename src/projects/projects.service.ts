@@ -614,9 +614,29 @@ export class ProjectsService {
       this.prisma.$transaction(
         async (tx) => {
           actor = await this.currentProjectReader(actor, tx);
-          const project = await tx.project.findFirst({
+          const row = await tx.project.findFirst({
             where: { id: projectId, workspaceId: actor.workspaceId },
             include: {
+              employees: hasPermission(actor, Permissions.EMPLOYEES_MANAGE_OWN)
+                ? {
+                    where: {
+                      ownerId: actor.id,
+                      workspaceId: actor.workspaceId,
+                    },
+                    select: { name: true, avatar: true },
+                    take: 1,
+                  }
+                : false,
+              libraryEntries: hasPermission(
+                actor,
+                Permissions.PROJECT_FILES_READ,
+              )
+                ? {
+                    where: { id: projectId, kind: "root", trashDepth: 0 },
+                    select: { name: true, icon: true },
+                    take: 1,
+                  }
+                : false,
               creator: { select: { id: true, fullName: true } },
               department: { select: { id: true, name: true, slug: true } },
               initializations: {
@@ -632,7 +652,8 @@ export class ProjectsService {
               },
             },
           });
-          if (!project) throw new NotFoundException("Project not found");
+          if (!row) throw new NotFoundException("Project not found");
+          const { employees, libraryEntries, ...project } = row;
           const isMember = project.members.some(
             (member) => member.userId === actor.id,
           );
@@ -642,11 +663,23 @@ export class ProjectsService {
             throw new ForbiddenException(
               "You do not have access to this project",
             );
+          const navigation = {
+            ...(isMember && employees?.[0]
+              ? { employeeIdentity: employees[0] }
+              : {}),
+            ...(project.status === "READY" &&
+            libraryEntries?.[0] &&
+            (sensitive ||
+              project.creatorId === actor.id ||
+              hasPermission(actor, Permissions.PROJECTS_MANAGE_ALL))
+              ? { libraryIdentity: libraryEntries[0] }
+              : {}),
+          };
           if (!sensitive) {
             const { members: _members, ...publicProject } = project;
-            return { ...publicProject, isMember };
+            return { ...publicProject, isMember, ...navigation };
           }
-          return { ...mapProjectMembers(project), isMember };
+          return { ...mapProjectMembers(project), isMember, ...navigation };
         },
         { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
       ),

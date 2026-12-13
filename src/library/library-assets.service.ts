@@ -186,7 +186,13 @@ export class LibraryAssets {
   begin(a: string, p: string, d: UploadIntent) {
     return this.register(a, p, d);
   }
-  async select(a: string, p: string, s: string, d: SelectExport) {
+  async select(
+    a: string,
+    p: string,
+    s: string,
+    d: SelectExport,
+    revisionOfFile?: string,
+  ) {
     const f = await this.catalog.scope(
       a,
       p,
@@ -209,6 +215,7 @@ export class LibraryAssets {
         folderId: f.jobId,
         requestId: d.requestId,
         name: d.relativePath.split("/").at(-1)!,
+        fileId: revisionOfFile,
         sha256: digest,
         size: data.length,
       },
@@ -285,7 +292,12 @@ export class LibraryAssets {
     a: string,
     p: string,
     id: string,
-    beforeCommit?: (tx: Tx, intent: LibraryIntent) => Promise<void>,
+    beforeCommit?: (
+      tx: Tx,
+      intent: LibraryIntent,
+    ) => Promise<
+      void | ((file: { id: string; updatedAt: Date }) => Promise<void>)
+    >,
   ) {
     const prepare = (tx: Tx) => this.intent(tx, a, p, id);
     const i = await this.catalog.scope(
@@ -331,7 +343,7 @@ export class LibraryAssets {
         }
         if (cur.sessionId)
           await this.fence(tx, a, p, cur.sessionId, cur.generation!, false);
-        if (beforeCommit) await beforeCommit(tx, cur);
+        const publishReceipt = await beforeCommit?.(tx, cur);
         const dest = await entry(tx, p, cur.folderId, true);
         if (dest.trashDepth)
           return receipt(
@@ -424,9 +436,10 @@ export class LibraryAssets {
             objectKey: revisionKey(id),
           },
         });
-        await tx.libraryEntry.update({
+        const published = await tx.libraryEntry.update({
           where: { id: fileId },
           data: { updatedAt: new Date() },
+          select: { id: true, updatedAt: true },
         });
         await audit(tx, p, fileId, a, "revision.saved", {
           revisionId: id,
@@ -434,6 +447,9 @@ export class LibraryAssets {
           jobId: job?.id ?? null,
           sha256: cur.sha256,
         });
+        // A managed employee receipt and the revision it identifies must
+        // become visible together, even if the worker dies just after commit.
+        if (publishReceipt) await publishReceipt(published);
         return receipt(
           await tx.libraryIntent.update({
             where: { id },

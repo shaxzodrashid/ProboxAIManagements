@@ -6,6 +6,44 @@ import { mediaFile } from "./employee-tools";
 import type { RunnerEvent } from "../sessions/proboxai-runner.service";
 const sharp: typeof import("sharp").default = require("sharp");
 
+// Only the server-bound revision of the employee's own prior PNG is eligible
+// for visual comparison. Recheck the immutable byte digest after staging.
+export async function imageReference(
+  inputs: string,
+  reference: { path: string; sha256: string; workId: string },
+) {
+  const parts = reference.path.split("/");
+  if (
+    parts.length !== 3 ||
+    parts[0] !== "inputs" ||
+    !/^[0-9a-f-]{36}$/.test(parts[1]!) ||
+    !/^[0-9a-f-]{36}$/.test(reference.workId) ||
+    parts[2] !== mediaFile("image-editor", reference.workId)
+  )
+    throw new Error("IMAGE_REFERENCE_INVALID");
+  const bytes = await readOutput(inputs, parts.slice(1).join("/"));
+  if (createHash("sha256").update(bytes).digest("hex") !== reference.sha256)
+    throw new Error("IMAGE_REFERENCE_CHANGED");
+  const source = sharp(bytes, { failOn: "error" });
+  const info = await source.metadata();
+  if (info.format !== "png" || !info.width || !info.height)
+    throw new Error("IMAGE_REFERENCE_INVALID");
+  const preview = await source
+    .resize({
+      width: 1200,
+      height: 1200,
+      fit: "inside",
+      withoutEnlargement: true,
+    })
+    .png()
+    .toBuffer();
+  return {
+    width: info.width,
+    height: info.height,
+    preview: preview.toString("base64"),
+  };
+}
+
 type Data = Record<string, unknown>;
 const object = (value: unknown): Data =>
   value && typeof value === "object" && !Array.isArray(value)
@@ -263,6 +301,10 @@ export class ImageWorkspace {
   // Only a subsequent model response can have inspected a preview.
   acknowledgePreview() {
     this.inspected = this.previewed;
+  }
+  invalidatePreview() {
+    this.previewed = undefined;
+    this.inspected = undefined;
   }
   async perform(call: ImageCall) {
     const reject = (detail: string) => ({

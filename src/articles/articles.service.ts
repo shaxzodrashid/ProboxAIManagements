@@ -1,4 +1,4 @@
-import { Injectable } from "@nestjs/common";
+import { ConflictException, Injectable } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { AuthenticatedUser } from "../auth/auth.types";
 import { PrismaService } from "../prisma/prisma.service";
@@ -133,14 +133,28 @@ export class ArticlesService {
     employeeAuthorId: string,
     employeeAuthorName: string,
     article: { id: string; title: string; text: string },
+    previous?: { title: string; text: string },
   ) {
     const key = { projectId, ownerId };
     const current = await tx.articleDraftSpace.findUnique({
       where: { projectId_ownerId: key },
     });
     const forest = current ? decodeForest(current.forest, true) : emptyForest();
-    forest.articles.push({ ...article, parentId: null });
-    forest.readingOrder.push(article.id);
+    if (previous) {
+      const saved = forest.articles.find((a) => a.id === article.id);
+      if (
+        !saved ||
+        saved.title !== previous.title ||
+        saved.text !== previous.text
+      )
+        throw new ConflictException("SOURCE_CHANGED");
+      // Preserve navigation, parent, siblings and every earlier forest version.
+      saved.title = article.title;
+      saved.text = article.text;
+    } else {
+      forest.articles.push({ ...article, parentId: null });
+      forest.readingOrder.push(article.id);
+    }
     await persistForest(tx, key, forest, (current?.revision ?? 0) + 1, {
       employeeAuthorId,
       employeeAuthorName,

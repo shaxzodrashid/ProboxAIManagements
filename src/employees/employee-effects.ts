@@ -92,12 +92,44 @@ export async function createEmployeeDraft(
   s: EmployeeWork,
   articleText: string,
 ) {
+  const previous = s.replacesWorkId ? await priorDraft(tx, e, s) : null;
   return ArticlesService.appendEmployeeDraft(
     tx,
     e.projectId,
     e.ownerId,
     e.id,
     e.name,
-    { id: s.id, title: s.title, text: articleText },
+    { id: previous?.id ?? s.id, title: s.title, text: articleText },
+    previous ?? undefined,
   );
+}
+
+export async function priorDraft(tx: Tx, e: ProjectEmployee, s: EmployeeWork) {
+  const run = await tx.employeeRun.findUniqueOrThrow({
+    where: { id: s.runId },
+  });
+  if (!s.replacesWorkId) throw new ConflictException("SOURCE_CHANGED");
+  const previous = await tx.employeeWork.findFirst({
+    where: {
+      id: s.replacesWorkId,
+      kind: "draft",
+      state: "done",
+      run: {
+        initiativeId: run.initiativeId,
+        revision: { lt: run.revision },
+        topic: { employeeId: e.id },
+      },
+    },
+  });
+  if (
+    !previous?.artifactId ||
+    !previous.result ||
+    previous.digest !== fingerprint(["draft", previous.title, previous.result])
+  )
+    throw new ConflictException("SOURCE_CHANGED");
+  return {
+    id: previous.artifactId,
+    title: previous.title,
+    text: previous.result,
+  };
 }

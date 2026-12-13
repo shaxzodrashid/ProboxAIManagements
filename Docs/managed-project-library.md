@@ -2,11 +2,13 @@
 
 [Product and implementation contract](https://app.notion.com/p/42dc1b7a5bd181e892afcac2a9b9c747)
 
-Open **Marketing** inside a project and choose **Create library** once. The same root appears in **Project Files**. Campaigns group jobs. The job holds the brief, status, owner, linked tasks, published documents, source revisions and Sessions. A job can have several Sessions. Each gets its own working directory. Legacy engineering files and path-based Sessions continue using their existing routes.
+Open **Library** inside a project and choose **Create library** once. The same root appears in **Project Files**. Campaigns group jobs. The job holds the brief, status, owner, linked tasks, published documents, source revisions and Sessions. A job can have several Sessions. Each gets its own working directory. Legacy engineering files and path-based Sessions continue using their existing routes.
+
+The name and icon belong to this project's one shared library. Existing Marketing roots keep their name and megaphone. New libraries use a neutral name and icon. The pencil beside the root title opens **Customize library** for a project creator or manager with file-write access. The API returns `canCustomize` for this capability and verifies it again on every write. Changes preserve job, file and folder IDs, approvals, and the connection to Project Files. Existing `/marketing` links continue to open the same entries under `/library`.
 
 ## Storage and deployment
 
-1. Apply the additive Prisma migration before starting the updated API and frontend. Regenerate the Prisma client as part of the backend build.
+1. Apply the additive Prisma migrations including `20261213010000_employee_and_library_identity` before starting the updated API and frontend. Regenerate the Prisma client as part of the backend build.
 2. Set `MINIO_LIBRARY_BUCKET` to a private bucket using the existing MinIO endpoint and service credentials. If automatic bucket creation is disabled, provision the bucket first. Do not expose it through a public policy or enable expiry on canonical revisions.
 3. Mount durable storage at `PROBOXAI_MANAGED_WORKSPACE_ROOT` for the API. Keep it outside all allowed engineering roots. The local Docker daemon must see the same host paths. Configure the existing project Image Editor plugin with its isolated worker. Managed runs fail closed if that worker is unavailable. Never mount the library, an engineering root or the MinIO bucket into the worker.
 4. Ship `scripts/library-preview.cjs` with the API. A bounded child process generates raster previews from recognized image bytes. Unsupported formats remain downloadable. Monitor pending outbox events and retries. Back up PostgreSQL and private objects together, and back up retained working volumes if intermediate work must survive host loss.
@@ -20,6 +22,7 @@ All catalog routes sit under `/api/v1/projects/{projectId}/library`. The browser
 | Operation          | Endpoint and semantics                                                                                                                                                                                                                                                                     |
 | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Discover or enable | `GET /` returns the root and current capabilities. `POST /` enables it idempotently. Reading never creates a root.                                                                                                                                                                         |
+| Customize          | `PATCH /` changes the root name and icon with the last observed `expectedUpdatedAt`. Repeated identical writes return the current root. A stale conflicting write returns 409. Root moves and deletions stay forbidden.                                                                    |
 | Browse             | `GET /entries` takes a view, optional parent and filters, a limit of 1–100, and a cursor tied to the current filters. Ordering uses the normalized name and ID. Search reads PostgreSQL directly and checks current Trash visibility.                                                      |
 | Organize           | `POST /entries` creates a folder, campaign or job. `PATCH /entries/{id}` edits, moves, archives, trashes or restores. NFC display names use NFKC and lowercase for sibling uniqueness across kinds. A restore collision returns 409 until the caller supplies another name or destination. |
 | Work in a job      | `POST /sessions/creations` on the existing Sessions API accepts `jobId`, `projectId`, the caller’s board-linked `taskId`, and up to ten exact `inputRevisionIds`. Omit `cwd`. Selecting a job does not grant task or project access.                                                       |
@@ -49,7 +52,7 @@ node scripts/test-managed-library.mjs --browser --scale
 
 ## Import a reviewed batch
 
-The importer opens legacy sources read-only. Provide a manifest containing `projectId`, `sourceRoot`, `folders`, and `files`. Folder rows must appear parent-first. Each folder has `kind`, `name`, `originalPath`, and `parent`. Use an empty parent string for the Marketing root. Each file has `name`, `source` relative to the source root, `originalPath`, `parent`, `size` and `sha256`. Only include an `approval` with `slot` and `expectedVersion` when a reviewer has explicitly identified that file as the deliverable.
+The importer opens legacy sources read-only. Provide a manifest containing `projectId`, `sourceRoot`, `folders`, and `files`. Folder rows must appear parent-first. Each folder has `kind`, `name`, `originalPath`, and `parent`. Use an empty parent string for the library root. Each file has `name`, `source` relative to the source root, `originalPath`, `parent`, `size` and `sha256`. Only include an `approval` with `slot` and `expectedVersion` when a reviewer has explicitly identified that file as the deliverable.
 
 ```shell
 node scripts/import-project-library.mjs batch.json

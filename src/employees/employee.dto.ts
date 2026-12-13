@@ -19,8 +19,18 @@ import {
 import { capabilities, Capability } from "./employee-contract";
 import { nativeModelPattern } from "./employee-model-catalog";
 import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
+import { Type } from "class-transformer";
 
 export class EmployeeSettingsDto {
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsString()
+  @Length(1, 65560)
+  @ApiPropertyOptional({
+    maxLength: 65560,
+    description:
+      "A built-in avatar key or a JPEG/PNG thumbnail data URL. Omit to retain the existing avatar.",
+  })
+  avatar?: string;
   @IsInt()
   @Min(0)
   @Max(2147483646)
@@ -57,9 +67,13 @@ export class EmployeeSettingsDto {
   workerModel?: string | null;
   @IsArray()
   @ArrayUnique()
-  @ArrayMaxSize(6)
+  @ArrayMaxSize(capabilities.length)
   @IsIn(capabilities, { each: true })
-  @ApiProperty({ enum: [...capabilities], isArray: true, maxItems: 6 })
+  @ApiProperty({
+    enum: [...capabilities],
+    isArray: true,
+    maxItems: capabilities.length,
+  })
   capabilities!: Capability[];
   // Accept old settings forms during rolling deployment. Counters are informational.
   @IsOptional()
@@ -88,9 +102,33 @@ export class EmployeeSettingsDto {
       "Allow delegated Tasks and managed Sessions to run and save checked outputs without per-action review",
   })
   autonomous?: boolean;
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsBoolean()
+  @ApiPropertyOptional({
+    type: Boolean,
+    description:
+      "Independently review each delegated task, Session and checkpoint. Mutually exclusive with autonomous.",
+  })
+  autoReview?: boolean;
   @IsBoolean() @ApiProperty({ type: Boolean }) paused!: boolean;
 }
 export class EmployeeMessageDto {
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsIn(["work", "chat", "status"])
+  @ApiPropertyOptional({
+    enum: ["work", "chat", "status"],
+    description:
+      "Omit for a durable, context-aware routing decision. Chat is read-only. Status reads live progress without a provider. Work acknowledges the brief before dispatch.",
+  })
+  mode?: "work" | "chat" | "status";
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsUUID("4")
+  @ApiPropertyOptional({ format: "uuid" })
+  focusRunId?: string;
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsIn(["en", "uz", "ru"])
+  @ApiPropertyOptional({ enum: ["en", "uz", "ru"] })
+  language?: "en" | "uz" | "ru";
   @ValidateIf((_o, v) => v !== undefined)
   @IsString()
   @Length(1, 80)
@@ -124,6 +162,48 @@ export class EmployeeMessageDto {
   @ApiPropertyOptional({ type: [String] })
   impactKeys?: string[];
 }
+export const memoryCategories = [
+  "preference",
+  "decision",
+  "fact",
+  "procedure",
+] as const;
+export class EmployeeMemoriesQueryDto {
+  @IsOptional()
+  @IsString()
+  @Length(0, 180)
+  @ApiPropertyOptional({ maxLength: 180 })
+  q?: string;
+  @IsOptional()
+  @IsUUID("4")
+  @ApiPropertyOptional({ format: "uuid" })
+  after?: string;
+}
+export class EmployeeMemoryDto {
+  @IsInt()
+  @Min(0)
+  @Max(2147483646)
+  @ApiProperty({ minimum: 0 })
+  expectedRevision!: number;
+  @IsIn(memoryCategories)
+  @ApiProperty({ enum: [...memoryCategories] })
+  category!: (typeof memoryCategories)[number];
+  @IsString()
+  @Length(1, 120)
+  @Matches(/\S/)
+  @ApiProperty({ maxLength: 120 })
+  title!: string;
+  @IsString()
+  @Length(1, 2000)
+  @Matches(/\S/)
+  @ApiProperty({ maxLength: 2000 })
+  text!: string;
+  @IsBoolean() @ApiProperty() pinned!: boolean;
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsUUID("4")
+  @ApiPropertyOptional({ format: "uuid" })
+  sourceMessageId?: string;
+}
 export class EmployeeDecisionDto {
   @IsInt() @Min(0) @ApiProperty({ minimum: 0 }) expectedFence!: number;
   @IsInt() @Min(1) @ApiProperty({ minimum: 1 }) expectedRevision!: number;
@@ -143,6 +223,19 @@ export class EmployeeRunControlDto {
   action!: "cancel" | "retry";
 }
 export class EmployeeSearchDto {
+  // Set only by the executing worker. The HTTP whitelist rejects this field.
+  declare excludeMessageId?: string;
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsUUID("4")
+  @ApiPropertyOptional({ format: "uuid" })
+  sessionId?: string;
+  @ValidateIf((_o, v) => v !== undefined)
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(20)
+  @ApiPropertyOptional({ minimum: 1, maximum: 20 })
+  limit?: number;
   @IsOptional()
   @IsString()
   @Length(1, 80)
@@ -153,9 +246,33 @@ export class EmployeeSearchDto {
   @ApiProperty({ minLength: 1, maxLength: 180 })
   q!: string;
   @IsOptional()
-  @IsIn(["message", "decision", "task", "article", "draft", "file"])
+  @IsIn([
+    "message",
+    "decision",
+    "task",
+    "article",
+    "draft",
+    "file",
+    "job",
+    "memory",
+    "session",
+    "turn",
+    "response",
+  ])
   @ApiPropertyOptional({
-    enum: ["message", "decision", "task", "article", "draft", "file"],
+    enum: [
+      "message",
+      "decision",
+      "task",
+      "article",
+      "draft",
+      "file",
+      "job",
+      "memory",
+      "session",
+      "turn",
+      "response",
+    ],
   })
   type?: string;
   @IsOptional()

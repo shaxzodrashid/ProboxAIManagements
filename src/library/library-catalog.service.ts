@@ -1,9 +1,14 @@
-import { BadRequestException, Injectable } from "@nestjs/common";
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+} from "@nestjs/common";
 import { visibleRefs } from "./library-metadata";
 import { Prisma } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import {
   ChangeEntry,
+  LibraryAppearance,
   EntryQuery,
   NewEntry,
   RETENTION_DAYS,
@@ -73,13 +78,48 @@ export class LibraryCatalog {
             id: p,
             projectId: p,
             kind: "root",
-            name: "Marketing",
-            nameKey: "marketing",
+            name: "Library",
+            nameKey: "library",
+            icon: "library",
             ownerId: a,
           },
         });
         await audit(tx, p, p, a, "library.created");
         return root;
+      },
+      "projects.files.write",
+      true,
+    );
+  }
+  customize(a: string, p: string, d: LibraryAppearance) {
+    return this.scope(
+      a,
+      p,
+      async (tx, rights) => {
+        if (!rights.canCustomize)
+          throw new ForbiddenException("Project management access required");
+        const root = await entry(tx, p, p);
+        if (root.kind !== "root") throw conflict("Library unavailable");
+        const name = label(d.name);
+        if (root.name === name && root.icon === d.icon) return root;
+        if (root.updatedAt.toISOString() !== d.expectedUpdatedAt)
+          throw conflict("Library appearance changed");
+        const updated = await tx.libraryEntry.update({
+          where: { id: p },
+          data: {
+            name,
+            nameKey: nameKey(name),
+            icon: d.icon,
+            updatedAt: new Date(Math.max(Date.now(), +root.updatedAt + 1)),
+          },
+        });
+        await audit(tx, p, p, a, "library.customized", {
+          previousName: root.name,
+          previousIcon: root.icon,
+          name,
+          icon: d.icon,
+        });
+        return updated;
       },
       "projects.files.write",
       true,
@@ -333,6 +373,7 @@ export class LibraryCatalog {
       const items = await tx.libraryEntry.findMany({
         where: { projectId: p, id: { in: ids } },
         include: {
+          parent: { select: { name: true, trashDepth: true } },
           revisions: {
             orderBy: [{ createdAt: "desc" }, { id: "desc" }],
             take: 1,
@@ -340,7 +381,44 @@ export class LibraryCatalog {
           },
         },
       });
-      const index = new Map(items.map((i) => [i.id, i]));
+      // A later upload must never stand in for an approved deliverable.
+      // Fetch just the visible page and keep storage keys inside the service.
+      const pinned = view === "approved" || d.approved === "true";
+      const covers =
+        ids.length && view !== "trash"
+          ? await tx.$queryRaw<
+              { id: string; revisionId: string; ready: boolean }[]
+            >`
+        SELECT DISTINCT ON (e.id) e.id,r.id AS "revisionId",(v."objectKey" IS NOT NULL) AS ready
+        FROM "LibraryEntry" e JOIN "LibraryRevision" r ON r."projectId"=e."projectId" AND
+          ((e.kind='file' AND r."entryId"=e.id) OR (e.kind='job' AND r."jobId"=e.id))
+        JOIN "LibraryEntry" f ON f.id=r."entryId" AND f."trashDepth"=0
+        LEFT JOIN "LibraryEntry" j ON j.id=r."jobId"
+        LEFT JOIN "LibraryPreview" v ON v."revisionId"=r.id
+        LEFT JOIN "LibrarySlot" s ON s."projectId"=e."projectId" AND s."revisionId"=r.id
+        WHERE e."projectId"=${p} AND e.id=ANY(${ids}::text[])
+          AND (r."jobId" IS NULL OR j."trashDepth"=0)
+          AND (NOT ${pinned} OR s."revisionId" IS NOT NULL)
+          AND (e.kind='file' OR v."objectKey" IS NOT NULL)
+        ORDER BY e.id,CASE WHEN ${pinned} THEN s."approvedAt" END DESC NULLS LAST,r."createdAt" DESC,r.id DESC`
+          : [];
+      const index = new Map(
+        items.map(({ parent, ...i }) => {
+          const cover = covers.find((c) => c.id === i.id);
+          return [
+            i.id,
+            {
+              ...i,
+              parentName:
+                parent?.trashDepth === 0 && i.parentId !== p
+                  ? parent.name
+                  : null,
+              coverRevisionId: cover?.ready ? cover.revisionId : null,
+              approvedRevisionId: pinned ? (cover?.revisionId ?? null) : null,
+            },
+          ];
+        }),
+      );
       const last = rows[limit - 1]!;
       return {
         items: ids.map((id) => index.get(id)!),

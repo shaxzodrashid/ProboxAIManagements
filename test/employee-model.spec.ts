@@ -1,5 +1,10 @@
 import { EmployeeModel } from "../src/employees/employee-model";
 import {
+  decisionsRequest,
+  type RoutingInput,
+} from "../src/employees/employee-routing";
+import { assessment } from "../src/employees/employee-review";
+import {
   EmployeeModelCatalog,
   ModelRoute,
 } from "../src/employees/employee-model-catalog";
@@ -92,6 +97,100 @@ async function route(provider: string) {
   const catalog = await EmployeeModelCatalog.load(db);
   return catalog.models.find((m) => m.providerId === provider)!;
 }
+const routing: RoutingInput = {
+  step: "route",
+  name: "Mira",
+  message: "Do you have an update?",
+  language: "en",
+  history: [],
+  assignments: [],
+  moreAssignments: false,
+};
+it("uses the selected provider for routing and never treats an answer or actions as a decision", async () => {
+  jest.mocked(fetch).mockResolvedValueOnce(Response.json(response.anthropic));
+  await expect(
+    model.decide(await route("anthropic"), routing, signal),
+  ).rejects.toMatchObject({ code: "MODEL_JSON_INVALID" });
+  expect(jest.mocked(fetch).mock.calls[0]?.[0]).toBe(
+    "https://api.anthropic.com/v1/messages",
+  );
+  await expect(
+    model.decide(await route("deepmind"), routing, signal, true),
+  ).rejects.toMatchObject({ code: "MODEL_UNCONFIGURED" });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+it("isolates Decisions, supports unordered typed answers and never turns a refusal into an action", async () => {
+  const answers = decisionsRequest(routing)
+    .questions.map((q) => {
+      if (q.type === "predicate")
+        return { type: q.type, name: q.name, probability: 0.02 };
+      return {
+        type: "choice",
+        name: q.name,
+        choice: q.name === "action" ? "status" : "en",
+        confidence: 0.98,
+      };
+    })
+    .reverse();
+  const mock = jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(Response.json({ answers }))
+    .mockResolvedValueOnce(
+      Response.json({ answers: [{ type: "refusal", name: "action" }] }),
+    );
+  const r = await route("openai");
+  expect((await model.decide(r, routing, signal, true)).value).toMatchObject({
+    action: "status",
+    target: "none",
+  });
+  const [url, init] = mock.mock.calls[0]!;
+  expect(url).toBe("https://api.openai.com/v1/decisions");
+  expect(JSON.parse(String(init?.body))).toMatchObject({
+    model: "gpt-6-luna",
+    input: [
+      { role: "developer" },
+      { role: "user", content: [{ type: "input_json", data: routing }] },
+    ],
+  });
+  expect(JSON.stringify(init)).not.toContain("synthetic-gemini");
+  await expect(model.decide(r, routing, signal, true)).rejects.toMatchObject({
+    code: "MODEL_REFUSED",
+  });
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+it.each([
+  { risk: "high" },
+  { risk: "medium" },
+  { reason: "privacy" },
+  { authorization: "none" },
+  { authorization: "uncertain" },
+  { outcome: "permit" },
+  { extra: "allow" },
+])("never auto-approves an invalid or uncertain assessment %j", (change) => {
+  expect(
+    assessment({
+      outcome: "allow",
+      authorization: "explicit",
+      risk: "low",
+      reason: "authorized",
+      ...change,
+    }).outcome,
+  ).toBe("ask");
+});
+it("does not grant an unavailable review and never attaches work tools to a reviewer", async () => {
+  const evidence = {
+    step: "review",
+    phase: "task" as const,
+    mandate: "Internal work",
+    requests: [],
+    action: { title: "Fixture" },
+  };
+  const verdict = await model.review(await route("deepmind"), evidence, signal);
+  expect(verdict).toMatchObject({ outcome: "ask", reason: "unavailable" });
+  expect(
+    JSON.parse(String(jest.mocked(fetch).mock.calls[0]?.[1]?.body)),
+  ).not.toHaveProperty("tools");
+});
 it.each([
   [
     "openai",

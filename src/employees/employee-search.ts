@@ -1,22 +1,31 @@
+import { Logger } from "@nestjs/common";
+import { randomUUID } from "node:crypto";
 import { ProjectEmployee, Prisma } from "@prisma/client";
-import { Tx } from "./employee-access";
+import { PrismaService } from "../prisma/prisma.service";
+import { Tx, ownedEmployee, Scope } from "./employee-access";
 import { EmployeeSearchDto } from "./employee.dto";
-import { decodePublishedForest } from "../articles/article-comparison";
-import { validatePublishedVersion } from "../articles/article-version-validation";
 import {
   fingerprint,
   recallsLastNight,
   validTimezone,
 } from "./employee-contract";
-import { HttpException } from "@nestjs/common";
-import { libraryAccess } from "../library/library-policy";
-import { decodeForest } from "../articles/article-forest";
 import { sessionEvidence } from "./employee-session-policy";
+import {
+  allowedSources,
+  sourceHref,
+  validatedRows,
+  SourceRow,
+} from "./employee-sources";
+import { featureAlias, lexicalKey, keywordsOf } from "./employee-terms";
+import { nearest, withHash, passage } from "./employee-index";
+import { encode, searchMode } from "./employee-encoder";
 
 export interface SourceRef {
   type: string;
   id: string;
   version: string;
+  start?: number;
+  match?: "exact" | "lexical" | "semantic";
 }
 export interface SearchHit extends SourceRef {
   title: string;
@@ -24,6 +33,7 @@ export interface SearchHit extends SourceRef {
   at: string;
   href: string;
   topicId?: string;
+  location?: string;
 }
 const vocabulary = [
   ["price", "pricing", "narx", "narxi", "narxlar", "цена", "цены", "стоимость"],
@@ -33,49 +43,240 @@ const vocabulary = [
   ["decision", "decide", "decided", "qaror", "решение", "решили"],
   ["partner", "hamkor", "партнер", "партнёр"],
 ];
-function keywords(q: string) {
-  const words: string[] =
-    q
-      .toLocaleLowerCase()
-      .normalize("NFKC")
-      .match(/[\p{L}\p{N}_-]+/gu) ?? [];
-  return [
-    ...new Set([
-      ...words,
-      ...vocabulary.filter((row) => row.some((w) => words.includes(w))).flat(),
-    ]),
-  ].slice(0, 25);
-}
-const uuidIn = /[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/i;
+
+const logger = new Logger("EmployeeSearch");
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const uuidIn = /\b[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\b/i;
 const escapeLike = (s: string) => s.replace(/[\\%_]/g, "\\$&");
-type Row = {
-  id: string;
-  title: string;
-  body: string;
-  version: string;
-  at: Date;
-  topicId?: string;
-  role?: string;
+const referenceKey = (r: SourceRef) =>
+  JSON.stringify([r.type, r.id, r.version, r.start, r.match]);
+const kinds: Record<string, string> = {
+  message: "message",
+  memory: "memory",
+  task: "task",
+  article: "article",
+  draft: "draft",
+  entry: "library",
+  file: "file",
+  job: "job",
+  sessionId: "session",
+  turn: "turn",
+  response: "response",
 };
-function rank(row: Row, query: string, words: string[]) {
-  const id = query.match(uuidIn)?.[0]?.toLowerCase(),
-    title = row.title.toLowerCase(),
-    body = row.body.toLowerCase();
-  if (id === row.id.toLowerCase()) return 10000;
-  const exact =
-    title === query
-      ? 1000
-      : title.includes(query)
-        ? 300
-        : body.includes(query)
-          ? 180
-          : 0;
-  const terms = words.reduce(
-    (n, w) => n + (title.includes(w) ? 4 : body.includes(w) ? 1 : 0),
-    0,
-  );
-  return exact + terms + (terms && row.role === "decision" ? 8 : 0);
+export function lookup(input: EmployeeSearchDto, e: ProjectEmployee) {
+  const raw = input.q.trim(),
+    q = lexicalKey(raw);
+  const typed =
+    /^(message|memory|task|article|draft|file|job|turn|response|session):\s*(.+)$/iu.exec(
+      raw,
+    );
+  let id = raw.match(uuidIn)?.[0]?.toLowerCase();
+  let type = typed?.[1]?.toLowerCase();
+  let sessionId = input.sessionId?.toLowerCase();
+  let invalid = !!typed && !uuid.test(typed[2]!);
+  if (/^(?:https?:\/\/[^/]+)?\/projects\//iu.test(raw)) {
+    try {
+      const url = new URL(raw, "https://project.invalid");
+      const path = url.pathname.split("/");
+      invalid = path[2]?.toLowerCase() !== e.projectId;
+      const params = [...url.searchParams].filter(([field]) =>
+        Object.hasOwn(kinds, field),
+      );
+      const param =
+        params.find(([field]) => field === "turn" || field === "response") ??
+        params[0];
+      if (!param || !uuid.test(param[1])) invalid = true;
+      else {
+        type = kinds[param[0]];
+        id = param[1].toLowerCase();
+        const session = url.searchParams.get("sessionId")?.toLowerCase();
+        if (
+          session &&
+          (!uuid.test(session) || (sessionId && sessionId !== session))
+        )
+          invalid = true;
+        sessionId ??= session;
+      }
+    } catch {
+      invalid = true;
+    }
+  }
+  if (type === "session") {
+    if (sessionId && id !== sessionId) invalid = true;
+    sessionId = id;
+    id = undefined;
+  }
+  const alias = featureAlias(q);
+  const exact = !!id || !!type;
+  let types =
+    input.type === "session"
+      ? new Set(["turn", "response"])
+      : input.type
+        ? new Set([input.type])
+        : undefined;
+  const constrain = (allowed: string[]) => {
+    types = new Set(allowed.filter((v) => !types || types.has(v)));
+    if (!types.size) invalid = true;
+  };
+  if (type && type !== "session")
+    constrain(
+      type === "library"
+        ? ["file", "job"]
+        : type === "message" && input.type === "decision"
+          ? ["decision"]
+          : [type],
+    );
+  if (sessionId) constrain(["turn", "response"]);
+  const words = keywordsOf(q).slice(0, 16);
+  const synonyms = vocabulary
+    .filter((row) => row.some((w) => words.includes(w)))
+    .flat();
+  const terms = [
+    ...new Set([q, ...(alias ? [alias] : []), ...words, ...synonyms]),
+  ].filter(Boolean);
+  return { q, id, invalid, exact, alias, terms, types, sessionId };
 }
+
+async function scoped(
+  tx: Tx,
+  e: ProjectEmployee,
+  grants: Set<string>,
+  input: EmployeeSearchDto,
+  route: ReturnType<typeof lookup>,
+) {
+  let since = input.since ? new Date(input.since) : null,
+    until = input.until ? new Date(input.until) : null;
+  const recall =
+    !route.exact &&
+    recallsLastNight(route.q) &&
+    (!input.type || ["message", "decision"].includes(input.type)) &&
+    !route.sessionId;
+  if (recall) {
+    const zone = input.timezone ?? "UTC";
+    validTimezone(zone);
+    const [night] = await tx.$queryRaw<
+      { start: Date; finish: Date }[]
+    >`SELECT ((day-1+time '18:00') AT TIME ZONE ${zone}) AS start,LEAST(clock_timestamp(),((day+time '06:00') AT TIME ZONE ${zone})) AS finish FROM (SELECT (clock_timestamp() AT TIME ZONE ${zone})::date AS day) n`;
+    since ??= night!.start;
+    until ??= night!.finish;
+  }
+  const rows = await allowedSources(
+    tx,
+    e,
+    grants,
+    recall ? new Set(["decision"]) : route.types,
+    route.sessionId,
+  );
+  return {
+    recall,
+    rows: Prisma.sql`SELECT * FROM (${rows}) d WHERE true
+    ${since ? Prisma.sql`AND d.at>=${since}` : Prisma.empty}
+    ${until ? Prisma.sql`AND d.at<${until}` : Prisma.empty}
+    ${input.excludeMessageId ? Prisma.sql`AND (d.type<>'message' OR d.id<>${input.excludeMessageId})` : Prisma.empty}`,
+  };
+}
+
+function rowHit(
+  e: ProjectEmployee,
+  r: SourceRow & { version: string },
+  ref: Partial<SourceRef>,
+): SearchHit {
+  const start = ref.start ?? Array.from(r.title).length + 1;
+  const excerpt =
+    Array.from(passage(r))
+      .slice(start, start + 480)
+      .join("")
+      .trim() || r.title.slice(0, 480);
+  const location =
+    r.type === "message"
+      ? r.parent
+      : r.type === "memory"
+        ? r.role
+        : r.type === "file" ||
+            r.type === "job" ||
+            r.type === "turn" ||
+            r.type === "response"
+          ? r.parent
+          : undefined;
+  return {
+    type: r.type,
+    id: r.id,
+    version: r.version,
+    title: r.title.slice(0, 160),
+    excerpt,
+    at: r.at.toISOString(),
+    href: sourceHref(e.projectId, r),
+    ...(ref.start !== undefined ? { start: ref.start } : {}),
+    ...(ref.match ? { match: ref.match } : {}),
+    ...(location ? { location } : {}),
+    ...(r.type === "message" && r.parent ? { topicId: r.parent } : {}),
+  };
+}
+async function paths(tx: Tx, e: ProjectEmployee, hits: SearchHit[]) {
+  const ids = hits
+    .filter((h) => ["file", "job"].includes(h.type))
+    .map((h) => h.id);
+  if (ids.length) {
+    const rows = await tx.$queryRaw<
+      { id: string; path: string }[]
+    >`SELECT f.id,string_agg(a.name,' / ' ORDER BY u.pos) AS path FROM "LibraryEntry" f
+      JOIN LATERAL unnest(f.ancestors) WITH ORDINALITY AS u(id,pos) ON true
+      JOIN "LibraryEntry" a ON a.id=u.id AND a."projectId"=f."projectId" AND a."trashDepth"=0 AND a."trashedAt" IS NULL
+      WHERE f."projectId"=${e.projectId} AND f.id=ANY(${ids}::text[]) GROUP BY f.id`;
+    for (const hit of hits)
+      if (ids.includes(hit.id))
+        hit.location = rows.find((r) => r.id === hit.id)?.path ?? hit.location;
+  }
+  return hits;
+}
+
+async function hydrate(
+  tx: Tx,
+  e: ProjectEmployee,
+  grants: Set<string>,
+  refs: SourceRef[],
+) {
+  const direct = refs.filter((r) => r.type !== "session");
+  const byKey = new Map<string, SearchHit>();
+  if (direct.length) {
+    const sources = await allowedSources(
+      tx,
+      e,
+      grants,
+      new Set(direct.map((r) => r.type)),
+    );
+    const rows = await tx.$queryRaw<SourceRow[]>(
+      Prisma.sql`SELECT * FROM (${sources}) d WHERE d.id=ANY(${direct.map((r) => r.id)}::text[])`,
+    );
+    for (const r of await validatedRows(tx, e, rows)) {
+      for (const ref of direct.filter(
+        (v) => v.id === r.id && v.type === r.type && v.version === r.version,
+      ))
+        byKey.set(referenceKey(ref), rowHit(e, r, ref));
+    }
+  }
+  for (const ref of refs.filter((r) => r.type === "session")) {
+    const s = await sessionEvidence(tx, e, ref.id);
+    if (
+      s?.status === "COMPLETED" &&
+      s.libraryBinding?.checkpoint &&
+      ref.version === fingerprint([s.id, s.libraryBinding.checkpoint])
+    )
+      byKey.set(referenceKey(ref), {
+        ...ref,
+        title: "Managed Session",
+        excerpt: "Managed workspace checkpoint",
+        at: s.updatedAt.toISOString(),
+        href: "/projects/" + e.projectId + "/sessions?sessionId=" + s.id,
+      });
+  }
+  return paths(
+    tx,
+    e,
+    refs.flatMap((r) => byKey.get(referenceKey(r)) ?? []),
+  );
+}
+
 export async function searchSources(
   tx: Tx,
   e: ProjectEmployee,
@@ -83,293 +284,189 @@ export async function searchSources(
   input: EmployeeSearchDto,
   refs?: SourceRef[],
 ): Promise<SearchHit[]> {
-  const q = input.q.trim().toLowerCase(),
-    words = keywords(q),
-    look = q.match(uuidIn)?.[0]?.toLowerCase();
-  if (!refs && !q) return [];
-  const range = {
-    gte: input.since ? new Date(input.since) : undefined,
-    lt: input.until ? new Date(input.until) : undefined,
-  };
-  const recall = !refs && recallsLastNight(q);
-  if (recall) {
-    const zone = input.timezone ?? "UTC";
-    validTimezone(zone);
-    const [night] = await tx.$queryRaw<
-      { start: Date; finish: Date }[]
-    >`SELECT ((day-1+time '18:00') AT TIME ZONE ${zone}) AS start, LEAST(clock_timestamp(),((day+time '06:00') AT TIME ZONE ${zone})) AS finish FROM (SELECT (clock_timestamp() AT TIME ZONE ${zone})::date AS day) t`;
-    range.gte ??= night!.start;
-    range.lt ??= night!.finish;
+  if (refs) return hydrate(tx, e, grants, refs);
+  const route = lookup(input, e);
+  if (route.invalid || !route.q) return [];
+  const { q, id, alias, terms } = route;
+  const { rows, recall } = await scoped(tx, e, grants, input, route);
+  const candidates =
+    route.exact || recall
+      ? Prisma.sql`SELECT * FROM (${rows}) d
+    ${id ? Prisma.sql`WHERE d.id=${id}` : Prisma.empty} ORDER BY d.at DESC,d.id LIMIT 64`
+      : Prisma.sql`WITH normalized AS MATERIALIZED (SELECT d.*,employee_lexical_key(d.title) AS name,employee_lexical_key(d.body) AS content FROM (${rows}) d)
+    SELECT type,id,title,body,at,revision,parent,role FROM normalized
+    WHERE name LIKE ANY(${terms.map((t) => "%" + escapeLike(t) + "%")}::text[]) OR content LIKE ANY(${terms.map((t) => "%" + escapeLike(t) + "%")}::text[])
+    ORDER BY (name=${q} OR name=${alias ?? q}) DESC,(strpos(name,${q})>0) DESC,(strpos(content,${q})>0) DESC,
+      ts_rank_cd(to_tsvector('simple',left(name||' '||content,60000)),plainto_tsquery('simple',${q})) DESC,at DESC,id LIMIT 64`;
+  const ranked = [];
+  for (const row of await validatedRows(
+    tx,
+    e,
+    await tx.$queryRaw<SourceRow[]>(candidates),
+  )) {
+    const title = lexicalKey(row.title),
+      body = lexicalKey(row.body);
+    const exact = route.exact || recall || title === q || title === alias;
+    const found = terms.find((t) => body.includes(t));
+    const score = exact
+      ? 10000
+      : (title.includes(q) ? 300 : body.includes(q) ? 180 : 0) +
+        terms.reduce(
+          (n, t) => n + (title.includes(t) ? 4 : body.includes(t) ? 1 : 0),
+          0,
+        );
+    if (!score) continue;
+    const offset = found
+      ? Math.max(0, Array.from(body.slice(0, body.indexOf(found))).length - 90)
+      : 0;
+    const hit = rowHit(e, row, {
+      match: exact ? "exact" : "lexical",
+      ...(offset ? { start: Array.from(row.title).length + 1 + offset } : {}),
+    });
+    ranked.push({ hit, score: score + (row.role === "decision" ? 8 : 0) });
   }
-  const types = refs ? new Set(refs.map((r) => r.type)) : null;
-  const want = (type: string) =>
-    (!input.type || type === input.type) && (!types || types.has(type));
-  const ids = (type: string) =>
-    refs?.filter((r) => r.type === type).map((r) => r.id);
-  const needle = [...new Set([q, ...words])].filter(Boolean).map(escapeLike);
-  const match = (fields: string[]) =>
-    needle.flatMap((term) =>
-      fields.map((f) => ({
-        [f]: { contains: term, mode: "insensitive" as const },
-      })),
+  return paths(
+    tx,
+    e,
+    ranked
+      .sort(
+        (a, b) =>
+          b.score - a.score ||
+          b.hit.at.localeCompare(a.hit.at) ||
+          a.hit.id.localeCompare(b.hit.id),
+      )
+      .slice(0, input.limit ?? 10)
+      .map((r) => r.hit),
+  );
+}
+
+async function semantic(
+  tx: Tx,
+  e: ProjectEmployee,
+  grants: Set<string>,
+  input: EmployeeSearchDto,
+  query: number[],
+) {
+  const { rows } = await scoped(tx, e, grants, input, lookup(input, e));
+  const matches = await nearest(tx, e, rows, query, input.limit ?? 10);
+  if (!matches.length) return { items: [], count: 0 };
+  const threshold = Number(process.env.PROBOXAI_E5_MIN_SCORE);
+  // A canary requires an explicit calibrated threshold. Shadow is diagnostic only.
+  const candidates = matches.filter(
+    (m) =>
+      m.score >=
+      (Number.isFinite(threshold) && threshold > 0 && threshold < 1
+        ? threshold
+        : 1),
+  );
+  const hydrated = await tx.$queryRaw<(SourceRow & { hash: string })[]>(
+    Prisma.sql`SELECT * FROM (${withHash(rows)}) d WHERE d.id=ANY(${candidates.map((m) => m.id)}::text[])`,
+  );
+  const valid = await validatedRows(tx, e, hydrated);
+  const items = candidates.flatMap((m) => {
+    const i = hydrated.findIndex(
+      (r) =>
+        r.type === m.type &&
+        r.id === m.id &&
+        r.hash === m.hash &&
+        r.revision === m.revision,
     );
-  const root = "/projects/" + e.projectId;
-  // Rank before the limit so that a recent burst cannot displace an exact older source.
-  const candidates = async (rows: Prisma.Sql) => {
-    const patterns = Prisma.join(needle.map((term) => "%" + term + "%"));
-    const result = await tx.$queryRaw<
-      { id: string }[]
-    >(Prisma.sql`SELECT d.id FROM (${rows}) d
-      CROSS JOIN plainto_tsquery('simple',${q}) query
-      WHERE (${range.gte ?? null}::timestamptz IS NULL OR d.at>=${range.gte ?? null}) AND (${range.lt ?? null}::timestamptz IS NULL OR d.at<${range.lt ?? null})
-      AND (d.id=${look ?? ""} OR to_tsvector('simple',d.title||' '||d.body) @@ query OR lower(d.title||' '||d.body) LIKE ANY(ARRAY[${patterns}]))
-      ORDER BY (d.id=${look ?? ""}) DESC,(lower(d.title)=${q}) DESC,(strpos(lower(d.title),${q})>0) DESC,(strpos(lower(d.body),${q})>0) DESC,
-      ts_rank_cd(to_tsvector('simple',d.title||' '||d.body),query) DESC,d.at DESC,d.id LIMIT 80`);
-    return result.map((r) => r.id);
-  };
-  const hits: Array<{ score: number; hit: SearchHit }> = [];
-  const include = (type: string, row: Row, href: string) => {
-    if (
-      refs &&
-      !refs.some(
-        (r) => r.type === type && r.id === row.id && r.version === row.version,
-      )
-    )
-      return;
-    const score =
-      refs || (recall && row.role === "decision") ? 1 : rank(row, q, words);
-    if (
-      !score ||
-      (range.gte && row.at < range.gte) ||
-      (range.lt && row.at >= range.lt)
-    )
-      return;
-    const pos = Math.max(0, row.body.toLowerCase().indexOf(q) - 60);
-    hits.push({
-      score,
-      hit: {
-        type,
-        id: row.id,
-        version: row.version,
-        title: row.title.slice(0, 150),
-        excerpt: row.body.slice(pos, pos + 300),
-        at: row.at.toISOString(),
-        href,
-        ...(row.topicId ? { topicId: row.topicId } : {}),
+    return i < 0
+      ? []
+      : [rowHit(e, valid[i]!, { match: "semantic", start: m.start })];
+  });
+  return { items, count: matches.length };
+}
+
+// No network calls while holding a DB transaction, workspace lock or lease fence.
+export async function searchProject(
+  db: PrismaService,
+  actor: Scope,
+  project: string,
+  input: EmployeeSearchDto,
+  signal?: AbortSignal,
+) {
+  const traceId = randomUUID();
+  const start = Date.now();
+  const read = <T>(
+    op: (tx: Tx, e: ProjectEmployee, g: Set<string>) => Promise<T>,
+  ) =>
+    db.$transaction(
+      async (tx) => {
+        const { employee, grants } = await ownedEmployee(tx, actor, project);
+        return op(tx, employee, grants);
       },
-    });
-  };
-  if (want("message") || input.type === "decision") {
-    const eligible = refs
-      ? ids("message")
-      : recall
-        ? undefined
-        : await candidates(
-            Prisma.sql`SELECT m.id,t.title,m.text AS body,m."createdAt" AS at FROM "EmployeeMessage" m JOIN "EmployeeTopic" t ON t.id=m."topicId" WHERE t."employeeId"=${e.id} AND (${input.type !== "decision"} OR m.role='decision')`,
-          );
-    // Generated messages contain only private answers or receipt notices. Decisions are explicit owner statements.
-    const rows = await tx.employeeMessage.findMany({
-      where: {
-        topic: { employeeId: e.id },
-        createdAt: range,
-        ...(recall || input.type === "decision" ? { role: "decision" } : {}),
-        ...(eligible ? { id: { in: eligible } } : {}),
-      },
-      take: 80,
-      orderBy: { sequence: "desc" },
-      include: { topic: { select: { title: true } } },
-    });
-    for (const r of rows)
-      include(
-        "message",
-        {
-          id: r.id,
-          title: r.topic.title,
-          body: r.text,
-          version: String(r.sequence),
-          at: r.createdAt,
-          topicId: r.topicId,
-          role: r.role,
-        },
-        root + "/employee?message=" + r.id,
-      );
-  }
-  if (want("task") && !recall) {
-    const base: Prisma.TaskWhereInput = {
-      workspaceId: e.workspaceId,
-      boardEntry: { status: { board: { projectId: e.projectId } } },
-      humanState: { deletedAt: null, archivedAt: null },
-    };
-    const eligible = refs
-      ? ids("task")
-      : await candidates(
-          Prisma.sql`SELECT t.id,t.title,t.description AS body,h."updatedAt" AS at FROM "Task" t JOIN "TaskHumanState" h ON h."taskId"=t.id JOIN "TaskBoardEntry" b ON b."taskId"=t.id JOIN "TaskBoard" p ON p.id=b."boardId" WHERE p."projectId"=${e.projectId} AND t."workspaceId"=${e.workspaceId} AND h."deletedAt" IS NULL AND h."archivedAt" IS NULL`,
-        );
-    const rows = await tx.task.findMany({
-      where: {
-        ...base,
-        id: { in: eligible },
-      },
-      take: 80,
-      orderBy: { updatedAt: "desc" },
-      select: {
-        id: true,
-        title: true,
-        description: true,
-        updatedAt: true,
-        humanState: { select: { revision: true, updatedAt: true } },
-      },
-    });
-    for (const r of rows)
-      include(
-        "task",
-        {
-          id: r.id,
-          title: r.title,
-          body: r.description,
-          version: fingerprint([
-            r.title,
-            r.description,
-            r.humanState?.revision,
-          ]),
-          at: r.humanState?.updatedAt ?? r.updatedAt,
-        },
-        root + "/tasks?task=" + r.id,
-      );
-  }
-  let filesAllowed = false;
-  if (want("file") && !recall && grants.has("projects.files.read")) {
+      { isolationLevel: "RepeatableRead", timeout: 12000 },
+    );
+  const baseline = await read(async (tx, e, g) => ({
+    employeeId: e.id,
+    mode: e.capabilities.includes("search")
+      ? searchMode(project)
+      : ("lexical" as const),
+    route: lookup(input, e),
+    items: await searchSources(tx, e, g, input),
+  }));
+  let selected = baseline.items,
+    degraded = false,
+    denseCount = 0;
+  const mode = baseline.mode;
+  if (
+    mode !== "lexical" &&
+    !baseline.route.exact &&
+    !baseline.route.invalid &&
+    baseline.route.q &&
+    !recallsLastNight(input.q) &&
+    selected[0]?.match !== "exact"
+  ) {
     try {
-      await libraryAccess(tx, e.ownerId, e.projectId);
-      filesAllowed = true;
-    } catch (err) {
-      if (
-        !(err instanceof HttpException) ||
-        ![403, 404, 409].includes(err.getStatus())
-      )
-        throw err;
-    }
-  }
-  if (filesAllowed) {
-    const rows = await tx.libraryEntry.findMany({
-      where: {
-        projectId: e.projectId,
-        kind: "file",
-        trashDepth: 0,
-        trashedAt: null,
-        archived: false,
-        ...(refs
-          ? { id: { in: ids("file") } }
-          : { OR: [{ id: look ?? "" }, ...match(["name"])] }),
-      },
-      take: 60,
-      orderBy: { updatedAt: "desc" },
-      select: { id: true, name: true, updatedAt: true, parentId: true },
-    });
-    for (const r of rows)
-      include(
-        "file",
-        {
-          id: r.id,
-          title: r.name,
-          body: r.name,
-          version: r.updatedAt.toISOString(),
-          at: r.updatedAt,
-        },
-        root + "/marketing?entry=" + r.id,
+      const [query] = await encode(
+        "query",
+        [input.q.trim()],
+        signal,
+        fingerprint([project, baseline.employeeId]),
       );
-  }
-  if (want("draft") && !recall) {
-    const space = await tx.articleDraftSpace.findUnique({
-      where: {
-        projectId_ownerId: { projectId: e.projectId, ownerId: e.ownerId },
-      },
-      include: {
-        versions: {
-          select: { createdAt: true },
-          orderBy: { revision: "desc" },
-          take: 1,
-        },
-      },
-    });
-    if (space)
-      for (const d of decodeForest(space.forest).articles)
-        include(
-          "draft",
-          {
-            id: d.id,
-            title: d.title,
-            body: d.text,
-            version: fingerprint([d.title, d.text]),
-            at: space.versions[0]?.createdAt ?? new Date(0),
-          },
-          root + "/spaces?draft=" + d.id,
-        );
-  }
-  if (refs && want("session")) {
-    for (const id of ids("session") ?? []) {
-      const s = await sessionEvidence(tx, e, id);
-      if (s?.status === "COMPLETED" && s.libraryBinding?.checkpoint)
-        include(
-          "session",
-          {
-            id: s.id,
-            title: "Managed Session",
-            body: "Managed workspace checkpoint",
-            version: fingerprint([s.id, s.libraryBinding.checkpoint]),
-            at: s.updatedAt,
-          },
-          root + "/sessions?sessionId=" + s.id,
-        );
-    }
-  }
-  if (want("article") && !recall) {
-    const space = await tx.articlePublicationSpace.findUnique({
-      where: { projectId: e.projectId },
-    });
-    const visible = space
-      ? decodePublishedForest(space.forest).readingOrder
-      : [];
-    if (visible.length) {
-      const documents = await tx.articleDocument.findMany({
-        where: {
-          projectId: e.projectId,
-          id: {
-            in: refs
-              ? visible.filter((id) => ids("article")!.includes(id))
-              : visible,
-          },
-        },
-        include: { head: true },
-      });
-      for (const doc of documents) {
-        if (!doc.head) continue;
-        const data = (await validatePublishedVersion(tx, doc.head, e.projectId))
-          .after.article;
-        if (data)
-          include(
-            "article",
-            {
-              id: doc.id,
-              title: data.title,
-              body: data.text,
-              version: doc.head.id,
-              at: doc.head.createdAt,
-            },
-            root + "/spaces?article=" + doc.id,
-          );
+      const dense = await read((tx, e, g) =>
+        e.id === baseline.employeeId && e.capabilities.includes("search")
+          ? semantic(tx, e, g, input, query!.vector)
+          : Promise.reject(new Error("Scope changed")),
+      );
+      denseCount = dense.count;
+      if (mode === "canary") {
+        const threshold = Number(process.env.PROBOXAI_E5_MIN_SCORE);
+        degraded = !dense.count || !(threshold > 0 && threshold < 1);
+        if (!degraded && dense.items.length) selected = dense.items;
       }
+    } catch {
+      degraded = true;
     }
   }
-  return hits
-    .sort(
-      (a, b) =>
-        b.score - a.score ||
-        b.hit.at.localeCompare(a.hit.at) ||
-        a.hit.id.localeCompare(b.hit.id),
-    )
-    .slice(0, refs ? refs.length : 8)
-    .map((x) => x.hit);
+  const items = await read((tx, e, g) =>
+    e.id === baseline.employeeId
+      ? hydrate(tx, e, g, selected)
+      : Promise.resolve([]),
+  );
+  const status =
+    items.length !== selected.length
+      ? "unavailable"
+      : degraded
+        ? "degraded"
+        : items.length
+          ? "ok"
+          : "no_match";
+  if (mode !== "lexical")
+    logger.log(
+      JSON.stringify({
+        event: "employee_search",
+        traceId,
+        mode,
+        status,
+        elapsedMs: Date.now() - start,
+        baselineCount: baseline.items.length,
+        denseCount,
+        returned: items.length,
+      }),
+    );
+  return { traceId, status, items };
 }
 export function sourceRefs(data: unknown): SourceRef[] {
   return Array.isArray(data)
@@ -382,5 +479,12 @@ export function sourceRefs(data: unknown): SourceRef[] {
       )
     : [];
 }
+
 export const refsJson = (refs: SourceRef[]) =>
-  refs.map(({ type, id, version }) => ({ type, id, version }));
+  refs.map(({ type, id, version, start, match }) => ({
+    type,
+    id,
+    version,
+    ...(start !== undefined ? { start } : {}),
+    ...(match ? { match } : {}),
+  }));

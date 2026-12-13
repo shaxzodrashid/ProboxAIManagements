@@ -13,9 +13,37 @@ import {
   MaxLength,
   Min,
 } from "class-validator";
-export const MAX_BYTES = 64 * 1024 * 1024;
+export const MAX_BYTES = 1024 ** 3;
 export const RETENTION_DAYS = 7;
 export const expiry = () => new Date(Date.now() + RETENTION_DAYS * 86400000);
+export const libraryIcons = [
+  "library",
+  "folder",
+  "megaphone",
+  "palette",
+  "camera",
+  "briefcase",
+  "layers",
+  "book",
+  "globe",
+  "code",
+  "chart",
+  "star",
+] as const;
+export class LibraryAppearance {
+  @ApiProperty({ maxLength: 80 })
+  @IsString()
+  @MaxLength(80)
+  @Matches(/\S/)
+  name!: string;
+  @ApiProperty({ enum: [...libraryIcons] })
+  @IsIn(libraryIcons)
+  icon!: (typeof libraryIcons)[number];
+  @ApiProperty({ format: "date-time" })
+  @IsString()
+  @MaxLength(40)
+  expectedUpdatedAt!: string;
+}
 export class EntryQuery {
   @ApiPropertyOptional() @IsOptional() @IsUUID() parentId?: string;
   @ApiPropertyOptional()

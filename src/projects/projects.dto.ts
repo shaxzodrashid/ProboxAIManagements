@@ -454,6 +454,21 @@ export class ProjectListItemResponseDto extends ProjectScalarResponseDto {
 }
 
 export class ProjectResponseDto extends ProjectScalarResponseDto {
+  @ApiPropertyOptional({
+    type: "object",
+    description: "This member's own employee only, when authorized.",
+    properties: { name: { type: "string" }, avatar: { type: "string" } },
+  })
+  employeeIdentity?: { name: string; avatar: string };
+  @ApiPropertyOptional({
+    type: "object",
+    description: "Configured root for an authorized project library reader.",
+    properties: {
+      name: { type: "string" },
+      icon: { type: "string", nullable: true },
+    },
+  })
+  libraryIdentity?: { name: string; icon: string | null };
   @ApiProperty({
     type: Boolean,
     description:

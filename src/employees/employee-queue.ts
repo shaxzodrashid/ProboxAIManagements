@@ -6,12 +6,27 @@ import { EmployeeWakeup } from "./employee-wakeup";
 import { admit } from "./employee-runs";
 
 export type Claim = { id: string; fence: number; workspaceId: string };
+type Slot = "route" | "chat" | "work";
 const logger = new Logger("EmployeeQueue");
 
 // Scheduling and lease ownership are independent of model and tool execution.
 export class EmployeeQueue {
   private timer?: NodeJS.Timeout;
-  private slots = 0;
+  private slots = { route: 0, chat: 0, work: 0 };
+  private readonly lane = (() => {
+    const lane = process.env.PROBOXAI_EMPLOYEE_LANE ?? "both";
+    if (!["work", "chat", "both"].includes(lane))
+      throw new Error("Invalid employee worker lane");
+    return lane;
+  })();
+  private readonly chatConcurrency = (() => {
+    const n = Number(process.env.PROBOXAI_EMPLOYEE_CHAT_CONCURRENCY);
+    return Number.isSafeInteger(n) && n > 0 ? n : 2;
+  })();
+  private readonly routeConcurrency = (() => {
+    const n = Number(process.env.PROBOXAI_EMPLOYEE_ROUTE_CONCURRENCY);
+    return Number.isSafeInteger(n) && n > 0 ? n : 2;
+  })();
   private claiming = false;
   private requested = false;
   private scheduled = false;
@@ -64,7 +79,7 @@ export class EmployeeQueue {
   }
   async tick() {
     if (this.closing) return;
-    if (!this.waking) {
+    if (!this.waking && this.lane !== "chat") {
       this.waking = true;
       try {
         await Promise.all([this.wakeSchedules(), this.reconcileStops()]);
@@ -80,12 +95,33 @@ export class EmployeeQueue {
       this.requested = true;
       return;
     }
-    if (this.slots >= this.concurrency) return;
     this.claiming = true;
-    let claims: Claim[];
+    const claims: { claim: Claim; lane: Slot }[] = [];
+    const capacity = {
+      chat: this.chatConcurrency,
+      route: this.routeConcurrency,
+      work: this.concurrency,
+    };
     try {
-      claims = await this.claim(this.concurrency - this.slots);
-      this.slots += claims.length;
+      const claimed = await Promise.allSettled(
+        (["route", "chat", "work"] as const).map(async (lane) => {
+          if (
+            this.lane !== "both" &&
+            this.lane !== (lane === "route" ? "chat" : lane)
+          )
+            return;
+          const free = capacity[lane] - this.slots[lane];
+          if (free <= 0) return;
+          const rows = await this.claim(free, lane);
+          this.slots[lane] += rows.length;
+          claims.push(...rows.map((claim) => ({ claim, lane })));
+        }),
+      );
+      const failure = claimed.find((r) => r.status === "rejected");
+      if (failure) {
+        if (!claims.length) throw failure.reason;
+        logger.warn("One employee lane is temporarily unavailable");
+      }
     } finally {
       this.claiming = false;
       if (this.requested) {
@@ -94,11 +130,11 @@ export class EmployeeQueue {
       }
     }
     await Promise.all(
-      claims.map(async (claim) => {
+      claims.map(async ({ claim, lane }) => {
         try {
           if (!this.closing) await this.execute(claim);
         } finally {
-          this.slots--;
+          this.slots[lane]--;
           // Release each slot independently, including when a sibling is slow.
           this.signal();
         }
@@ -217,7 +253,7 @@ export class EmployeeQueue {
       });
     }
   }
-  private claim(capacity: number) {
+  private claim(capacity: number, lane: Slot) {
     return this.db.$queryRaw<Claim[]>`
       WITH ready AS (
         SELECT w.id,e."workspaceId"
@@ -226,6 +262,19 @@ export class EmployeeQueue {
         JOIN "ProjectEmployee" e ON e.id=t."employeeId"
         WHERE NOT e.paused AND r.status NOT IN ('completed','cancelled','superseded','stopping','needs_verification')
           AND r."policyRevision"=e.revision
+          AND r.lane=${lane === "route" ? "chat" : lane} AND (w.kind='chat')=${lane === "chat"} AND (w.kind='route')=${lane === "route"}
+          -- Interpret rapid follow-ups in owner order even across worker replicas.
+          -- Independent assignments and plain chat never wait for work to finish.
+          AND (w.kind<>'route' OR NOT EXISTS (
+            SELECT 1 FROM "EmployeeWork" earlier JOIN "EmployeeRun" parent ON parent.id=earlier."runId"
+            JOIN "EmployeeTopic" topic ON topic.id=parent."topicId"
+            JOIN "EmployeeMessage" previous ON previous.id=parent."messageId"
+            WHERE earlier.kind='route' AND earlier.state IN ('queued','leased')
+              AND topic."employeeId"=e.id AND parent.lane='chat'
+              AND parent.status IN ('queued','running')
+              AND (earlier.state='leased' OR earlier."dueAt"<=statement_timestamp())
+              AND previous.sequence < (SELECT sequence FROM "EmployeeMessage" WHERE id=r."messageId")
+          ))
           AND ((w.state='queued' AND w."dueAt"<=statement_timestamp())
             OR (w.state='leased' AND w."leaseUntil"<=statement_timestamp()))
           AND NOT EXISTS (SELECT 1 FROM unnest(w.dependencies) k WHERE NOT EXISTS
@@ -238,8 +287,14 @@ export class EmployeeQueue {
   }
 
   async one() {
-    const [claim] = await this.claim(1);
-    if (!claim) return false;
-    return this.execute(claim);
+    if (this.lane !== "work") {
+      const [route] = await this.claim(1, "route");
+      if (route) return this.execute(route);
+      const [chat] = await this.claim(1, "chat");
+      if (chat) return this.execute(chat);
+    }
+    if (this.lane === "chat") return false;
+    const [work] = await this.claim(1, "work");
+    return work ? this.execute(work) : false;
   }
 }

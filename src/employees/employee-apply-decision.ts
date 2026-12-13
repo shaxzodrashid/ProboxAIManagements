@@ -1,0 +1,456 @@
+import type { ProjectEmployee } from "@prisma/client";
+import type { Tx } from "./employee-access";
+import { historyText } from "../sessions/session-history";
+import { progressText, workProgress } from "./employee-chat";
+import { sourceRefs, searchSources, refsJson } from "./employee-search";
+import { checkedDecision, type Decision } from "./employee-routing";
+import {
+  clarifications,
+  excerpt,
+  understood,
+  routingTarget,
+  type Conversation,
+  type InboxItem,
+} from "./employee-conversation";
+import {
+  cancelPending,
+  notice,
+  queueBrief,
+  refreshRun,
+  stoppedRuns,
+} from "./employee-runs";
+import { authorizedAssignment, sessionTarget } from "./employee-session-policy";
+
+type Result = {
+  value: Decision;
+  inputTokens: number | null;
+  outputTokens: number | null;
+};
+export async function applyDecision(
+  tx: Tx,
+  e: ProjectEmployee,
+  s: InboxItem,
+  grants: Set<string>,
+  context: Conversation,
+  result: Result,
+) {
+  const d = checkedDecision(context.input, result.value);
+  const selected = routingTarget(context, d);
+  const verified = selected
+    ? await tx.employeeRun.findFirst({
+        where: {
+          id: selected.id,
+          revision: selected.revision,
+          initiativeId: selected.initiativeId,
+          lane: "work",
+          topic: { employeeId: e.id },
+        },
+        include: { work: true },
+      })
+    : null;
+  const prior =
+    verified &&
+    (!stoppedRuns.includes(verified.status) ||
+      verified.status === "completed") &&
+    !(await tx.employeeRun.count({
+      where: {
+        initiativeId: verified.initiativeId,
+        revision: { gt: verified.revision },
+      },
+    }))
+      ? verified
+      : null;
+  const { message } = s.run;
+  const meta = s.target as { acceptedTopicId: string; language: string };
+  const options = context.candidates
+    .filter((c) => c.status !== "completed")
+    .slice(0, 4);
+  const finalize = (action: Decision["action"]) =>
+    tx.employeeWork.update({
+      where: { id: s.id },
+      data: {
+        state: "done",
+        leaseUntil: null,
+        result: null,
+        inputTokens: result.inputTokens,
+        outputTokens: result.outputTokens,
+        target: {
+          acceptedTopicId: meta.acceptedTopicId,
+          action,
+          language: d.language,
+          confidence: d.confidence,
+          ...(prior && action !== "clarify"
+            ? { targetId: prior.id, targetRevision: prior.revision }
+            : {}),
+          ...(d.stepKey && action !== "clarify" ? { stepKey: d.stepKey } : {}),
+          ...(action === "clarify" && options.length > 1
+            ? { options: options.map((c) => c.id) }
+            : {}),
+          ...(action === "revise" && d.resolvesChange && context.change
+            ? { clarificationId: context.change.run.message.id }
+            : {}),
+          deliverables: d.deliverables,
+        },
+      },
+    });
+  async function clarify() {
+    await finalize("clarify");
+    const prompt = {
+      en: "Which assignment do you mean? You can reply with its number.",
+      ru: "Какое задание вы имеете в виду? Можно ответить номером.",
+      uz: "Qaysi topshiriqni nazarda tutyapsiz? Raqamini yozishingiz mumkin.",
+    }[d.language];
+    const choices = options.map(
+      (c, i) =>
+        i +
+        1 +
+        ". " +
+        excerpt(c.message.text, 100).replace(/([\\*_~\x60[\]<>])/gu, "\\$1"),
+    );
+    await notice(
+      tx,
+      e,
+      s.run,
+      "clarify",
+      options.length > 1
+        ? [prompt, ...choices].join("\n")
+        : clarifications[d.language],
+    );
+    await refreshRun(tx, e, s.run);
+  }
+  const changes = ["revise", "answer", "cancel"].includes(d.action);
+  if (
+    d.action === "clarify" ||
+    context.missingAnchor ||
+    (changes && context.staleChoice) ||
+    (selected && !prior) ||
+    (changes &&
+      (!prior ||
+        !selected ||
+        (prior.status !== "completed" && prior.policyRevision !== e.revision) ||
+        (prior.status === "completed" && d.action !== "revise"))) ||
+    (context.focusId && !["chat", "lookup", "status"].includes(d.action))
+  )
+    return clarify();
+
+  const step = d.stepKey
+    ? prior?.work.find((w) => w.key === d.stepKey)
+    : undefined;
+  if (d.stepKey && !step) return clarify();
+  let impactKeys = d.stepKey ? [d.stepKey] : undefined;
+  if (d.action === "revise" && prior) {
+    const specialists = prior.work.filter(
+      (w) =>
+        w.kind === "session" &&
+        w.artifactId &&
+        authorizedAssignment(w, e) &&
+        ["leased", "queued"].includes(w.state),
+    );
+    // Select at most one existing effect. Never broadcast an edit across
+    // several deliverables or silently create a replacement shared Task.
+    const effects = prior.work.filter(
+      (w) => w.artifactId && !["plan", "route"].includes(w.kind),
+    );
+    const relevant = effects.filter((w) => {
+      if (!d.deliverables.length) return true;
+      if (w.kind === "draft") return d.deliverables.includes("draft");
+      if (w.kind === "task") return d.deliverables.includes("task");
+      if (w.kind !== "session") return false;
+      const plugin = sessionTarget(w.target).plugin;
+      return d.deliverables.includes(
+        plugin === "image-editor"
+          ? "image"
+          : plugin === "video"
+            ? "video"
+            : "session",
+      );
+    });
+    if (!step && effects.length) {
+      if (relevant.length !== 1) return clarify();
+      impactKeys = [relevant[0]!.key];
+    }
+    if (
+      impactKeys &&
+      effects.some(
+        (w) =>
+          impactKeys!.includes(w.key) &&
+          (w.kind === "task" ||
+            (w.kind === "session" &&
+              w.state !== "done" &&
+              !specialists.some((t) => t.id === w.id))),
+      )
+    )
+      return clarify();
+    if (
+      prior.work.some(
+        (w) =>
+          w.artifactId &&
+          (w.state === "blocked" || w.state === "denied") &&
+          (!impactKeys || impactKeys.includes(w.key)),
+      )
+    )
+      return clarify();
+  }
+  const questions =
+    prior?.work.filter(
+      (w) =>
+        w.kind === "question" &&
+        w.state === "review" &&
+        (!step || w.id === step.id),
+    ) ?? [];
+  if (d.action === "answer") {
+    const q = questions[0];
+    if (
+      !q ||
+      questions.length !== 1 ||
+      !context.readable.has(q.id) ||
+      !selected?.work.some((w) => w.id === q.id && w.fence === q.fence) ||
+      message.text.length > 2000
+    )
+      return clarify();
+    const refs = sourceRefs(q.sourceRefs);
+    if (
+      refs.length &&
+      (await searchSources(tx, e, grants, { q: "" }, refs)).length !==
+        refs.length
+    )
+      return clarify();
+  }
+  let brief = message.text;
+  if (d.action === "revise" && d.resolvesChange && context.change) {
+    const original = context.change;
+    const claimed = await tx.employeeWork.updateMany({
+      where: {
+        id: original.id,
+        state: "done",
+        target: { equals: original.target! },
+      },
+      data: {
+        target: {
+          ...(original.target as Record<string, string>),
+          resolvedBy: s.runId,
+        },
+      },
+    });
+    if (claimed.count !== 1) return clarify();
+    brief = original.run.message.text + "\n" + message.text;
+  }
+  // The intake receipt keeps stable IDs. Attach conversational replies to
+  // their chosen topic only after validating its live initiative and version.
+  const related =
+    prior ??
+    (context.input.focus &&
+    context.candidates[0] &&
+    ["status", "chat", "lookup"].includes(d.action)
+      ? await tx.employeeRun.findFirst({
+          where: {
+            id: context.candidates[0].id,
+            lane: "work",
+            topic: { employeeId: e.id },
+          },
+        })
+      : null);
+  const inferred =
+    d.useLastReply && !context.anchor ? context.lastReply : undefined;
+  if (d.useLastReply && !context.anchor && !inferred) return clarify();
+  const refs = sourceRefs(s.sourceRefs);
+  if (inferred) {
+    const source = await tx.employeeMessage.findFirst({
+      where: {
+        id: inferred.id,
+        topic: { employeeId: e.id },
+        role: "employee",
+        sequence: { lt: message.sequence },
+      },
+      select: { resultWork: { select: { sourceRefs: true } } },
+    });
+    if (!source) return clarify();
+    const evidence = sourceRefs(source.resultWork?.sourceRefs);
+    if (
+      evidence.length &&
+      (await searchSources(tx, e, grants, { q: "" }, evidence)).length !==
+        evidence.length
+    )
+      return clarify();
+    refs.push(...evidence);
+  }
+  const topicId =
+    related?.topicId ??
+    context.anchor?.topicId ??
+    inferred?.topicId ??
+    (d.action === "chat" ? context.chatTopic : undefined) ??
+    s.run.topicId;
+  if (topicId !== s.run.topicId || (related && !message.replyToId)) {
+    await tx.employeeMessage.update({
+      where: { id: message.id },
+      data: {
+        topicId,
+        ...(inferred ? { replyToId: inferred.id } : {}),
+        ...(!message.replyToId && related
+          ? { replyToId: related.messageId }
+          : {}),
+      },
+    });
+  }
+  const revision = d.action === "revise" ? prior : null;
+  const run = await tx.employeeRun.update({
+    where: { id: s.runId },
+    data: {
+      topicId,
+      lane: d.action === "assign" || revision ? "work" : "chat",
+      ...(revision
+        ? {
+            initiativeId: revision.initiativeId,
+            revision: revision.revision + 1,
+            calls: { increment: revision.calls },
+          }
+        : {}),
+    },
+  });
+  await finalize(d.action);
+  switch (d.action) {
+    case "status": {
+      const progress = await workProgress(
+        tx,
+        e,
+        related,
+        context.anchor?.topicId,
+      );
+      await notice(
+        tx,
+        e,
+        run,
+        "status",
+        progressText(progress, d.language, message.timezone),
+      );
+      break;
+    }
+    case "chat":
+    case "lookup": {
+      if (d.reply && !message.replyToId && !related && !d.deliverables.length) {
+        await notice(tx, e, run, "reply", historyText(d.reply));
+        break;
+      }
+      await tx.employeeWork.create({
+        data: {
+          runId: run.id,
+          key: "_chat",
+          kind: "chat",
+          title: "Chat",
+          instruction:
+            "Answer the question directly. This is a read-only conversation.",
+          sourceRefs: refsJson(refs),
+          target: {
+            ...(related ? { initiativeId: related.initiativeId } : {}),
+            lookup: d.action === "lookup",
+            ...(d.query ? { query: d.query } : {}),
+          },
+        },
+      });
+      break;
+    }
+    case "cancel": {
+      const status = await cancelPending(tx, prior!.id);
+      const copy =
+        status === "stopping"
+          ? {
+              en: "I’ve requested a stop. I’m waiting for the running Session to exit.",
+              uz: "Ishni to‘xtatish so‘rovini yubordim. Seans yakunlanishini kutyapman.",
+              ru: "Запросил остановку. Жду завершения сеанса.",
+            }
+          : {
+              en: "I cancelled pending work on that assignment. Completed changes remain in place.",
+              uz: "Shu topshiriqning qolgan ishlarini bekor qildim. Oldingi natijalar saqlandi.",
+              ru: "Отменил оставшуюся работу по этому заданию. Готовые результаты сохранены.",
+            };
+      await notice(tx, e, run, "cancel", copy[d.language]);
+      break;
+    }
+    case "answer": {
+      const q = questions[0]!;
+      await tx.employeeWork.update({
+        where: { id: q.id },
+        data: {
+          state: "done",
+          decision: "answer",
+          result: message.text,
+          reviewerId: e.ownerId,
+          reviewedAt: new Date(),
+          fence: { increment: 1 },
+        },
+      });
+      await tx.employeeMessage.update({
+        where: { id: message.id },
+        data: { role: "decision" },
+      });
+      await notice(
+        tx,
+        e,
+        run,
+        "ack",
+        {
+          en: "Got it. I’ll use that answer and continue.",
+          ru: "Понял, продолжу с учётом ответа.",
+          uz: "Tushundim. Javobingizni hisobga olib davom etaman.",
+        }[d.language],
+      );
+      await refreshRun(tx, e, prior!);
+      break;
+    }
+    case "assign":
+    case "revise": {
+      if (
+        d.question &&
+        d.action === "assign" &&
+        historyText(d.question) === d.question
+      ) {
+        await tx.employeeWork.create({
+          data: {
+            runId: run.id,
+            key: "clarification",
+            kind: "question",
+            state: "review",
+            title: "Clarification",
+            instruction: d.question,
+            result: d.question,
+          },
+        });
+        await notice(tx, e, run, "question", d.question);
+        await tx.employeeWork.create({
+          data: {
+            runId: run.id,
+            kind: "plan",
+            key: "_plan",
+            title: "Plan the clarified brief",
+            dependencies: ["clarification"],
+            instruction:
+              "Complete the original request using the owner's answer.",
+            sourceRefs: refsJson(refs),
+            target: { deliverables: d.deliverables },
+          },
+        });
+        break;
+      }
+      await notice(
+        tx,
+        e,
+        run,
+        "ack",
+        understood(brief, d.language, !!revision, d.understanding),
+      );
+      await queueBrief(
+        tx,
+        e,
+        run,
+        brief,
+        revision,
+        impactKeys,
+        refs,
+        d.deliverables,
+        true,
+      );
+      return;
+    }
+  }
+  await refreshRun(tx, e, run);
+}

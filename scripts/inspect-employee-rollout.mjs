@@ -4,7 +4,11 @@ import { readdirSync } from "node:fs";
 import { employeeExecutor } from "../dist/employees/employee-session-policy.js";
 
 const db = new PrismaClient();
-const migration = "20261212020000_employee_continuity";
+const migrations = [
+  "20261213000000_employee_chat_memory_search",
+  "20261213010000_employee_and_library_identity",
+  "20261214000000_employee_action_review",
+];
 const mode = process.argv[2] ?? "inspect";
 try {
   if (!["inspect", "idle", "ready"].includes(mode))
@@ -25,13 +29,17 @@ try {
   );
   const pending = [...expected].filter((name) => !applied.has(name));
   if (
-    !expected.has(migration) ||
+    migrations.some((name) => !expected.has(name)) ||
     history.some((r) => !r.finished_at && !r.rolled_back_at) ||
     [...applied].some((name) => !expected.has(name)) ||
-    pending.some((name) => name !== migration) ||
+    pending.some((name) => !migrations.includes(name)) ||
     (mode === "ready" && pending.length)
   )
-    throw Error("Unexpected migration history. Check prisma migrate status.");
+    throw Error(
+      "Unexpected migration history. Pending: " +
+        (pending.join(", ") || "none") +
+        ". Check prisma migrate status.",
+    );
 
   const [turns, leases, schedules, jobs] = await db.$transaction(
     [

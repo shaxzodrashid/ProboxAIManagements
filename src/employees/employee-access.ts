@@ -16,47 +16,29 @@ export async function employeeAccess(
   write = false,
 ) {
   if (write) await lockWorkspace(tx, actor.workspaceId);
-  const project = await tx.project.findFirst({
-    where: {
-      id: projectId,
-      workspaceId: actor.workspaceId,
-      members: {
-        some: {
-          userId: actor.id,
-          user: { status: "OPEN", workspaceId: actor.workspaceId },
-        },
-      },
-    },
-    select: {
-      status: true,
-      archivedAt: true,
-      members: {
-        where: { userId: actor.id },
-        select: {
-          user: {
-            select: {
-              roleAssignments: {
-                where: { workspaceId: actor.workspaceId },
-                select: {
-                  role: {
-                    select: {
-                      permissions: { select: { permissionKey: true } },
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-    },
-  });
-  if (!project?.members[0]) throw unavailable();
-  const grants = new Set(
-    project.members[0].user.roleAssignments.flatMap((a) =>
-      a.role.permissions.map((p) => p.permissionKey),
-    ),
-  );
+  // One consistent permission read per fence. Keep membership distinct from
+  // an empty role set, and never reuse a cached grant after provider I/O.
+  const [project] = await tx.$queryRaw<
+    {
+      status: string;
+      archivedAt: Date | null;
+      permissions: string[];
+    }[]
+  >`
+    SELECT p.status::text, p."archivedAt", ARRAY(
+      SELECT DISTINCT rp."permissionKey"
+      FROM "UserRoleAssignment" a
+      JOIN "Role" r ON r.id=a."roleId" AND r."workspaceId"=a."workspaceId"
+      JOIN "RolePermission" rp ON rp."roleId"=r.id
+      WHERE a."workspaceId"=p."workspaceId" AND a."userId"=u.id
+    ) AS permissions
+    FROM "Project" p
+    JOIN "ProjectMember" m ON m."projectId"=p.id AND m."userId"=${actor.id}
+    JOIN "User" u ON u.id=m."userId" AND u."workspaceId"=p."workspaceId" AND u.status='OPEN'
+    WHERE p.id=${projectId} AND p."workspaceId"=${actor.workspaceId}
+  `;
+  if (!project) throw unavailable();
+  const grants = new Set(project.permissions);
   if (!grants.has("projects.read") || !grants.has("employees.manage-own"))
     throw new ForbiddenException("Project employee access required");
   if (write && (project.status !== "READY" || project.archivedAt))
@@ -84,6 +66,7 @@ export function employeeSettings(e: ProjectEmployee) {
     id: e.id,
     projectId: e.projectId,
     name: e.name,
+    avatar: e.avatar,
     mandate: e.mandate,
     plannerModel: e.plannerModel,
     workerModel: e.workerModel,
@@ -91,6 +74,7 @@ export function employeeSettings(e: ProjectEmployee) {
     maxCalls: e.maxCalls,
     dailyCalls: e.dailyCalls,
     autonomous: e.autonomous,
+    autoReview: e.autoReview,
     paused: e.paused,
     revision: e.revision,
   };

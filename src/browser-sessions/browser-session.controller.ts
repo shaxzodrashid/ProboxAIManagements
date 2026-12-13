@@ -101,12 +101,14 @@ const liveSessionRoutes: Record<string, RegExp> = {
 const projectTask = `projects/${id}/tasks/${id}`;
 const employee = `projects/${id}/employee`;
 const employeeRoutes: Record<string, RegExp> = {
-  GET: new RegExp(`^${employee}(?:/search|/messages/${id})?$`),
-  PUT: new RegExp(`^${employee}$`),
+  GET: new RegExp(
+    `^${employee}(?:/search|/messages/${id}|/memories|/avatar/[a-f0-9]{64})?$`,
+  ),
+  PUT: new RegExp(`^${employee}(?:/memories/${id})?$`),
   POST: new RegExp(
     `^${employee}/(?:messages|schedules|work/${id}/decisions|runs/${id}/control|interactions/${id}/answer)$`,
   ),
-  DELETE: new RegExp(`^${employee}/schedules/${id}$`),
+  DELETE: new RegExp(`^${employee}/(?:schedules|memories)/${id}$`),
 };
 const board = `projects/${id}/task-board`;
 const taskDeadline = `tasks/${id}/deadline`;
@@ -162,7 +164,7 @@ export function browserProxyAllowed(method: string, path: string) {
   const libraryRoutes: Record<string, string> = {
     GET: `(?:/recovery|/choices|/entries(?:/${id})?|/operations/${id}|/revisions/${id}(?:/download|/preview|/notes|/inspection)?)?`,
     POST: `(?:/entries|/intents(?:/${id}/(?:bytes|save))?|/jobs/${id}/(?:approvals|references)|/revisions/${id}/(?:notes|inspection)|/sessions/${id}/(?:exports|inputs))?`,
-    PATCH: `/entries/${id}`,
+    PATCH: `(?:/entries/${id})?`,
   };
   if (
     libraryRoutes[method] &&
@@ -479,6 +481,7 @@ export class BrowserSessionController {
         Accept: streaming
           ? "text/event-stream"
           : path.startsWith("profiles/") ||
+              path.includes("/employee/avatar/") ||
               (path.startsWith("users/me/avatar-uploads/") &&
                 path.endsWith("/content"))
             ? "image/png"
