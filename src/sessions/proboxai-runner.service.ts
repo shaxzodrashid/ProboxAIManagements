@@ -7,6 +7,10 @@ import {
 } from "../employees/employee-tools";
 import { employeeExecutor } from "../employees/employee-session-policy";
 import {
+  runImageSession,
+  type ImageAssignment,
+} from "../employees/employee-image-session";
+import {
   configArgs,
   workerDirectory,
   workerInputPath,
@@ -59,6 +63,7 @@ import {
 
 export interface RunnerOptions {
   employeeExecution?: boolean;
+  employeeImage?: ImageAssignment;
   employeeTool?: Delegation;
   managedWorkspaceId?: string;
   archiveToDatabase?: boolean;
@@ -89,6 +94,10 @@ export interface RunnerEvent {
 
 @Injectable()
 export class ProboxAiRunner implements OnModuleDestroy {
+  private readonly imageTurns = new Map<
+    string,
+    { turnId: string; controller: AbortController }
+  >();
   private readonly connections = new Map<string, AppServerSession>();
   private readonly processes = new Map<
     string,
@@ -117,7 +126,10 @@ export class ProboxAiRunner implements OnModuleDestroy {
     options: RunnerOptions,
     onEvent: (event: RunnerEvent) => Promise<void>,
   ): Promise<number> {
-    if (this.processes.has(options.sessionId))
+    if (
+      this.processes.has(options.sessionId) ||
+      this.imageTurns.has(options.sessionId)
+    )
       throw new Error("Session runner is already tracked");
     this.observations.set(
       `${options.sessionId}:${options.turnId ?? ""}`,
@@ -126,6 +138,36 @@ export class ProboxAiRunner implements OnModuleDestroy {
     const managed = options.managedWorkspaceId
       ? workspacePaths(options.managedWorkspaceId)
       : null;
+    if (options.employeeImage) {
+      if (
+        !this.plugins ||
+        !managed ||
+        managed.work !== options.cwd ||
+        !options.turnId
+      )
+        throw new Error("Expected a managed image workspace");
+      const controller = new AbortController();
+      this.imageTurns.set(options.sessionId, {
+        turnId: options.turnId,
+        controller,
+      });
+      try {
+        return await runImageSession(
+          this.plugins.worker,
+          options,
+          managed.inputs,
+          controller.signal,
+          onEvent,
+          (state) =>
+            this.observations.set(
+              `${options.sessionId}:${options.turnId}`,
+              state,
+            ),
+        );
+      } finally {
+        this.imageTurns.delete(options.sessionId);
+      }
+    }
     const employee = options.employeeExecution ? employeeExecutor() : null;
     const delegation = options.employeeTool;
     if (delegation && !employee)
@@ -572,12 +614,19 @@ export class ProboxAiRunner implements OnModuleDestroy {
   }
 
   interrupt(sessionId: string, turnId?: string): boolean {
+    const image = this.imageTurns.get(sessionId);
+    if (image && (!turnId || image.turnId === turnId)) {
+      image.controller.abort();
+      return true;
+    }
     if (turnId !== undefined && this.generations.get(sessionId) !== turnId)
       return false;
     return this.connections.get(sessionId)?.interrupt() ?? false;
   }
 
   abort(sessionId: string, turnId: string) {
+    if (this.imageTurns.get(sessionId)?.turnId === turnId)
+      return this.interrupt(sessionId, turnId);
     const connection = this.connection(sessionId, turnId);
     if (!connection) return false;
     connection.close();
@@ -585,6 +634,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
   }
 
   onModuleDestroy() {
+    for (const image of this.imageTurns.values()) image.controller.abort();
     for (const connection of this.connections.values()) connection.close();
   }
 

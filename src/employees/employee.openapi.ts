@@ -118,6 +118,7 @@ export const inboxResponse = object({
   runtime: object({
     planner: bool,
     sessions: bool,
+    imageSessions: bool,
     alwaysOn: bool,
     sessionTools: array(string),
     plannerModel: nullable(string),

@@ -32,7 +32,9 @@ import {
 } from "./employee-search";
 import {
   authorizedAssignment,
+  assignmentExecutor,
   employeeExecutor,
+  imageExecutor,
   sessionEvidence,
   sessionTarget,
 } from "./employee-session-policy";
@@ -389,8 +391,9 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         return;
       }
       const proposal = await sessionProposal(tx, e, s, grants);
+      const executor = await assignmentExecutor(tx, e, proposal.tool?.tool);
       if (
-        !employeeExecutor() ||
+        !executor ||
         (proposal.tool?.tool === "video" &&
           (!process.env.PROBOXAI_VIDEO_DATABASE_URL ||
             !process.env.PROBOXAI_PLUGIN_IMAGE))
@@ -433,7 +436,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             where: { id: s.id },
             data: { ...delegated, ...resolved },
           });
-          await this.recordAttempt(tx, s, employeeExecutor()!.model);
+          await this.recordAttempt(tx, s, executor.key);
           return { session: true };
         }
         await this.settle(tx, s, e, {
@@ -445,7 +448,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         });
         return;
       }
-      await this.recordAttempt(tx, s, employeeExecutor()!.model);
+      await this.recordAttempt(tx, s, executor.key);
       return { session: true };
     }
     if (
@@ -561,6 +564,9 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
                 disabled,
               })),
               sessionExecutorReady: !!employeeExecutor(),
+              imageExecutorReady:
+                !!imageExecutor(worker) &&
+                tools.some((t) => t.tool === "image-editor"),
               sessionTargetSchema: {
                 taskId: "owner-managed task UUID",
                 jobId: "managed job UUID",

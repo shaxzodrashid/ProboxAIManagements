@@ -11,7 +11,7 @@ import {
   validateAnswers,
 } from "../employees/employee-interactions";
 import {
-  employeeExecutor,
+  assignmentExecutor,
   employeeSessionAuthority,
   sessionTarget,
 } from "../employees/employee-session-policy";
@@ -369,17 +369,31 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     return result;
   }
   async startEmployeeSession(workId: string, fence: number) {
-    const config = employeeExecutor();
-    if (!config)
-      throw new ServiceUnavailableException("EMPLOYEE_EXECUTOR_UNAVAILABLE");
-    const { step, e, target } = await this.prisma.$transaction((tx) =>
-      employeeSessionAuthority(tx, workId, undefined, fence),
+    const { step, e, target, config } = await this.prisma.$transaction(
+      async (tx) => {
+        const assignment = await employeeSessionAuthority(
+          tx,
+          workId,
+          undefined,
+          fence,
+        );
+        return {
+          ...assignment,
+          config: await assignmentExecutor(
+            tx,
+            assignment.e,
+            assignment.target.plugin,
+          ),
+        };
+      },
     );
+    if (!config || config.key !== step.model)
+      throw new ServiceUnavailableException("EMPLOYEE_EXECUTOR_UNAVAILABLE");
     const dto = {
       ...target,
       projectId: e.projectId,
       model: config.model,
-      providerId: "openai",
+      providerId: config.providerId,
       sandbox: "workspace-write" as const,
       permissionMode: "ask-for-approval" as const,
       prompt: step.instruction,
@@ -1625,6 +1639,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     heartbeat.unref();
     try {
       let managedPrompt = executionPrompt;
+      let pinnedPaths: string[] = [];
       if (claimed.employeeTool && session.employeeWorkId) {
         const name = mediaFile(
           claimed.employeeTool.tool,
@@ -1646,6 +1661,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           session.managedWorkspaceId,
           managedGeneration!,
         );
+        pinnedPaths = inputs.map((input) => input.path);
         managedPrompt +=
           "\n\nRead-only pinned inputs (workspace-relative paths): " +
           JSON.stringify(inputs);
@@ -1656,6 +1672,22 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           sessionId,
           turnId,
           beforeSpawn: () => this.maySpawn(sessionId, turnId),
+          ...(session.employeeWorkId &&
+          claimed.employeeTool?.tool === "image-editor" &&
+          session.providerId === "anthropic"
+            ? {
+                employeeImage: {
+                  workId: session.employeeWorkId,
+                  pinnedPaths,
+                  beforeRequest: (additional: boolean) =>
+                    this.maySpawn(
+                      sessionId,
+                      turnId,
+                      additional ? "additional" : "initial",
+                    ),
+                },
+              }
+            : {}),
           cwd: session.cwd,
           sandbox: session.sandbox as
             "read-only" | "workspace-write" | "danger-full-access",
@@ -1726,11 +1758,19 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         }
         managedFailure = null;
       }
-    } catch {
+    } catch (failure) {
       failed = true;
+      if (
+        claimed.employeeTool?.tool === "image-editor" &&
+        failure instanceof Error &&
+        /^IMAGE_(?:EDITOR|MODEL)_[A-Z_]+$/.test(failure.message)
+      )
+        managedFailure = failure.message;
       await this.recordEvent(sessionId, turnId, {
         type: "runner.error",
-        payload: {},
+        payload: managedFailure?.startsWith("IMAGE_")
+          ? { code: managedFailure }
+          : {},
         rawLine: "",
       }).catch(() => undefined);
     } finally {
@@ -2326,7 +2366,11 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           : TaskStatus.CANCELLED;
     await tx.task.update({ where: { id: taskId }, data: { status } });
   }
-  private async maySpawn(sessionId: string, turnId: string) {
+  private async maySpawn(
+    sessionId: string,
+    turnId: string,
+    imageRequest?: "initial" | "additional",
+  ) {
     return this.prisma.$transaction(async (tx) => {
       await this.lockRun(tx, sessionId);
       const now = await this.databaseNow(tx);
@@ -2346,8 +2390,25 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       )
         return false;
       try {
-        if (s.employeeWorkId)
-          await employeeSessionAuthority(tx, s.employeeWorkId, s.id);
+        const assignment = s.employeeWorkId
+          ? await employeeSessionAuthority(tx, s.employeeWorkId, s.id)
+          : null;
+        if (imageRequest) {
+          if (!assignment || assignment.tool?.tool !== "image-editor")
+            return false;
+          const route = await assignmentExecutor(
+            tx,
+            assignment.e,
+            assignment.tool.tool,
+          );
+          if (
+            route?.providerId !== "anthropic" ||
+            route.providerId !== s.providerId ||
+            route.model !== (s.effectiveModel ?? s.model) ||
+            route.key !== assignment.step.model
+          )
+            return false;
+        }
         await this.assertManager(
           t.requestedById ?? "",
           sessionId,
@@ -2410,6 +2471,11 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             return false;
           }
         }
+        if (imageRequest === "additional" && assignment)
+          await tx.employeeRun.update({
+            where: { id: assignment.step.runId },
+            data: { calls: { increment: 1 } },
+          });
         return true;
       } catch (error) {
         if (

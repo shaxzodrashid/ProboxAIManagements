@@ -61,7 +61,7 @@ const env = {
 // Fixture runs must never inherit live credentials or an operator gateway.
 for (const key of Object.keys(env))
   if (
-    /^PROBOXAI_EMPLOYEE_(MODEL_|PLANNER_|WORKER_MODEL|PROVIDER|WORKSPACE_)/.test(
+    /^PROBOXAI_EMPLOYEE_(IMAGE_WORKER|MODEL_|PLANNER_|WORKER_MODEL|PROVIDER|WORKSPACE_)/.test(
       key,
     ) ||
     Object.values(providers).includes(key) ||
@@ -91,6 +91,17 @@ try {
           displayName: "Test specialist",
           defaultReasoningEffort: "low",
           supportedReasoningEfforts: ["low"],
+          priority: 1,
+          isActive: true,
+          isAvailable: true,
+          sunsetAt: null,
+        },
+        {
+          providerId: "anthropic",
+          id: "claude-sonnet-5-5",
+          displayName: "Fixture worker",
+          defaultReasoningEffort: "high",
+          supportedReasoningEfforts: ["high"],
           priority: 1,
           isActive: true,
           isAvailable: true,

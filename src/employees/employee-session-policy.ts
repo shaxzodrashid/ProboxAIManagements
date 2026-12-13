@@ -7,6 +7,10 @@ import {
 } from "../library/library-policy";
 import { Tx, employeeAccess, ownerOf } from "./employee-access";
 import {
+  EmployeeModelCatalog,
+  type ModelRoute,
+} from "./employee-model-catalog";
+import {
   assignmentDigest,
   delegatedTool,
   type MediaTool,
@@ -135,6 +139,48 @@ export function employeeExecutor() {
     return null;
   }
   return { image, network, endpoint, model };
+}
+
+// The managed image service is addressed by local immutable Docker ID.
+// It never runs the coding CLI and cannot supply a route for other plugins.
+export function imageWorkerPin() {
+  const image = process.env.PROBOXAI_EMPLOYEE_IMAGE_WORKER;
+  if (
+    !image ||
+    !/^sha256:[a-f0-9]{64}$/.test(image) ||
+    image !== process.env.PROBOXAI_PLUGIN_IMAGE ||
+    !process.env.PROBOXAI_PLUGIN_DOCKER_HOST?.startsWith("unix:///")
+  )
+    return null;
+  return image;
+}
+
+export function imageExecutor(model: ModelRoute | null) {
+  const image = imageWorkerPin();
+  if (!image || model?.providerId !== "anthropic") return null;
+  return {
+    image,
+    network: "none" as const,
+    providerId: "anthropic" as const,
+    model: model.model,
+    key: model.key,
+    maxTokens: model.maxTokens,
+  };
+}
+
+export async function assignmentExecutor(
+  tx: Tx,
+  employee: ProjectEmployee,
+  plugin?: MediaTool,
+) {
+  if (plugin === "image-editor" && process.env.PROBOXAI_EMPLOYEE_IMAGE_WORKER) {
+    const catalog = await EmployeeModelCatalog.load(tx);
+    return imageExecutor(catalog.resolve(employee).worker);
+  }
+  const gateway = employeeExecutor();
+  return gateway
+    ? { ...gateway, providerId: "openai" as const, key: gateway.model }
+    : null;
 }
 
 export async function sessionEvidence(tx: Tx, e: ProjectEmployee, id: string) {

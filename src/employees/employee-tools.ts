@@ -53,7 +53,17 @@ export async function employeeTools(tx: Tx, projectId: string, userId: string) {
     const disabled = policy.tools
       .filter((t) => t.mode !== "approve")
       .map((t) => t.tool);
-    if (tool === "image-editor" && disabled.includes("workspace_register"))
+    if (
+      tool === "image-editor" &&
+      (disabled.includes("workspace_register") ||
+        (process.env.PROBOXAI_EMPLOYEE_IMAGE_WORKER &&
+          [
+            "project_create",
+            "project_validate",
+            "image_render_preview",
+            "export_png",
+          ].some((name) => disabled.includes(name))))
+    )
       continue;
     tools.push({ tool, install, actor: { projectId, userId }, disabled });
   }

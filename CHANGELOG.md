@@ -1,5 +1,16 @@
 # Backend changelog
 
+## 0.4.19 — Isolated Image Editor Sessions
+
+- A project employee can use its selected Claude worker with an approved local
+  Image Editor installation. Only the API process contacts Anthropic. The
+  rootless editor runs without network access or a personal plugin profile.
+- Inspect the current preview before export, then verify the PNG and retain the
+  existing checkpoint approval and Project Files delivery rules.
+- No database changes. The [app2 rollout](deploy/app2-release-0.4.19.sh) tests
+  the pinned editor and Claude tool schema before enabling the image worker.
+  General coding and Video Sessions retain their existing prerequisites.
+
 ## 0.4.18 — Continuous project employees
 
 - Wake workers on PostgreSQL commits and recover missed work from durable leases.

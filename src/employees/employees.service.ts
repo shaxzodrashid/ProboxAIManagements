@@ -44,6 +44,7 @@ import {
 import { EmployeeModelCatalog } from "./employee-model-catalog";
 import {
   employeeExecutor,
+  imageExecutor,
   employeeSessionAuthority,
   sessionEvidence,
 } from "./employee-session-policy";
@@ -232,16 +233,21 @@ export class EmployeesService {
         const e = await tx.projectEmployee.findUnique({
           where: { projectId_ownerId: { projectId: p, ownerId: actor.id } },
         });
+        const catalog = await EmployeeModelCatalog.load(tx);
+        const sessionTools =
+          e?.capabilities.includes("session") && grants.has("sessions.manage")
+            ? (await employeeTools(tx, e.projectId, e.ownerId)).map(
+                ({ tool }) => tool,
+              )
+            : [];
         const runtime = {
-          ...(await EmployeeModelCatalog.load(tx)).runtime(e),
+          ...catalog.runtime(e),
           sessions: Boolean(employeeExecutor()),
+          imageSessions:
+            sessionTools.includes("image-editor") &&
+            !!imageExecutor(catalog.resolve(e).worker),
           alwaysOn: true,
-          sessionTools:
-            e?.capabilities.includes("session") && grants.has("sessions.manage")
-              ? (await employeeTools(tx, e.projectId, e.ownerId)).map(
-                  ({ tool }) => tool,
-                )
-              : [],
+          sessionTools,
         };
         if (!e) {
           if (anchor) throw unavailable();

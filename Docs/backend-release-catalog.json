@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.4.19",
+      "gitRef": "refs/tags/v0.4.19",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.4.18",
       "gitRef": "refs/tags/v0.4.18",
       "channel": "production",
@@ -905,6 +911,13 @@
       "title": "Scoped employee media Sessions and verified Project Files delivery",
       "since": "0.4.18",
       "state": "foundation",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "project-employee-image-editor",
+      "title": "Claude image Sessions with an offline project Image Editor worker",
+      "since": "0.4.19",
+      "state": "supported",
       "contract": "Docs/project-employee.md"
     }
   ]

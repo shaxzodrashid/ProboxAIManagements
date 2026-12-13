@@ -1257,6 +1257,96 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         expect(
           await db.libraryRevision.count({ where: { requestedName: name } }),
         ).toBe(1);
+        const initialEnv = process.env;
+        try {
+          // An existing queued image assignment must be claimable after an
+          // operator activates the local worker, without replanning it.
+          process.env = { ...initialEnv };
+          delete process.env.PROBOXAI_EMPLOYEE_SESSION_IMAGE;
+          const resume = await brief("Resume the queued Image Editor poster");
+          await drain();
+          const pendingImage = await db.employeeWork.findFirstOrThrow({
+            where: { runId: resume.runId, kind: "session" },
+          });
+          expect(pendingImage.result).toBe("EMPLOYEE_EXECUTOR_UNAVAILABLE");
+          name = mediaFile("image-editor", pendingImage.id);
+          delete process.env.PROBOXAI_EMPLOYEE_MODEL_URL;
+          delete process.env.PROBOXAI_EMPLOYEE_PLANNER_MODEL;
+          const image = "sha256:" + "a".repeat(64);
+          Object.assign(process.env, {
+            ANTHROPIC_API_KEY: "synthetic-claude",
+            PROBOXAI_EMPLOYEE_IMAGE_WORKER: image,
+            PROBOXAI_PLUGIN_IMAGE: image,
+            PROBOXAI_PLUGIN_DOCKER_HOST: "unix:///run/user/1111/docker.sock",
+          });
+          const route = { providerId: "anthropic", id: "claude-sonnet-5-5" };
+          await db.managedModel.upsert({
+            where: { providerId_id: route },
+            create: {
+              ...route,
+              displayName: "Fixture Sonnet",
+              defaultReasoningEffort: "high",
+              supportedReasoningEfforts: ["high"],
+              maxOutputTokens: 16000,
+            },
+            update: {},
+          });
+          await db.projectEmployee.update({
+            where: { id: view.employee.id },
+            data: {
+              plannerModel: "anthropic:claude-opus-5-5",
+              workerModel: "anthropic:claude-sonnet-5-5",
+            },
+          });
+          expect(
+            (await api().get(root).expect(200)).body.runtime,
+          ).toMatchObject({ sessions: false, imageSessions: true });
+          const output = simulateChild!;
+          simulateChild = async (opts, emit) => {
+            expect(opts.providerId).toBe("anthropic");
+            expect(opts.model).toBe("claude-sonnet-5-5");
+            expect(opts.employeeImage?.workId).toBe(pendingImage.id);
+            expect(await opts.employeeImage!.beforeRequest(false)).toBe(true);
+            expect(await opts.employeeImage!.beforeRequest(true)).toBe(true);
+            await output(opts, emit);
+          };
+          await db.employeeWork.update({
+            where: { id: pendingImage.id },
+            data: { dueAt: new Date(0) },
+          });
+          await drain();
+          for (
+            let i = 0;
+            i < 100 &&
+            !(await db.proboxAiSession.count({
+              where: { employeeWorkId: pendingImage.id, status: "COMPLETED" },
+            }));
+            i++
+          )
+            await delay(100);
+          await drain();
+          expect(
+            await db.employeeWork.findUnique({
+              where: { id: pendingImage.id },
+            }),
+          ).toMatchObject({
+            state: "done",
+            result: name,
+            model: "anthropic:claude-sonnet-5-5",
+          });
+          expect(
+            await db.employeeRun.findUnique({ where: { id: resume.runId } }),
+          ).toMatchObject({ status: "completed", calls: 3 });
+          expect(
+            await db.libraryRevision.count({ where: { requestedName: name } }),
+          ).toBe(1);
+        } finally {
+          process.env = initialEnv;
+          await db.projectEmployee.update({
+            where: { id: view.employee.id },
+            data: { plannerModel: null, workerModel: null },
+          });
+        }
         plan = { steps: [fixtureStep("task", "handoff")] };
         const handoff = await brief("Create the delegated task");
         await drain();

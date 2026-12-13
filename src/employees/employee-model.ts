@@ -108,7 +108,7 @@ function requestFor(
   }
 }
 
-async function readPayload(response: Response) {
+export async function readPayload(response: Response) {
   const reader = response.body!.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;

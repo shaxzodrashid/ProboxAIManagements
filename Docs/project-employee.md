@@ -60,6 +60,14 @@ The planner emits an ordered dependency graph. PostgreSQL owns message deduplica
 
 ## Managed specialist Sessions
 
+### Claude and Image Editor
+
+From v0.4.19 an installation can set `PROBOXAI_EMPLOYEE_IMAGE_WORKER` to the exact local Docker ID of its tested `PROBOXAI_PLUGIN_IMAGE` on the rootless Unix socket. This enables the managed Image Editor for employees whose selected writing model is an eligible Anthropic model. The worker process has a fresh profile, read-only pinned inputs, one managed workspace and no network. The API sends the assignment, approved tool definitions, results and visual previews to the selected Claude model using the shared key. This path supports deterministic local image work and PNG export. It never switches providers. The API reports `runtime.imageSessions` separately from general coding availability.
+
+On app2, use the [image rollout](../deploy/app2-release-0.4.19.sh) with the exact backend commit, approved worker ID and queued message ID. The rollout runs the normal pinned backend upgrade, then checks grants, model availability, the actual editor over stdio, preview and export, and the Claude token-count endpoint with a synthetic prompt. The provider probe does not include the owner's brief. Enabling the worker can start billable Claude calls for eligible queued image work. Read back the existing delivery with `node scripts/employee-image-status.mjs MESSAGE_ID` from the configured release. It compares the committed revision to the checked output. Repeating this read never submits a new brief.
+
+### General coding Sessions
+
 Set `PROBOXAI_EMPLOYEE_SESSION_IMAGE` to an operator-pinned Docker image by digest, `PROBOXAI_EMPLOYEE_SESSION_NETWORK` to its isolated network, `PROBOXAI_EMPLOYEE_SESSION_GATEWAY` to the HTTPS Responses gateway URL and `PROBOXAI_EMPLOYEE_SESSION_MODEL` to a supported model in the installation catalog. Configure the existing Session encryption key ring. Send only Session and turn IDs for gateway metering. Keep the image and network separate from host credentials and interactive user profiles.
 
 The planner receives eligible project tools through `sessionTools`. An Image Editor installation uses the managed executable in the pinned worker image. It supports local composition, inspection and PNG export. Managed mode excludes provider-backed AI image generation and web image search. Video requires a separately provisioned combined image, ledger and provider broker. It uses a turn-specific socket and an MP4 output. Only installed, preauthorized local tools are exposed. Tool-specific denials and prompts exclude those operations. A changed installation or grant invalidates the delegated authority.

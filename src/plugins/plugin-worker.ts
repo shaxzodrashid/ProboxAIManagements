@@ -76,6 +76,17 @@ export class PluginWorker {
     const image = options.employee?.image ?? process.env.PROBOXAI_PLUGIN_IMAGE;
     if (!image || image.startsWith("-")) throw workerUnavailable();
     const name = "probox-plugin-" + randomUUID();
+    const offline = options.employee?.network === "none";
+    if (
+      offline &&
+      (!/^sha256:[a-f0-9]{64}$/.test(image) ||
+        options.env ||
+        options.videoSocket ||
+        !["/bin/sh", "/opt/image-editor/.venv/bin/image-editor-mcp"].includes(
+          options.entrypoint ?? "",
+        ))
+    )
+      throw workerUnavailable();
     const profile = "probox-plugin-" + profileId(actor);
     const flags = [
       "run",
@@ -87,19 +98,28 @@ export class PluginWorker {
       "--read-only",
       "--cap-drop=ALL",
       "--security-opt=no-new-privileges",
-      "--pids-limit=512",
+      // Rootless cgroup v1 has no delegated controller. For this non-shell
+      // editor use process rlimits instead of unsupported cgroup flags.
+      ...(offline
+        ? [
+            "--pull=never",
+            "--ulimit",
+            "nofile=1024:1024",
+            "--ulimit",
+            "nproc=512:512",
+          ]
+        : ["--pids-limit=512"]),
       "--tmpfs",
       "/tmp:rw,nosuid,nodev",
       ...(options.employee
         ? [
             "--network",
             options.employee.network,
-            "--memory",
-            "1g",
-            "--cpus",
-            "1",
+            ...(offline ? [] : ["--memory", "1g", "--cpus", "1"]),
             "--tmpfs",
-            "/profile:rw,nosuid,nodev,size=128m",
+            offline
+              ? "/profile:rw,nosuid,nodev,size=128m,uid=1000,gid=1000,mode=0700"
+              : "/profile:rw,nosuid,nodev,size=128m",
           ]
         : ["--mount", "type=volume,source=" + profile + ",target=/profile"]),
       "--env",
@@ -142,6 +162,20 @@ export class PluginWorker {
       );
     }
     const env = this.dockerEnvironment();
+    if (offline) {
+      for (const key of Object.keys(env))
+        if (
+          ![
+            "PATH",
+            "HOME",
+            "USER",
+            "LANG",
+            "XDG_RUNTIME_DIR",
+            "DOCKER_HOST",
+          ].includes(key)
+        )
+          delete env[key];
+    }
     // Docker forwards only named variables. Their values stay out of argv.
     for (const [key, val] of Object.entries(options.env ?? {}))
       if (val !== undefined) {
