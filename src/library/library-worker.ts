@@ -52,7 +52,10 @@ export class LibraryWorker implements OnModuleInit, OnModuleDestroy {
               }))
             ) {
               let key: string | null = null;
-              if (/\.(png|jpe?g|webp)$/i.test(r.requestedName)) {
+              if (
+                r.size <= 64 * 1024 ** 2 &&
+                /\.(png|jpe?g|webp)$/i.test(r.requestedName)
+              ) {
                 const input = await this.store.verified(
                   r.objectKey,
                   r.sha256,

@@ -1,5 +1,8 @@
 import { Injectable, ServiceUnavailableException } from "@nestjs/common";
-import { PutObjectCommand } from "@aws-sdk/client-s3";
+import { createReadStream } from "node:fs";
+import { Readable } from "node:stream";
+import { measure, type MediaFile } from "./library-stream";
+import { GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
 import { TemplateStorageService } from "../configuration-templates/template-storage.service";
 import { hash } from "./library-policy";
 import { MAX_BYTES } from "./library.dto";
@@ -8,6 +11,44 @@ import { MAX_BYTES } from "./library.dto";
 export class LibraryStorage extends TemplateStorageService {
   override bucket() {
     return process.env.MINIO_LIBRARY_BUCKET ?? "proboxai-library";
+  }
+  async openStream(key: string) {
+    const result = await this.s3().send(
+      new GetObjectCommand({ Bucket: this.bucket(), Key: key }),
+    );
+    if (!(result.Body instanceof Readable))
+      throw new ServiceUnavailableException("Object stream unavailable");
+    return result.Body;
+  }
+  async createFile(key: string, file: MediaFile) {
+    await this.ensureBucket();
+    const stream = createReadStream(file.path);
+    try {
+      await this.s3().send(
+        new PutObjectCommand({
+          Bucket: this.bucket(),
+          Key: key,
+          ContentLength: file.size,
+          Body: stream,
+          ContentType: "application/octet-stream",
+          IfNoneMatch: "*",
+          Metadata: { sha256: file.sha256 },
+        }),
+      );
+    } catch (err) {
+      if (
+        (err as { $metadata?: { httpStatusCode?: number } }).$metadata
+          ?.httpStatusCode !== 412
+      )
+        throw err;
+    } finally {
+      stream.destroy();
+    }
+    const actual = await measure(await this.openStream(key));
+    if (actual.size !== file.size || actual.sha256 !== file.sha256)
+      throw new ServiceUnavailableException(
+        "Stored object checksum does not match",
+      );
   }
   async createVerified(key: string, bytes: Buffer, digest: string) {
     if (bytes.length > MAX_BYTES || hash(bytes) !== digest)

@@ -11,6 +11,7 @@ import {
   requestsImageEditor,
   type ImageEditorFailure,
 } from "./image-editor-readiness";
+import { videoSelector } from "../plugins/video-broker";
 import { historyText } from "./session-history";
 import { toolDisclosure } from "./tool-disclosure";
 import {
@@ -29,6 +30,7 @@ function turnInput(
   cwd: string,
   attachments?: CodexAttachments,
   selectsImageEditor = false,
+  videoInstalled = false,
 ) {
   return [
     {
@@ -44,6 +46,12 @@ function turnInput(
             path: `plugin://${imageEditorSelector}`,
           },
         ]
+      : []),
+    ...(videoInstalled &&
+    (prompt.includes("$" + videoSelector) ||
+      prompt.includes("plugin://" + videoSelector) ||
+      /\buse (?:the )?video plugin\b/i.test(prompt))
+      ? [{ type: "mention", name: "video", path: "plugin://" + videoSelector }]
       : []),
     ...(attachments?.images ?? []).map((path) => ({
       type: "localImage",
@@ -377,6 +385,7 @@ export class AppServerSession {
               cwd,
               attachments,
               imageEditor?.installed && imageEditor.selected,
+              this.options.videoInstalled,
             ),
             ...(this.options.turnId
               ? { clientUserMessageId: this.options.turnId }
@@ -493,6 +502,7 @@ export class AppServerSession {
         this.options.cwd,
         attachments,
         this.options.imageEditor?.installed && requestsImageEditor(text),
+        this.options.videoInstalled,
       ),
       clientUserMessageId: requestId,
     }).then(async (result) => {

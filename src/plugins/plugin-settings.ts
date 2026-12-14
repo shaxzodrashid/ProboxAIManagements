@@ -68,8 +68,9 @@ export function dependencyPolicy(
   const toolNames = new Set<string>();
   const policies = contributors.map((p) => {
     const defaultMode: ToolPolicy["mode"] =
-      p.selector === imageEditorSelector &&
-      dependency.name === imageEditorServer &&
+      ((p.selector === imageEditorSelector &&
+        dependency.name === imageEditorServer) ||
+        (p.selector === "video@video-local" && dependency.name === "video")) &&
       dependency.kind === "none" &&
       !dependency.url
         ? "approve"

@@ -1,5 +1,5 @@
 import { Injectable, OnModuleDestroy, Optional } from "@nestjs/common";
-import { startVideoBroker } from "../plugins/video-broker";
+import { startVideoBroker, videoSelector } from "../plugins/video-broker";
 import { ProjectPlugins } from "../plugins/project-plugins.service";
 import {
   employeeToolConfig,
@@ -83,6 +83,7 @@ export interface RunnerOptions {
   threadId?: string;
   imageEditorActor?: ImageEditorPilotActor;
   imageEditor?: { selected: boolean; installed: boolean };
+  videoInstalled?: boolean;
   pluginActor?: PluginActor;
   pluginProfile?: string;
 }
@@ -261,9 +262,11 @@ export class ProboxAiRunner implements OnModuleDestroy {
     const projectEditor =
       profile?.installs.some((p) => p.selector === imageEditorSelector) ??
       false;
-    if (managed && !employee && (!profile || !projectEditor))
+    const video = profile?.installs.find((p) => p.selector === videoSelector);
+    const mediaWorkspace = projectEditor || !!video || !!delegation;
+    if (managed && !employee && (!profile || !mediaWorkspace))
       throw new Error(
-        "Managed sessions require an isolated project Image Editor worker",
+        "Managed sessions require an isolated project media worker",
       );
     // A project installation owns the server and its approval rules during pilot rollout.
     const pilotEditor =
@@ -294,7 +297,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
       if (this.processes.has(options.sessionId))
         throw new Error("Session runner is already tracked");
       if (catalog && profile && actor) {
-        if (projectEditor) {
+        if (mediaWorkspace) {
           try {
             await prepareEditorWorkspace(
               this.plugins!.worker,
@@ -304,7 +307,8 @@ export class ProboxAiRunner implements OnModuleDestroy {
               catalog.path,
             );
           } catch (error) {
-            if (managed || requestsImageEditor(options.prompt)) throw error;
+            if (managed || video || requestsImageEditor(options.prompt))
+              throw error;
             await onEvent({
               type: "runner.stderr",
               payload: {
@@ -318,13 +322,23 @@ export class ProboxAiRunner implements OnModuleDestroy {
           if (this.processes.has(options.sessionId))
             throw new Error("Session runner is already tracked");
         }
+        if (video)
+          videoBroker = await startVideoBroker(
+            actor,
+            options.sessionId,
+            video,
+            options.cwd,
+            sandbox !== "read-only",
+            managed?.inputs,
+          );
         command = this.plugins!.worker.command(
           actor,
           [...args, ...configArgs(profile.settings.config)],
           {
             cwd: options.cwd,
             writable: sandbox !== "read-only",
-            imageEditorWorkspace: projectEditor,
+            imageEditorWorkspace: mediaWorkspace,
+            videoSocket: videoBroker?.volume,
             ...(managed ? { managedInputs: managed.inputs } : {}),
             mounts: [
               catalog.path,
@@ -467,6 +481,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
         ...(employee ? { providerId: "employee_gateway" } : {}),
         prompt,
         attachments,
+        videoInstalled: !!video,
         imageEditor:
           projectEditor || pilotEditor || employeeEditor
             ? {
@@ -489,7 +504,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
       (item) => {
         if (
           command &&
-          (projectEditor || !!delegation || process.platform === "win32") &&
+          (mediaWorkspace || process.platform === "win32") &&
           typeof item.path === "string" &&
           item.path.startsWith("/workspace/")
         ) {

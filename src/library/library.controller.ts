@@ -14,12 +14,15 @@ import {
   UseGuards,
   UseInterceptors,
 } from "@nestjs/common";
-import { FileInterceptor } from "@nestjs/platform-express";
+import { LibraryUploadInterceptor } from "./library-upload.interceptor";
 import { ApiBearerAuth, ApiConsumes, ApiTags } from "@nestjs/swagger";
 import type { Response } from "express";
 import { CurrentUser, RequirePermissions } from "../auth/auth.decorator";
 import { JwtAuthGuard, PermissionsGuard } from "../auth/auth.guards";
 import type { AuthenticatedUser } from "../auth/auth.types";
+import { createReadStream } from "node:fs";
+import { pipeline } from "node:stream/promises";
+import { inspectUpload } from "./library-stream";
 import { LibraryAssets } from "./library-assets.service";
 import { LibraryCatalog } from "./library-catalog.service";
 import { LibrarySessions } from "./library-sessions.service";
@@ -28,7 +31,6 @@ import {
   ChangeEntry,
   LibraryAppearance,
   EntryQuery,
-  MAX_BYTES,
   NewEntry,
   PinInput,
   SelectExport,
@@ -135,19 +137,15 @@ export class LibraryController {
   }
   @Post("intents/:id/bytes")
   @ApiConsumes("multipart/form-data")
-  @UseInterceptors(
-    FileInterceptor("file", {
-      limits: { fileSize: MAX_BYTES, files: 1, fields: 0, parts: 2 },
-    }),
-  )
-  upload(
+  @UseInterceptors(LibraryUploadInterceptor)
+  async upload(
     @CurrentUser() a: AuthenticatedUser,
     @P() p: string,
     @I() id: string,
     @UploadedFile() file?: Express.Multer.File,
   ) {
     if (!file) throw new BadRequestException("Select a file");
-    return this.assets.upload(a.id, p, id, file.buffer);
+    return this.assets.upload(a.id, p, id, await inspectUpload(file.path));
   }
   @Post("intents/:id/save") save(
     @CurrentUser() a: AuthenticatedUser,
@@ -238,8 +236,13 @@ export class LibraryController {
     @I() id: string,
     @Res() res: Response,
   ) {
-    const f = await this.assets.download(a.id, p, id);
-    res.attachment(f.name).type("application/octet-stream").send(f.bytes);
+    await this.assets.streamDownload(a.id, p, id, async (file, name) => {
+      res
+        .attachment(name)
+        .type("application/octet-stream")
+        .setHeader("Content-Length", file.size);
+      await pipeline(createReadStream(file.path), res);
+    });
   }
   @Get("revisions/:id/preview")
   @Header("Cache-Control", "private, no-store")

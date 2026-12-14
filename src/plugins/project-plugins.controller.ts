@@ -25,6 +25,9 @@ import {
   ArrayMaxSize,
   IsArray,
   IsIn,
+  IsInt,
+  Min,
+  Max,
   IsObject,
   IsOptional,
   IsString,
@@ -42,6 +45,11 @@ import { ProjectPlugins } from "./project-plugins.service";
 import { PluginConnections } from "./plugin-connections";
 import { selectorPattern, ToolPolicy } from "./plugin-types";
 
+class VideoPolicyDto {
+  @ApiProperty() @IsInt() @Min(0) @Max(1000000000000) session_cap!: number;
+  @ApiProperty() @IsInt() @Min(0) @Max(1000000000000) monthly_cap!: number;
+  @ApiProperty() @IsInt() @Min(0) @Max(1000000000000) threshold!: number;
+}
 class InstallPluginDto {
   @ApiProperty({ example: "notion@openai-curated-remote" })
   @IsString()
@@ -124,6 +132,32 @@ const actor = (projectId: string, user: AuthenticatedUser) => ({
 @ApiAccessToken()
 export class ProjectPluginsController {
   constructor(private readonly plugins: ProjectPlugins) {}
+  @Get("video/policy")
+  @RequirePermissions(Permissions.PROJECTS_UPDATE)
+  videoPolicy(
+    @Param("projectId", ParseUUIDPipe) p: string,
+    @CurrentUser() u: AuthenticatedUser,
+  ) {
+    return this.plugins.videoPolicy(actor(p, u));
+  }
+  @Put("video/policy")
+  @RequirePermissions(Permissions.PROJECTS_UPDATE)
+  setVideoPolicy(
+    @Param("projectId", ParseUUIDPipe) p: string,
+    @CurrentUser() u: AuthenticatedUser,
+    @Body() policy: VideoPolicyDto,
+  ) {
+    return this.plugins.videoPolicy(actor(p, u), policy);
+  }
+  @Post("video/quotes/:quote/confirm")
+  @RequirePermissions(Permissions.PROJECTS_UPDATE)
+  confirmVideoQuote(
+    @Param("projectId", ParseUUIDPipe) p: string,
+    @CurrentUser() u: AuthenticatedUser,
+    @Param("quote") quote: string,
+  ) {
+    return this.plugins.videoPolicy(actor(p, u), undefined, quote);
+  }
   @Get("catalog")
   @Header("Cache-Control", "no-store")
   catalog(

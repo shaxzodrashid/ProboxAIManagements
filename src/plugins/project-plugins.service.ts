@@ -114,6 +114,44 @@ export class ProjectPlugins {
       { maxWait: 10000, timeout: 180000 },
     );
   }
+  async videoPolicy(
+    a: PluginActor,
+    policy?: { session_cap: number; monthly_cap: number; threshold: number },
+    quote?: string,
+  ) {
+    return this.locked(a, true, async (tx) => {
+      if (
+        !(await tx.projectPlugin.findFirst({
+          where: { projectId: a.projectId, selector: "video@video-local" },
+        }))
+      )
+        throw new NotFoundException("Install Video in this project first");
+      await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended(${a.projectId},0))`;
+      if (policy)
+        await tx.$executeRaw`INSERT INTO video_records(project,kind,key,payload) VALUES (${a.projectId},'policy','current',${JSON.stringify({ ...policy, updated_by: a.userId })}) ON CONFLICT(project,kind,key) DO UPDATE SET payload=excluded.payload`;
+      if (quote) {
+        if (!/^[a-f0-9]{64}$/.test(quote))
+          throw new BadRequestException("Invalid quote");
+        const changed =
+          await tx.$executeRaw`UPDATE video_records SET payload=(payload::jsonb || jsonb_build_object('state','approved','approved_by',${a.userId}::text))::text WHERE project=${a.projectId} AND kind='quote' AND key=${quote} AND payload::jsonb->>'state'='pending' AND (payload::jsonb->>'expires')::numeric > extract(epoch from now())`;
+        if (!changed)
+          throw new ConflictException(
+            "Quote has expired or was already confirmed",
+          );
+      }
+      const rows = await tx.$queryRaw<
+        { kind: string; payload: string }[]
+      >`SELECT kind,payload FROM video_records WHERE project=${a.projectId} AND (kind='policy' OR (kind='quote' AND payload::jsonb->>'state'='pending' AND (payload::jsonb->>'expires')::numeric>extract(epoch from now())))`;
+      return {
+        policy: JSON.parse(
+          rows.find((row) => row.kind === "policy")?.payload ?? "null",
+        ) as unknown,
+        quotes: rows
+          .filter((row) => row.kind === "quote")
+          .map((row) => JSON.parse(row.payload) as unknown),
+      };
+    });
+  }
   async catalog(a: PluginActor) {
     await this.access(this.db, a, false);
     const [rows, items, marketplaces] = await Promise.all([

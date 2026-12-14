@@ -15,6 +15,11 @@ import { LibraryStorage } from "../src/library/library-storage";
 import { LibraryAssets } from "../src/library/library-assets.service";
 import { LibrarySessions } from "../src/library/library-sessions.service";
 import { LibraryWorker } from "../src/library/library-worker";
+import { ProjectPlugins } from "../src/plugins/project-plugins.service";
+import { ProjectPluginsController } from "../src/plugins/project-plugins.controller";
+import { PluginWorker } from "../src/plugins/plugin-worker";
+import { PluginPackages } from "../src/plugins/plugin-packages";
+import { PluginConnections } from "../src/plugins/plugin-connections";
 import { LibraryController } from "../src/library/library.controller";
 import { JwtAuthGuard, PermissionsGuard } from "../src/auth/auth.guards";
 import { SessionsService } from "../src/sessions/sessions.service";
@@ -139,9 +144,14 @@ async function main() {
   }
   const tasks = await Promise.all([task("Uzbek design"), task("Uzbek review")]);
   const module = await Test.createTestingModule({
-    controllers: [LibraryController],
+    controllers: [LibraryController, ProjectPluginsController],
     providers: [
       { provide: LibraryCatalog, useValue: catalog },
+      { provide: PrismaService, useValue: db },
+      ProjectPlugins,
+      PluginWorker,
+      PluginPackages,
+      PluginConnections,
       { provide: LibraryAssets, useValue: assets },
       { provide: LibrarySessions, useValue: bindings },
     ],
@@ -743,6 +753,100 @@ async function main() {
       browserProxyAllowed("DELETE", "projects/" + p + "/library"),
       false,
     );
+    {
+      const bytes = Buffer.alloc(65 * 1024 ** 2, 0x35);
+      const expected = hash(bytes);
+      const intent = await assets.begin(a, p, {
+        requestId: uuid(),
+        folderId: p,
+        name: "large-media.mp4",
+        size: bytes.length,
+        sha256: expected,
+      });
+      const form = new FormData();
+      form.append("file", new Blob([new Uint8Array(bytes)]), "large-media.mp4");
+      const sent = await fetch(base + "/intents/" + intent.id + "/bytes", {
+        method: "POST",
+        body: form,
+        headers: { "x-fixture-actor": a },
+      });
+      assert.equal(sent.status, 201, await sent.text());
+      const saved = await assets.save(a, p, intent.id);
+      const reopened = await http(
+        "/revisions/" + saved.revisionId + "/download",
+      );
+      assert.equal(reopened.status, 200);
+      assert.equal(hash(Buffer.from(await reopened.arrayBuffer())), expected);
+      console.log(
+        "65 MiB authenticated Project Files upload, save and download passed",
+      );
+    }
+    {
+      await db.projectPlugin.create({
+        data: {
+          projectId: p,
+          selector: "video@video-local",
+          version: "0.1.0",
+          inventory: {},
+        },
+      });
+      const url = (await app.getUrl()) + "/projects/" + p + "/plugins/video";
+      const call = (
+        path: string,
+        method: string,
+        payload?: unknown,
+        actor = a,
+      ) =>
+        fetch(url + path, {
+          method,
+          headers: {
+            "x-fixture-actor": actor,
+            "Content-Type": "application/json",
+          },
+          ...(payload ? { body: JSON.stringify(payload) } : {}),
+        });
+      assert.equal(
+        (await call("/policy", "GET", undefined, other)).status,
+        404,
+      );
+      const viewer = await user("+998000000004");
+      await db.projectMember.create({
+        data: { projectId: p, userId: viewer.id },
+      });
+      assert.equal(
+        (await call("/policy", "GET", undefined, viewer.id)).status,
+        403,
+      );
+      const policy = {
+        session_cap: 200000,
+        monthly_cap: 500000,
+        threshold: 100000,
+      };
+      assert.equal((await call("/policy", "PUT", policy)).status, 200);
+      assert.equal(
+        (await (await call("/policy", "GET")).json()).policy.session_cap,
+        policy.session_cap,
+      );
+      const key = "d".repeat(64);
+      const pending = JSON.stringify({
+        state: "pending",
+        expires: Date.now() / 1000 + 60,
+        bound_micros: 150000,
+        quote_id: key,
+      });
+      await db.$executeRaw`INSERT INTO video_records VALUES (${p},'quote',${key},${pending})`;
+      assert.equal(
+        (await call("/quotes/" + key + "/confirm", "POST", {})).status,
+        201,
+      );
+      assert.equal(
+        (await call("/quotes/" + key + "/confirm", "POST", {})).status,
+        409,
+      );
+      console.log(
+        "Video budget manager authorization, settings readback and single-use spend confirmation passed",
+      );
+    }
     const s3 = new S3Client({
       endpoint: process.env.MINIO_ENDPOINT,
       region: "us-east-1",

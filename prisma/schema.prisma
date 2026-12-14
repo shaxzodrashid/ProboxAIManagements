@@ -1109,7 +1109,19 @@ model TaskDeadlineAudit {
   @@unique([taskId, revision])
 }
 
+model VideoRecord {
+  project String
+  kind    String
+  key     String
+  payload String
+  owner   Project @relation(fields: [project], references: [id], onDelete: Cascade)
+
+  @@id([project, kind, key])
+  @@map("video_records")
+}
+
 model Project {
+  videoRecords              VideoRecord[]
   employees                 ProjectEmployee[]
   libraryEntries            LibraryEntry[]
   pluginProfiles            ProjectPluginMaterialization[]
@@ -2039,28 +2051,28 @@ model LibraryInspection {
 }
 
 model ProjectEmployee {
-  avatar       String             @default("orbit") @db.VarChar(72)
+  avatar       String                @default("orbit") @db.VarChar(72)
   portrait     EmployeePortrait?
-  id           String             @id @default(uuid())
+  id           String                @id @default(uuid())
   workspaceId  String
   projectId    String
   ownerId      String
-  name         String             @db.VarChar(80)
+  name         String                @db.VarChar(80)
   mandate      String
   plannerModel String?
   workerModel  String?
-  capabilities String[]           @default([])
-  maxCalls     Int                @default(0)
-  dailyCalls   Int                @default(0)
-  budgetDay    String             @default("")
-  spentToday   Int                @default(0)
-  autonomous   Boolean            @default(false)
-  autoReview   Boolean            @default(false)
-  paused       Boolean            @default(false)
-  revision     Int                @default(1)
-  createdAt    DateTime           @default(now()) @db.Timestamptz(3)
-  project      Project            @relation(fields: [projectId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
-  owner        User               @relation(fields: [ownerId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+  capabilities String[]              @default([])
+  maxCalls     Int                   @default(0)
+  dailyCalls   Int                   @default(0)
+  budgetDay    String                @default("")
+  spentToday   Int                   @default(0)
+  autonomous   Boolean               @default(false)
+  autoReview   Boolean               @default(false)
+  paused       Boolean               @default(false)
+  revision     Int                   @default(1)
+  createdAt    DateTime              @default(now()) @db.Timestamptz(3)
+  project      Project               @relation(fields: [projectId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+  owner        User                  @relation(fields: [ownerId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
   topics       EmployeeTopic[]
   schedules    EmployeeSchedule[]
   memories     EmployeeMemory[]
@@ -2170,23 +2182,23 @@ model EmployeeRun {
 model EmployeeWork {
   reviews           EmployeeActionReview[]
   replacesWorkId    String?
-  steeringClosed    Boolean               @default(false)
-  contextMessageIds String[]              @default([])
+  steeringClosed    Boolean                @default(false)
+  contextMessageIds String[]               @default([])
   notices           EmployeeMessage[]
   interactions      EmployeeInteraction[]
-  id                String                @id @default(uuid())
+  id                String                 @id @default(uuid())
   target            Json?
   runId             String
   key               String
   kind              String
   title             String
   instruction       String
-  dependencies      String[]              @default([])
-  state             String                @default("queued")
-  fence             Int                   @default(0)
-  attempts          Int                   @default(0)
-  leaseUntil        DateTime?             @db.Timestamptz(3)
-  dueAt             DateTime              @default(now()) @db.Timestamptz(3)
+  dependencies      String[]               @default([])
+  state             String                 @default("queued")
+  fence             Int                    @default(0)
+  attempts          Int                    @default(0)
+  leaseUntil        DateTime?              @db.Timestamptz(3)
+  dueAt             DateTime               @default(now()) @db.Timestamptz(3)
   model             String?
   inputTokens       Int?
   outputTokens      Int?
@@ -2196,10 +2208,10 @@ model EmployeeWork {
   digest            String?
   decision          String?
   reviewerId        String?
-  reviewedAt        DateTime?             @db.Timestamptz(3)
-  createdAt         DateTime              @default(now()) @db.Timestamptz(3)
-  updatedAt         DateTime              @updatedAt @db.Timestamptz(3)
-  run               EmployeeRun           @relation(fields: [runId], references: [id], onDelete: Cascade)
+  reviewedAt        DateTime?              @db.Timestamptz(3)
+  createdAt         DateTime               @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime               @updatedAt @db.Timestamptz(3)
+  run               EmployeeRun            @relation(fields: [runId], references: [id], onDelete: Cascade)
 
   @@unique([runId, key])
   @@index([state, dueAt, leaseUntil])
@@ -2207,7 +2219,7 @@ model EmployeeWork {
 
 // A recommendation only applies to the reviewed revision, audience and content.
 model EmployeeActionReview {
-  id             String        @id @default(uuid())
+  id             String       @id @default(uuid())
   workId         String
   runId          String
   revision       Int
@@ -2219,8 +2231,8 @@ model EmployeeActionReview {
   outcome        String
   risk           String
   reason         String
-  createdAt      DateTime      @default(now()) @db.Timestamptz(3)
-  work           EmployeeWork  @relation(fields: [workId], references: [id], onDelete: Cascade)
+  createdAt      DateTime     @default(now()) @db.Timestamptz(3)
+  work           EmployeeWork @relation(fields: [workId], references: [id], onDelete: Cascade)
 
   @@index([workId, createdAt])
 }

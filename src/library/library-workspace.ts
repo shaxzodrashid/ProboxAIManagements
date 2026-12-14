@@ -3,8 +3,11 @@ import {
   ConflictException,
   ServiceUnavailableException,
 } from "@nestjs/common";
-import { constants } from "node:fs";
+import { link } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { measure } from "./library-stream";
 import { Readable } from "node:stream";
+import { createReadStream, createWriteStream, constants } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -139,18 +142,49 @@ export async function checkpoint(root: string) {
       }
       if (!f.isFile()) throw invalid();
       const size = (await lstat(path.join(root, rel))).size;
-      if (size > MAX_BYTES || bytes + size > 512 * 1024 * 1024) throw invalid();
-      const b = await readOutput(root, rel);
+      if (size > MAX_BYTES || bytes + size > 4 * 1024 ** 3) throw invalid();
+      const measured = await withOutput(root, rel, (stream) => measure(stream));
+      if (measured.size !== size) throw invalid();
       files++;
-      bytes += b.length;
-      dig.update(JSON.stringify([rel, b.length, hash(b)]));
+      bytes += size;
+      dig.update(JSON.stringify([rel, size, measured.sha256]));
     }
   }
   await walk("", 0);
   return { schema: 1, sha256: dig.digest("hex"), files, bytes };
 }
-type VerifiedInput = { sha256: string; load: () => Promise<Buffer> };
+type VerifiedInput = {
+  sha256: string;
+  load: () => Promise<Buffer>;
+  stream?: () => Promise<Readable>;
+};
 async function writePinned(target: string, i: VerifiedInput) {
+  if (i.stream) {
+    const current = await lstat(target).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT") return null;
+      throw err;
+    });
+    if (current) {
+      if (
+        !current.isFile() ||
+        (await measure(createReadStream(target))).sha256 !== i.sha256
+      )
+        throw invalid();
+      return;
+    }
+    const temp = target + "." + randomUUID();
+    try {
+      const actual = await measure(
+        await i.stream(),
+        createWriteStream(temp, { flags: "wx", mode: 0o444 }),
+      );
+      if (actual.sha256 !== i.sha256) throw invalid();
+      await link(temp, target);
+    } finally {
+      await rm(temp, { force: true });
+    }
+    return;
+  }
   let existed = true;
   const existing = await readFile(target).catch((e: NodeJS.ErrnoException) => {
     if (e.code !== "ENOENT") throw e;
@@ -174,6 +208,7 @@ export async function prepareWorkspace(
     name: string;
     sha256: string;
     load: () => Promise<Buffer>;
+    stream?: () => Promise<Readable>;
     inspection?: {
       sha: string;
       manifest: VerifiedInput;

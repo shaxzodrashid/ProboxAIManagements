@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.6.0",
+      "gitRef": "refs/tags/v0.6.0",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.5.1",
       "gitRef": "refs/tags/v0.5.1",
       "channel": "production",
@@ -966,6 +972,13 @@
       "since": "0.4.19",
       "state": "supported",
       "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "video-plugin",
+      "title": "Video marketplace and Session budgets",
+      "since": "0.6.0",
+      "state": "supported",
+      "contract": "Docs/video-plugin.md"
     }
   ]
 }

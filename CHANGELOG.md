@@ -1,5 +1,10 @@
 # Backend changelog
 
+## 0.6.0 — Video in project Sessions
+
+- Add the Video broker, project spending limits and quote confirmations.
+- Stream large media transfers and support managed files up to 1 GiB.
+
 ## 0.5.1 — Employee conversation fixes
 
 - Employees distinguish their own names from the owner's name in greetings.

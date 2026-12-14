@@ -189,6 +189,9 @@ export class LibrarySessions {
         name: r.requestedName,
         sha256: r.sha256,
         load: () => this.storage.verified(r.objectKey, r.sha256, r.size),
+        ...(r.size > 16 * 1024 ** 2
+          ? { stream: () => this.storage.openStream(r.objectKey) }
+          : {}),
       })),
     );
     return revs.map((r) => ({

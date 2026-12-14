@@ -21,7 +21,9 @@ import {
   publicRevision,
   Tx,
 } from "./library-policy";
-import { readOutput, workspacePaths } from "./library-workspace";
+import { snapshot, type MediaFile } from "./library-stream";
+import { readFile } from "node:fs/promises";
+import { withOutput, workspacePaths } from "./library-workspace";
 const stageKey = (id: string) => "staging/" + id;
 export const revisionKey = (id: string) => "revisions/" + id;
 const receipt = (i: LibraryIntent) => ({
@@ -52,6 +54,20 @@ export class LibraryAssets {
     )
       throw conflict("Staged export expired");
     return i;
+  }
+  async uploadSize(a: string, p: string, id: string) {
+    return this.catalog.scope(
+      a,
+      p,
+      async (tx) => {
+        const intent = await this.intent(tx, a, p, id);
+        if (intent.sessionId)
+          throw conflict("Use the selected workspace output");
+        return intent.size;
+      },
+      "projects.files.write",
+      true,
+    );
   }
   private async fence(
     tx: Tx,
@@ -200,35 +216,45 @@ export class LibraryAssets {
       "projects.files.write",
       true,
     );
-    const data = await readOutput(
-      workspacePaths(f.key).work,
-      d.relativePath,
+    return withOutput(workspacePaths(f.key).work, d.relativePath, (stream) =>
+      snapshot(stream, async (data) => {
+        const digest = data.sha256;
+        const saved = await this.register(
+          a,
+          p,
+          {
+            folderId: f.jobId,
+            requestId: d.requestId,
+            name: d.relativePath.split("/").at(-1)!,
+            fileId: revisionOfFile,
+            sha256: digest,
+            size: data.size,
+          },
+          {
+            sessionId: s,
+            generation: d.generation,
+            relativePath: d.relativePath,
+          },
+        );
+        if (saved.state === "saved") return saved;
+        return this.upload(
+          a,
+          p,
+          saved.id,
+          data.size <= 16 * 1024 ** 2 ? await readFile(data.path) : data,
+          true,
+        );
+      }),
     ).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT" || error.code === "ENOTDIR") throw missing();
       throw error;
     });
-    const digest = hash(data);
-    const saved = await this.register(
-      a,
-      p,
-      {
-        folderId: f.jobId,
-        requestId: d.requestId,
-        name: d.relativePath.split("/").at(-1)!,
-        fileId: revisionOfFile,
-        sha256: digest,
-        size: data.length,
-      },
-      { sessionId: s, generation: d.generation, relativePath: d.relativePath },
-    );
-    if (saved.state === "saved") return saved;
-    return this.upload(a, p, saved.id, data, true);
   }
   async upload(
     a: string,
     p: string,
     id: string,
-    bytes: Buffer,
+    bytes: Buffer | MediaFile,
     fromWorkspace = false,
   ) {
     const i = await this.catalog.scope(
@@ -240,12 +266,16 @@ export class LibraryAssets {
     );
     if (i.sessionId && !fromWorkspace)
       throw conflict("Use the selected workspace output");
-    if (bytes.length !== i.size || hash(bytes) !== i.sha256)
+    const size = Buffer.isBuffer(bytes) ? bytes.length : bytes.size;
+    const sha = Buffer.isBuffer(bytes) ? hash(bytes) : bytes.sha256;
+    if (size !== i.size || sha !== i.sha256)
       throw new BadRequestException(
         "Size or SHA-256 does not match the intent",
       );
     if (i.state === "saved") return receipt(i);
-    await this.storage.createVerified(stageKey(id), bytes, i.sha256);
+    if (Buffer.isBuffer(bytes))
+      await this.storage.createVerified(stageKey(id), bytes, i.sha256);
+    else await this.storage.createFile(stageKey(id), bytes);
     return this.catalog.scope(
       a,
       p,
@@ -314,8 +344,23 @@ export class LibraryAssets {
     if (i.state === "pending")
       throw conflict("Upload and verify the selected bytes before saving");
     try {
-      const bytes = await this.storage.verified(stageKey(id), i.sha256, i.size);
-      await this.storage.createVerified(revisionKey(id), bytes, i.sha256);
+      if (i.size > 16 * 1024 ** 2) {
+        await snapshot(
+          await this.storage.openStream(stageKey(id)),
+          async (file) => {
+            if (file.sha256 !== i.sha256 || file.size !== i.size)
+              throw conflict("Staged object checksum changed");
+            await this.storage.createFile(revisionKey(id), file);
+          },
+        );
+      } else {
+        const bytes = await this.storage.verified(
+          stageKey(id),
+          i.sha256,
+          i.size,
+        );
+        await this.storage.createVerified(revisionKey(id), bytes, i.sha256);
+      }
     } catch (error) {
       const prior = await this.catalog.scope(
         a,
@@ -528,6 +573,22 @@ export class LibraryAssets {
       "projects.files.write",
       true,
     );
+  }
+  async streamDownload(
+    a: string,
+    p: string,
+    id: string,
+    send: (file: MediaFile, name: string) => Promise<void>,
+  ) {
+    const access = () =>
+      this.catalog.scope(a, p, (tx) => availableRevision(tx, p, id));
+    const r = await access();
+    await snapshot(await this.storage.openStream(r.objectKey), async (file) => {
+      if (file.sha256 !== r.sha256 || file.size !== r.size)
+        throw conflict("Stored object checksum changed");
+      await access();
+      await send(file, r.requestedName);
+    });
   }
   async download(a: string, p: string, id: string, preview = false) {
     const read = async (tx: Tx) => {

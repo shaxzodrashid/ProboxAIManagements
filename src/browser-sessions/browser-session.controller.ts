@@ -172,6 +172,16 @@ export function browserProxyAllowed(method: string, path: string) {
   )
     return true;
   const plugins = `projects/${id}/plugins`;
+  if (
+    (method === "GET" || method === "PUT") &&
+    new RegExp("^" + plugins + "/video/policy$").test(path)
+  )
+    return true;
+  if (
+    method === "POST" &&
+    new RegExp("^" + plugins + "/video/quotes/[a-f0-9]{64}/confirm$").test(path)
+  )
+    return true;
   const dependency = "[A-Za-z0-9_.~-]{1,256}";
   const routes: Record<string, string> = {
     GET: `${plugins}(?:/catalog(?:/[a-zA-Z0-9_.-]+(?:@|%40)[a-zA-Z0-9_.-]+)?|/${id}/capabilities|/attempts/${id})?`,
@@ -428,6 +438,12 @@ export class BrowserSessionController {
     const fileContent = new RegExp(
       `^projects/${id}/files/(?:download|preview)$`,
     ).test(path);
+    const libraryDownload = new RegExp(
+      `^projects/${id}/library/revisions/${id}/download$`,
+    ).test(path);
+    const libraryUpload =
+      req.method === "POST" &&
+      new RegExp(`^projects/${id}/library/intents/${id}/bytes$`).test(path);
     const identity = await this.sessions.authorize(req, !readOnly, res);
     const sessionUpload =
       sessionAttachmentRoute(req.method, path) && req.is("multipart/form-data");
@@ -436,7 +452,7 @@ export class BrowserSessionController {
     res.on("close", () => stop.abort());
     const deadline = setTimeout(
       () => stop.abort(),
-      streaming || fileContent
+      streaming || fileContent || libraryDownload || libraryUpload
         ? Math.max(1, identity.deadline - Date.now())
         : sessionUpload
           ? Math.max(
@@ -451,19 +467,20 @@ export class BrowserSessionController {
             : 30_000,
     );
     let checking = false;
-    const fence = streaming
-      ? setInterval(() => {
-          if (checking) return;
-          checking = true;
-          // No activity extension; original SSE route also rechecks current grants.
-          void this.sessions
-            .authorize(req, false)
-            .catch(() => stop.abort())
-            .finally(() => {
-              checking = false;
-            });
-        }, 5000)
-      : undefined;
+    const fence =
+      streaming || libraryDownload || libraryUpload
+        ? setInterval(() => {
+            if (checking) return;
+            checking = true;
+            // No activity extension; original SSE route also rechecks current grants.
+            void this.sessions
+              .authorize(req, false)
+              .catch(() => stop.abort())
+              .finally(() => {
+                checking = false;
+              });
+          }, 5000)
+        : undefined;
     let lastUpstreamData = Date.now();
     const heartbeat = streaming
       ? setInterval(() => {
@@ -533,7 +550,7 @@ export class BrowserSessionController {
         "content-disposition",
         "retry-after",
         "etag",
-        ...(fileContent
+        ...(fileContent || libraryDownload
           ? [
               "accept-ranges",
               "content-range",
