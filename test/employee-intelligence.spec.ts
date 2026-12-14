@@ -5,7 +5,8 @@ import {
   admittedBrowserPage,
 } from "../src/employees/employee-browser";
 import { validatePlan } from "../src/employees/employee-contract";
-import { messageMode } from "../src/employees/employee-chat";
+import { chatGreeting } from "../src/employees/employee-conversation";
+import { activityText, messageMode } from "../src/employees/employee-chat";
 import { validEmbedding, searchMode } from "../src/employees/employee-encoder";
 import {
   lexicalKey,
@@ -23,6 +24,20 @@ import { lookup } from "../src/employees/employee-search";
 
 describe("Employee chat, retrieval and tool contracts", () => {
   it.each([
+    ["Hi Dotcom! 👋", "Hi! 👋"],
+    ["Привет, **Dotcom**! Чем помочь?", "Привет! Чем помочь?"],
+    ["Salom, DOTCOM!", "Salom!"],
+    ["Hi! I’m Dotcom.", "Hi! I’m Dotcom."],
+    ["Hello Dotcomers!", "Hello Dotcomers!"],
+    ["Hi Dotcom team!", "Hi Dotcom team!"],
+    ["Hello Alice! Dotcom here.", "Hello Alice! Dotcom here."],
+  ])(
+    "avoids misaddressing a greeting without changing other uses of an employee name in %s",
+    (raw, expected) => {
+      expect(chatGreeting(raw, "Dotcom")).toBe(expected);
+    },
+  );
+  it.each([
     "What if I cancel the launch?",
     "Bu nimani anglatadi?",
     "Что означает этот термин?",
@@ -35,6 +50,8 @@ describe("Employee chat, retrieval and tool contracts", () => {
     "How is that poster coming along?",
     "Hozir nima qilyapsiz?",
     "Какой статус?",
+    "What have you been doing lately ?",
+    "Soo, do you want one ?",
   ])(
     "sends natural language to the semantic router regardless of form: %s",
     (text) => {
@@ -58,9 +75,45 @@ describe("Employee chat, retrieval and tool contracts", () => {
       messageMode({ ...q, mode: "work", focusRunId: randomUUID() }, "owner"),
     ).toThrow();
   });
+  it.each([
+    [
+      "en",
+      "Dec 14",
+      "I saved a file in Project Files",
+      "free for a new assignment",
+    ],
+    ["ru", "14 дек", "сохранил файл в проекте", "готов к новому заданию"],
+    [
+      "uz",
+      "14",
+      "loyiha fayllariga fayl saqladim",
+      "yangi topshiriq olishga tayyorman",
+    ],
+  ] as const)(
+    "reports local dates and availability for a %s recap",
+    (language, date, delivery, availability) => {
+      const recap = activityText(
+        { total: 0, items: [] },
+        [
+          {
+            kind: "file",
+            at: new Date("2026-12-13T20:05Z"),
+            brief: "Poster [test](hidden)",
+          },
+        ],
+        language,
+        "Asia/Tashkent",
+        true,
+      );
+      expect(recap).toContain(date);
+      expect(recap).toContain(delivery);
+      expect(recap).toContain(availability);
+      expect(recap).toContain("Poster \\[test\\]");
+    },
+  );
   const input: RoutingInput = {
     step: "route",
-    name: "Orbit",
+    employeeName: "Orbit",
     message: "Change that",
     language: "en",
     focus: "A1",

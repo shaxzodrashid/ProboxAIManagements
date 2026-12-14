@@ -1,11 +1,12 @@
 import type { ProjectEmployee } from "@prisma/client";
 import type { Tx } from "./employee-access";
 import { historyText } from "../sessions/session-history";
-import { progressText, workProgress } from "./employee-chat";
+import { activityText, recentCompletions, workProgress } from "./employee-chat";
 import { sourceRefs, searchSources, refsJson } from "./employee-search";
 import { checkedDecision, type Decision } from "./employee-routing";
 import {
   clarifications,
+  chatGreeting,
   excerpt,
   understood,
   routingTarget,
@@ -129,7 +130,8 @@ export async function applyDecision(
         !selected ||
         (prior.status !== "completed" && prior.policyRevision !== e.revision) ||
         (prior.status === "completed" && d.action !== "revise"))) ||
-    (context.focusId && !["chat", "lookup", "status"].includes(d.action))
+    (context.focusId &&
+      !["chat", "lookup", "status", "recap"].includes(d.action))
   )
     return clarify();
 
@@ -241,7 +243,7 @@ export async function applyDecision(
     prior ??
     (context.input.focus &&
     context.candidates[0] &&
-    ["status", "chat", "lookup"].includes(d.action)
+    ["status", "recap", "chat", "lookup"].includes(d.action)
       ? await tx.employeeRun.findFirst({
           where: {
             id: context.candidates[0].id,
@@ -278,7 +280,9 @@ export async function applyDecision(
     related?.topicId ??
     context.anchor?.topicId ??
     inferred?.topicId ??
-    (d.action === "chat" ? context.chatTopic : undefined) ??
+    (["chat", "status", "recap"].includes(d.action)
+      ? context.chatTopic
+      : undefined) ??
     s.run.topicId;
   if (topicId !== s.run.topicId || (related && !message.replyToId)) {
     await tx.employeeMessage.update({
@@ -309,6 +313,7 @@ export async function applyDecision(
   });
   await finalize(d.action);
   switch (d.action) {
+    case "recap":
     case "status": {
       const progress = await workProgress(
         tx,
@@ -316,19 +321,49 @@ export async function applyDecision(
         related,
         context.anchor?.topicId,
       );
+      const retrospective = d.action === "recap" && !related && !context.anchor;
+      const recent =
+        retrospective || (!related && !context.anchor && !progress.total)
+          ? await recentCompletions(
+              tx,
+              e,
+              grants,
+              message,
+              retrospective ? 3 : 1,
+            )
+          : [];
       await notice(
         tx,
         e,
         run,
         "status",
-        progressText(progress, d.language, message.timezone),
+        activityText(
+          progress,
+          recent,
+          d.language,
+          message.timezone,
+          retrospective,
+        ),
       );
       break;
     }
     case "chat":
     case "lookup": {
-      if (d.reply && !message.replyToId && !related && !d.deliverables.length) {
-        await notice(tx, e, run, "reply", historyText(d.reply));
+      // A shortcut is for standalone small talk. A status follow-up needs
+      // the actual previous turn, and a greeting must not name the owner after us.
+      const reply = d.reply && chatGreeting(historyText(d.reply), e.name);
+      if (
+        reply &&
+        !message.replyToId &&
+        !related &&
+        !d.deliverables.length &&
+        !context.lastReply?.requestKey.endsWith(":status") &&
+        !reply
+          .normalize("NFKC")
+          .toLowerCase()
+          .includes(e.name.normalize("NFKC").toLowerCase())
+      ) {
+        await notice(tx, e, run, "reply", reply);
         break;
       }
       await tx.employeeWork.create({

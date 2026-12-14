@@ -11,6 +11,29 @@ import type { Language } from "./employee-chat";
 import { sourceRefs, searchSources } from "./employee-search";
 import type { Decision, RoutingInput } from "./employee-routing";
 
+// Clean only the opening address of an outgoing chat reply. Do not rewrite
+// self-introductions, quoted briefs, employee names elsewhere, or user input.
+export function chatGreeting(text: string, employeeName: string) {
+  const opening =
+    /^((?:👋\s*)?(?:hi|hey|hello|good (?:morning|afternoon|evening)|привет|здравствуйте|добрый (?:день|вечер)|доброе утро|salom|assalomu alaykum|салом|ассалому алайкум)),?\s+/iu.exec(
+      text,
+    );
+  if (!opening) return text;
+  const rest = text.slice(opening[0].length);
+  const name = employeeName.trim();
+  if (!name) return text;
+  const bold = rest.startsWith("**") ? "**" : "";
+  const address = bold + name + bold;
+  if (
+    rest.slice(0, address.length).normalize("NFKC").toLowerCase() !==
+    address.normalize("NFKC").toLowerCase()
+  )
+    return text;
+  const tail = rest.slice(address.length);
+  if (tail && !/^\s*(?:[!,.?…:👋]|$)/u.test(tail)) return text;
+  return opening[1] + (tail || "!");
+}
+
 export function excerpt(text: string, size: number) {
   const chars = Array.from(historyText(text).replace(/\s+/gu, " ").trim());
   return chars.length > size
@@ -242,7 +265,6 @@ export async function conversation(
           : { createdAt: { gte: since } }),
         NOT: [
           { requestKey: { endsWith: ":ack" } },
-          { requestKey: { endsWith: ":status" } },
           { requestKey: { endsWith: ":routing-delay" } },
           { requestKey: { contains: ":attention:" } },
         ],
@@ -325,13 +347,15 @@ export async function conversation(
     );
     return {
       role: m.role,
-      text: excerpt(m.text, 260),
+      // A recap may list several deliveries before saying whether the
+      // employee is free. Keep that last sentence for the next turn.
+      text: excerpt(m.text, m.requestKey.endsWith(":status") ? 900 : 260),
       ...(idx >= 0 ? { target: targetFor(idx) } : {}),
     };
   });
   const input: RoutingInput = {
     step: "route",
-    name: e.name,
+    employeeName: e.name,
     message: historyText(message.text),
     language: meta?.language ?? "en",
     ...(change

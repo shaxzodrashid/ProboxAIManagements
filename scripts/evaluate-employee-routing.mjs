@@ -39,7 +39,7 @@ const report = {
   brief: "Calculate office expenses for October.",
   steps: [{ key: "totals", kind: "analysis", state: "leased" }],
 };
-const examples = [
+const standard = [
   ["Could you whip up a poster?", [], "assign", "none", "image"],
   ["Can you use Uzbek for the headline?", [report, poster], "revise", "A1"],
   ["Кстати, заголовок на узбекском сделай", [poster, report], "revise", "A1"],
@@ -81,22 +81,42 @@ const examples = [
     "A2",
   ],
 ];
+// Extra conversation cases stay opt-in so a default run costs the same.
+const examples = [
+  ...standard,
+  ["What have you been doing lately ?", [], "recap", "none"],
+  [
+    "Soo, do you want one ?",
+    [],
+    "chat",
+    "none",
+    null,
+    [
+      { role: "owner", text: "What have you been doing lately ?" },
+      { role: "employee", text: "I have no active assignments." },
+    ],
+  ],
+  ["Hello 👋", [], "chat", "none"],
+  ["Чем ты занимался на этой неделе?", [], "recap", "none"],
+  ["Oxirgi kunlarda nimalar qildingiz?", [], "recap", "none"],
+];
 const ids = selection.length
   ? [...new Set(selection.map(Number))]
-  : examples.map((_, i) => i + 1);
+  : standard.map((_, i) => i + 1);
 if (ids.some((id) => !examples[id - 1]))
   throw new Error("Unknown example number");
 const engine = new EmployeeModel();
 let passed = 0,
   calls = 0;
 for (const id of ids) {
-  const [message, assignments, action, target, output] = examples[id - 1];
+  const [message, assignments, action, target, output, history = []] =
+    examples[id - 1];
   const input = {
-    name: "Orbit",
+    employeeName: "Orbit",
     language: "en",
     message,
     assignments,
-    history: [],
+    history,
     step: "route",
     moreAssignments: false,
   };
@@ -113,7 +133,8 @@ for (const id of ids) {
       answer.action === action &&
       (answer.target === target ||
         (action === "chat" && answer.target === "none")) &&
-      (!output || answer.deliverables.includes(output));
+      (!output || answer.deliverables.includes(output)) &&
+      !answer.reply?.toLowerCase().includes(input.employeeName.toLowerCase());
     if (ok) passed++;
     console.log(
       id,

@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.5.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.5.1**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -109,6 +109,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.5.1**: `refs/tags/v0.5.1`, production, not-deployed.
 - **0.5.0**: `refs/tags/v0.5.0`, production, not-deployed.
 - **0.4.19**: `refs/tags/v0.4.19`, production, not-deployed.
 - **0.4.18**: `refs/tags/v0.4.18`, production, not-deployed.

@@ -62,7 +62,7 @@ try {
           "plan",
           route,
           {
-            name: "Synthetic check",
+            employeeName: "Synthetic check",
             mandate: "Respond briefly.",
             capabilities: [],
             remainingCalls: 0,

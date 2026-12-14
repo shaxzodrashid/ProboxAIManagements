@@ -12,8 +12,11 @@ const comparison =
     ? process.argv[3]
     : undefined;
 const conversation = process.argv[2] === "--live-conversation";
+const followups = process.argv[2] === "--live-followups";
 const live =
-  process.argv[2] === "--live" || conversation ? process.argv[3] : undefined;
+  process.argv[2] === "--live" || conversation || followups
+    ? process.argv[3]
+    : undefined;
 const providers = {
   openai: "OPENAI_API_KEY",
   anthropic: "ANTHROPIC_API_KEY",
@@ -28,7 +31,7 @@ if (
     ))
 )
   throw new Error(
-    "Usage: pnpm test:employee [--live|--live-conversation provider:model | --compare path-to-v0.4.19]",
+    "Usage: pnpm test:employee [--live|--live-conversation|--live-followups provider:model | --compare path-to-v0.4.19]",
   );
 const credential = live && providers[live.split(":")[0]];
 if (credential && !process.env[credential]?.trim())
@@ -180,9 +183,11 @@ try {
       ...(live
         ? [
             "--testNamePattern",
-            conversation
-              ? "live synthetic conversation"
-              : "live scheduled delivery",
+            followups
+              ? "live synthetic employee follow-ups"
+              : conversation
+                ? "live synthetic conversation"
+                : "live scheduled delivery",
           ]
         : []),
       ...(!live && env.EMPLOYEE_SEARCH_TEST_ONLY === "1"

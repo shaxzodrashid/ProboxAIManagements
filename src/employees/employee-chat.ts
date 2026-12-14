@@ -9,6 +9,7 @@ import { Tx, unavailable } from "./employee-access";
 import { EmployeeMessageDto } from "./employee.dto";
 import { historyText } from "../sessions/session-history";
 import { sessionEvidence } from "./employee-session-policy";
+import { resolveSources, sourceRefs } from "./employee-search";
 
 export type Language = "en" | "uz" | "ru";
 
@@ -76,6 +77,9 @@ const labels = {
     stopping: "Stopping",
     needs_verification: "Needs verification",
     empty: "I have no active assignments.",
+    available: "I’m free for a new assignment now.",
+    noRecent:
+      "I couldn’t find a completed assignment from the last seven days.",
     more: "More active assignments",
     retry: "Next retry",
     planning: "Planning",
@@ -111,6 +115,8 @@ const labels = {
     stopping: "To‘xtatilmoqda",
     needs_verification: "Tekshirish kerak",
     empty: "Hozir faol topshiriqlarim yo‘q.",
+    available: "Hozir yangi topshiriq olishga tayyorman.",
+    noRecent: "Oxirgi yetti kunda yakunlagan topshiriqlarim yo‘q.",
     more: "Yana faol topshiriqlar",
     retry: "Keyingi urinish",
     planning: "Rejalashtirish",
@@ -146,6 +152,8 @@ const labels = {
     stopping: "Останавливается",
     needs_verification: "Нужна проверка",
     empty: "Сейчас у меня нет активных поручений.",
+    available: "Сейчас я готов к новому заданию.",
+    noRecent: "За последние семь дней я не завершал заданий.",
     more: "Других активных поручений",
     retry: "Следующая попытка",
     planning: "Планирование",
@@ -324,6 +332,208 @@ export async function workProgress(
       };
     }),
   };
+}
+
+type FinishedKind = "file" | "draft" | "task" | "session" | "response";
+type Completion = { at: Date; brief: string; kind: FinishedKind };
+
+// Retrospectives have a longer horizon than the conversation. This read
+// never adds candidates to the list of assignments the router can change.
+export async function recentCompletions(
+  tx: Tx,
+  e: ProjectEmployee,
+  grants: Set<string>,
+  request: { sequence: number; createdAt: Date },
+  limit: 1 | 3,
+): Promise<Completion[]> {
+  const rows = await tx.employeeRun.findMany({
+    where: {
+      topic: { employeeId: e.id },
+      lane: "work",
+      status: "completed",
+      message: { sequence: { lt: request.sequence } },
+      updatedAt: {
+        gte: new Date(request.createdAt.getTime() - 7 * 86400000),
+        lte: request.createdAt,
+      },
+    },
+    orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
+    take: 8,
+    select: {
+      id: true,
+      updatedAt: true,
+      revision: true,
+      initiativeId: true,
+      message: { select: { text: true } },
+      work: {
+        where: {
+          state: "done",
+          kind: {
+            in: ["draft", "task", "session", "analysis", "summary", "plan"],
+          },
+        },
+        select: { id: true, kind: true, artifactId: true, sourceRefs: true },
+      },
+    },
+  });
+  if (!rows.length) return [];
+  // A route, a plan or an intermediate analysis is not a delivered answer.
+  // Check the exact receipts before classifying a response or a file export.
+  const keys = rows.flatMap((r) => [
+    r.id + ":answer",
+    ...r.work.flatMap((w) =>
+      w.kind === "session"
+        ? [r.id + ":file:" + w.id]
+        : ["analysis", "summary"].includes(w.kind)
+          ? [r.id + ":result:" + w.id]
+          : [],
+    ),
+  ]);
+  const changed = rows.filter((r) => r.revision > 1).map((r) => r.initiativeId);
+  const [receipts, originals, resolve] = await Promise.all([
+    tx.employeeMessage.findMany({
+      where: {
+        topic: { employeeId: e.id },
+        role: "employee",
+        sequence: { lt: request.sequence },
+        requestKey: { in: keys },
+      },
+      select: { requestKey: true },
+    }),
+    changed.length
+      ? tx.employeeRun.findMany({
+          where: {
+            topic: { employeeId: e.id },
+            lane: "work",
+            revision: 1,
+            initiativeId: { in: changed },
+          },
+          select: { initiativeId: true, message: { select: { text: true } } },
+        })
+      : [],
+    resolveSources(
+      tx,
+      e,
+      grants,
+      rows.flatMap((r) => r.work),
+    ),
+  ]);
+  const delivered = new Set(receipts.map((m) => m.requestKey));
+  const recent: Completion[] = [];
+  for (const row of rows) {
+    const refs = row.work.flatMap((w) => sourceRefs(w.sourceRefs));
+    if (resolve(refs).length !== refs.length) continue;
+    const artifact = (kind: string) =>
+      row.work.some(
+        (w) =>
+          w.kind === kind &&
+          w.artifactId &&
+          sourceRefs(w.sourceRefs).some(
+            (ref) => ref.type === kind && ref.id === w.artifactId,
+          ),
+      );
+    let kind: FinishedKind;
+    if (
+      row.work.some(
+        (w) =>
+          w.kind === "session" &&
+          delivered.has(row.id + ":file:" + w.id) &&
+          sourceRefs(w.sourceRefs).some((ref) => ref.type === "file"),
+      )
+    )
+      kind = "file";
+    else if (artifact("draft")) kind = "draft";
+    else if (artifact("task")) kind = "task";
+    else if (artifact("session")) kind = "session";
+    else if (
+      delivered.has(row.id + ":answer") ||
+      row.work.some((w) => delivered.has(row.id + ":result:" + w.id))
+    )
+      kind = "response";
+    else continue;
+    // Only the owner's own brief and recorded outcomes enter a permanent
+    // status message. Never echo worker prose, file paths or retrieved text.
+    const original = originals.find((r) => r.initiativeId === row.initiativeId);
+    const description = historyText(original?.message.text ?? row.message.text)
+      .replace(/\s+/gu, " ")
+      .trim();
+    const chars = Array.from(description);
+    const brief =
+      chars.length > 96
+        ? chars
+            .slice(0, 95)
+            .join("")
+            .replace(/\s+\S*$/u, "") + "…"
+        : description;
+    recent.push({ at: row.updatedAt, brief, kind });
+    if (recent.length === limit) break;
+  }
+  return recent;
+}
+
+function completionText(r: Completion, language: Language, timeZone: string) {
+  const date = new Intl.DateTimeFormat(language, {
+    timeZone,
+    month: "short",
+    day: "numeric",
+  }).format(r.at);
+  const title = r.brief.replace(/([\\*_~\x60[\]<>])/gu, "\\$1");
+  switch (language) {
+    case "en": {
+      const outcome = {
+        file: "I saved a file in Project Files for",
+        draft: "I saved a private draft for",
+        task: "I created a board task for",
+        session: "I finished a specialist session for",
+        response: "I finished your request",
+      }[r.kind];
+      return (
+        "On " + date + ", " + outcome + " “" + title.replace(/\.$/u, "") + "”."
+      );
+    }
+    case "uz": {
+      const outcome = {
+        file: "loyiha fayllariga fayl saqladim",
+        draft: "shaxsiy qoralama saqladim",
+        task: "doskada vazifa yaratdim",
+        session: "mutaxassis seansini yakunladim",
+        response: "javob tayyorladim",
+      }[r.kind];
+      return date + " kuni “" + title + "” bo‘yicha " + outcome + ".";
+    }
+    case "ru": {
+      const outcome = {
+        file: "сохранил файл в проекте",
+        draft: "сохранил личный черновик",
+        task: "создал задачу на доске",
+        session: "завершил сеанс специалиста",
+        response: "подготовил ответ",
+      }[r.kind];
+      return (
+        date +
+        " я " +
+        outcome +
+        " по запросу «" +
+        title.replace(/\.$/u, "") +
+        "»."
+      );
+    }
+  }
+}
+
+export function activityText(
+  progress: Awaited<ReturnType<typeof workProgress>>,
+  recent: Completion[],
+  language: Language,
+  timeZone: string,
+  recap: boolean,
+) {
+  const live = progressText(progress, language, timeZone);
+  const lines = recent.map((r) => completionText(r, language, timeZone));
+  if (!recap) return [live, ...lines].join("\n\n");
+  if (!lines.length) lines.push(labels[language].noRecent);
+  lines.push(progress.total ? live : labels[language].available);
+  return lines.join("\n\n");
 }
 
 export function progressText(

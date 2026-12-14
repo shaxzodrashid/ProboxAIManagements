@@ -99,7 +99,7 @@ async function route(provider: string) {
 }
 const routing: RoutingInput = {
   step: "route",
-  name: "Mira",
+  employeeName: "Mira",
   message: "Do you have an update?",
   language: "en",
   history: [],
@@ -118,6 +118,52 @@ it("uses the selected provider for routing and never treats an answer or actions
     model.decide(await route("deepmind"), routing, signal, true),
   ).rejects.toMatchObject({ code: "MODEL_UNCONFIGURED" });
   expect(fetch).toHaveBeenCalledTimes(1);
+});
+it("identifies the employee in both routing and read-only follow-ups", async () => {
+  const ctx = {
+    ...routing,
+    message: "Would you like one?",
+    history: [
+      { role: "owner", text: "What are you doing?" },
+      { role: "employee", text: "I have no active assignments." },
+    ],
+  };
+  const mock = jest.mocked(fetch);
+  const planner = await route("anthropic");
+  const responseWith = (text: string) =>
+    Response.json({
+      ...response.anthropic,
+      content: [{ type: "text", text }],
+    });
+  mock
+    .mockResolvedValueOnce(
+      responseWith(
+        JSON.stringify({
+          action: "chat",
+          target: "none",
+          confidence: 0.96,
+          language: "en",
+          deliverables: [],
+        }),
+      ),
+    )
+    .mockResolvedValueOnce(responseWith("Yes, what’s the brief?"));
+  await model.decide(planner, ctx, signal);
+  await model.generate(
+    "chat",
+    planner,
+    { ...ctx, step: "chat", topic: ctx.history },
+    signal,
+  );
+  for (const [, init] of mock.mock.calls) {
+    const body = JSON.parse(String(init?.body));
+    expect(body.system).toContain("Never address the owner by your own name");
+    expect(body.system).toContain("offer of work");
+    expect(JSON.parse(body.messages[0].content)).toMatchObject({
+      employeeName: "Mira",
+    });
+  }
+  expect(mock).toHaveBeenCalledTimes(2);
 });
 it("isolates Decisions, supports unordered typed answers and never turns a refusal into an action", async () => {
   const answers = decisionsRequest(routing)

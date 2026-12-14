@@ -118,7 +118,10 @@ export function compareReleases(before, env, temp) {
     (op) => !candidate.endpoints.includes(op),
   );
   assert.equal(baseline.version, "0.4.19");
-  assert.equal(candidate.version, "0.5.0");
+  assert.equal(
+    candidate.version,
+    JSON.parse(readFileSync(join(after, "package.json"), "utf8")).version,
+  );
   assert.deepEqual(lostOperations, []);
   assert.equal(newOperations.length, 4);
   const checks = {

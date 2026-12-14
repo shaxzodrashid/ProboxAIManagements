@@ -711,7 +711,11 @@ export async function topicContext(
           { requestKey: { endsWith: ":ack" } },
           { requestKey: { endsWith: ":routing-delay" } },
           { requestKey: { contains: ":attention:" } },
-          { requestKey: { endsWith: ":status" } },
+          // Preserve the employee's side of a status exchange for follow-ups.
+          // Historical progress must never become an execution instruction.
+          ...(r.lane === "chat"
+            ? []
+            : [{ requestKey: { endsWith: ":status" } }]),
         ],
       },
       orderBy: { sequence: "desc" },

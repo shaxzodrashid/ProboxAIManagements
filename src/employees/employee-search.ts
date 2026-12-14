@@ -277,6 +277,39 @@ async function hydrate(
   );
 }
 
+// Share evidence only inside one authorized, repeatable-read snapshot.
+// Two revisions of the same source must never validate one another.
+export async function resolveSources(
+  tx: Tx,
+  e: ProjectEmployee,
+  grants: Set<string>,
+  work: { sourceRefs: unknown }[],
+) {
+  const all = [
+    ...new Map(
+      work
+        .flatMap((w) => sourceRefs(w.sourceRefs))
+        .map((ref) => [referenceKey(ref), ref]),
+    ).values(),
+  ];
+  const live = new Map<string, SearchHit>();
+  for (let i = 0; i < all.length; i += 40) {
+    const hits = await searchSources(
+      tx,
+      e,
+      grants,
+      { q: "" },
+      all.slice(i, i + 40),
+    );
+    for (const hit of hits) live.set(referenceKey(hit), hit);
+  }
+  return (refs: SourceRef[]) =>
+    refs.flatMap((ref) => {
+      const hit = live.get(referenceKey(ref));
+      return hit ? [hit] : [];
+    });
+}
+
 export async function searchSources(
   tx: Tx,
   e: ProjectEmployee,

@@ -19,6 +19,7 @@ Required: PROBOX_DEPLOY_STATE (absolute directory outside the source checkout),
 Optional: PROBOX_DEPLOY_REPO (this script's checkout),
           PROBOX_DEPLOY_SERVICE=proboxai.service, PROBOX_DEPLOY_REMOTE=origin,
           PROBOX_DEPLOY_EXPECTED_COMMIT (full commit required for this update),
+          PROBOX_DEPLOY_REQUIRE_EMPLOYEE_IDLE=1 (check turns and employee leases before and after stop),
           PROBOX_DEPLOY_NODE=/usr/bin/node, PROBOX_DEPLOY_USE_SUDO=0,
           PROBOX_DEPLOY_HEALTH_URL=http://127.0.0.1:3000/api/v1/health/ready,
           PROBOX_DEPLOY_HEALTH_TIMEOUT=120 (seconds; maximum 600).
@@ -117,6 +118,11 @@ health() {
 activate() {
   ln -s -- "$1" "$current.next.$$"
   mv -Tf -- "$current.next.$$" "$current"
+}
+check_employee_idle() {
+  [[ ${PROBOX_DEPLOY_REQUIRE_EMPLOYEE_IDLE:-0} == 1 ]] || return 0
+  (cd -- "$candidate" && env -i PATH="$PATH" HOME="$HOME" "$node" "${node_env_args[@]}" scripts/inspect-employee-rollout.mjs idle) >>"$operation_log" 2>&1 ||
+    die "Active work or employee preflight failed. Check $operation_log before retrying."
 }
 switched=0
 was_running=0
@@ -224,12 +230,14 @@ case "$command_name" in
         '
       ) >>"$operation_log" 2>&1 || die "Active turns or an unavailable turn check. Existing service untouched. Inspect private log $operation_log"
     fi
+    check_employee_idle
     [[ "$(git -C "$repo" rev-parse HEAD)" = "$base" && -z "$(git -C "$repo" status --porcelain --untracked-files=all)" ]] || die 'Source checkout changed during preparation; service untouched' 2
     git -C "$repo" merge --ff-only "$revision" >>"$operation_log" 2>&1 || die "Fast-forward update failed; service untouched. Inspect private log $operation_log"
     log "Prepared stable release $release_version at $revision; switching backend"
     switched=1
     manage stop "$service"
     if systemctl is-active --quiet "$service"; then die 'Backend stop could not be confirmed before release activation'; fi
+    check_employee_idle
     activate "$candidate"
     manage start "$service"
     health "$release_version" || die "New backend failed bounded health/version verification; inspect private log $operation_log"

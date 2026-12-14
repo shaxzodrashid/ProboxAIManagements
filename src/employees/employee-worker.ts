@@ -18,6 +18,7 @@ import { EmployeeQueue, type Claim } from "./employee-queue";
 import {
   conversation,
   clarifications,
+  chatGreeting,
   blocker,
   type Conversation,
 } from "./employee-conversation";
@@ -902,7 +903,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
                 : {}),
             }
           : {}),
-        name: e.name,
+        employeeName: e.name,
         ...(s.kind === "draft" && s.replacesWorkId
           ? { previousDraft: await priorDraft(tx, e, s) }
           : {}),
@@ -1344,7 +1345,10 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             });
             return;
           }
-          const body = output.value as string;
+          const body =
+            s.kind === "chat"
+              ? chatGreeting(output.value as string, e.name)
+              : (output.value as string);
           if (s.kind === "task") {
             if (!grants.has("tasks.create")) throw new ForbiddenException();
             await this.settle(tx, s, e, {

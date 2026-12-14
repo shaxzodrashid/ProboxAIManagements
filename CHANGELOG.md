@@ -1,5 +1,14 @@
 # Backend changelog
 
+## 0.5.1 — Employee conversation fixes
+
+- Employees distinguish their own names from the owner's name in greetings.
+- Recent activity questions include verified deliveries from the last seven
+  days. Follow-ups retain the employee's status reply without turning an
+  offer of work into an assignment.
+- The app2 patch upgrades v0.5.0 without changing the database schema, the
+  public API or the configured approval policy.
+
 ## 0.5.0 — Conversational project employees
 
 - The inbox accepts one conversation. Each new assignment starts with a saved

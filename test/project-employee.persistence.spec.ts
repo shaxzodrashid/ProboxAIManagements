@@ -438,6 +438,129 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       },
     });
   });
+  it("uses the employee's name as its own identity and preserves both sides of a status exchange", async () => {
+    const hello = "Hello 👋";
+    const offer = "Soo, do you want one ?";
+    const question = "What have you been doing lately ?";
+    const before = captures.length;
+    route(hello, "chat", undefined, {
+      reply: "Hi Mira! 👋 How can I help you today?",
+    });
+    const greeting = await brief(hello);
+    await drain();
+    expect(captures.slice(before)).toMatchObject([
+      { step: "route", employeeName: "Mira", message: hello },
+    ]);
+    for (const context of captures.slice(before))
+      expect(context).not.toHaveProperty("name");
+    const response = await db.employeeMessage.findFirstOrThrow({
+      where: { replyToId: greeting.messageId, role: "employee" },
+    });
+    expect(response.text).toBe("Hi! 👋 How can I help you today?");
+    expect(response.authorName).toBe("Mira");
+    // This is the exact no-work reply from existing v0.5.0 conversations.
+    const status = await brief(question, { mode: "status" });
+    const answer = await db.employeeMessage.findFirstOrThrow({
+      where: { replyToId: status.messageId, role: "employee" },
+    });
+    expect(answer.text).toBe("I have no active assignments.");
+    route(offer, "chat", undefined, { reply: "One what exactly?" });
+    const follow = await brief(offer);
+    await drain();
+    const [routing, reply] = captures.slice(-2);
+    expect(routing).toMatchObject({ step: "route", message: offer });
+    expect((routing as any).history.slice(-2)).toEqual([
+      { role: "owner", text: question },
+      { role: "employee", text: answer.text },
+    ]);
+    expect(reply).toMatchObject({
+      step: "chat",
+      message: offer,
+      employeeName: "Mira",
+      capabilities: [],
+      topic: [
+        { role: "owner", text: question },
+        { role: "employee", text: answer.text },
+        { role: "owner", text: offer },
+      ],
+    });
+    expect(
+      await db.employeeRun.findUnique({ where: { id: follow.runId } }),
+    ).toMatchObject({
+      lane: "chat",
+      status: "completed",
+      topicId: status.topicId,
+    });
+    expect(await db.employeeRun.count({ where: { lane: "work" } })).toBe(0);
+    expect(
+      await db.employeeMessage.count({ where: { text: "One what exactly?" } }),
+    ).toBe(0);
+  });
+  it("recaps actual recent work beyond the conversation window, without granting an edit target or reviving stale results", async () => {
+    const task = "Prepare sample launch copy for Marigold";
+    const age = 9 * 60 * 60 * 1000;
+    plan = {
+      steps: [
+        fixtureStep(
+          "analysis",
+          "copy",
+          [],
+          "Private details excluded from summaries",
+        ),
+      ],
+    };
+    const job = await workBrief(task);
+    await drain();
+    const completed = new Date(Date.now() - age);
+    await db.employeeRun.update({
+      where: { id: job.runId },
+      data: { updatedAt: completed, createdAt: completed },
+    });
+    await db.employeeMessage.updateMany({
+      where: { topicId: job.topicId },
+      data: { createdAt: completed },
+    });
+    const prompt = "What have you been doing lately ?";
+    route(prompt, "recap");
+    const ask = async (text: string) => {
+      const item = await brief(text, { timezone: "Asia/Tashkent" });
+      await drain();
+      return (
+        await db.employeeMessage.findFirstOrThrow({
+          where: { role: "employee", replyToId: item.messageId },
+        })
+      ).text;
+    };
+    const activity = await ask(prompt);
+    expect(activity).toContain(task);
+    expect(activity).toContain("I finished your request");
+    expect(activity).not.toContain("Private details");
+    expect(captures.at(-1)).toMatchObject({ step: "route", assignments: [] });
+    const current = "Any work right now?";
+    route(current, "status");
+    expect(await ask(current)).toContain(task);
+    const offer = "Would you like another one?";
+    route(offer, "chat");
+    await ask(offer);
+    expect(captures.at(-1)?.topic.some((m) => m.text === activity)).toBe(true);
+    expect(await db.employeeRun.count({ where: { lane: "work" } })).toBe(1);
+    await db.employeeWork.updateMany({
+      where: { runId: job.runId, kind: "analysis" },
+      data: {
+        sourceRefs: [{ type: "memory", id: uuid(), version: "forgotten" }],
+      },
+    });
+    expect(await ask(prompt)).not.toContain(task);
+    await db.employeeWork.updateMany({
+      where: { runId: job.runId, kind: "analysis" },
+      data: { sourceRefs: [] },
+    });
+    await db.employeeRun.update({
+      where: { id: job.runId },
+      data: { updatedAt: new Date(Date.now() - 8 * 86400000) },
+    });
+    expect(await ask(prompt)).not.toContain(task);
+  });
   it("deduplicates concurrent intake; executes independent branches, reviews exact shared content, and produces real artifacts", async () => {
     plan = {
       steps: [
@@ -2693,6 +2816,17 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           expect.objectContaining({ type: "file", title: name }),
         ]),
       );
+      const recapQuestion = "What have you been doing lately ?";
+      route(recapQuestion, "recap");
+      const recap = await brief(recapQuestion);
+      await drain();
+      const answer = await db.employeeMessage.findFirstOrThrow({
+        where: { replyToId: recap.messageId, role: "employee" },
+      });
+      expect(answer.text).toContain(
+        "I saved a file in Project Files for “Export a synthetic poster PNG”",
+      );
+      expect(answer.text).not.toContain(name);
       expect(
         await db.libraryRevision.count({
           where: { sessionId: review.artifactId },
@@ -3383,6 +3517,104 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     });
   }, 40000);
   (process.env.EMPLOYEE_LIVE_MODEL ? it : it.skip)(
+    "live synthetic employee follow-ups with an eight-request ceiling",
+    async () => {
+      const plannerModel = process.env.EMPLOYEE_LIVE_MODEL!;
+      const fixtureUrl = process.env.PROBOXAI_EMPLOYEE_MODEL_URL!;
+      const transport = global.fetch;
+      let calls = 0;
+      const guard = jest
+        .spyOn(global, "fetch")
+        .mockImplementation(async (url, init) => {
+          if (String(url) !== fixtureUrl) {
+            if (calls >= 8)
+              throw new Error("Synthetic test call allowance exhausted");
+            calls++;
+          }
+          return transport(url, init);
+        });
+      try {
+        // Seed a real receipt via the local fixture before switching providers.
+        plan = { answer: "The fictional reading club meets at six." };
+        const original = await workBrief(
+          "Write a reminder for the fictional reading club",
+        );
+        await drain();
+        expect(calls).toBe(0);
+        const earlier = new Date(Date.now() - 9 * 60 * 60 * 1000);
+        await db.employeeRun.update({
+          where: { id: original.runId },
+          data: { createdAt: earlier, updatedAt: earlier },
+        });
+        await db.employeeMessage.updateMany({
+          where: { topicId: original.topicId },
+          data: { createdAt: earlier },
+        });
+        delete process.env.PROBOXAI_EMPLOYEE_MODEL_URL;
+        delete process.env.PROBOXAI_EMPLOYEE_PLANNER_MODEL;
+        const current = (await api().get(root).expect(200)).body.employee;
+        await api()
+          .put(root)
+          .send({
+            ...settings,
+            name: "Orbit",
+            plannerModel,
+            workerModel: null,
+            expectedRevision: current.revision,
+          })
+          .expect(200);
+        const ask = async (text: string) => {
+          const request = await brief(text, { timezone: "Asia/Tashkent" });
+          await worker.one();
+          const routed = await db.employeeRun.findUniqueOrThrow({
+            where: { id: request.runId },
+          });
+          expect(routed.lane).toBe("chat");
+          await drain();
+          const reply = await db.employeeMessage.findFirstOrThrow({
+            where: { role: "employee", replyToId: request.messageId },
+          });
+          const result = reply.resultWorkId
+            ? await db.employeeWork.findUniqueOrThrow({
+                where: { id: reply.resultWorkId },
+              })
+            : null;
+          const answer = result?.result ?? reply.text;
+          console.info("Synthetic reply", calls, answer.slice(0, 420));
+          return answer;
+        };
+        const greeting = await ask("Hello 👋");
+        expect(greeting).not.toMatch(/(?:hi|hello|hey)[,\s*]+orbit\b/iu);
+        const recap = await ask("What have you been doing lately ?");
+        expect(recap).toContain("reading club");
+        const offer = await ask("Soo, do you want one ?");
+        expect(offer).not.toMatch(/one what|what (?:do you|did you) mean/iu);
+        expect(offer).toMatch(
+          /brief|assignment|work|task|mind|ready|send|yes|sure|absolutely/iu,
+        );
+        expect(await ask("/status")).toBe("I have no active assignments.");
+        const follow = await ask("Would you like one?");
+        expect(follow).not.toMatch(/one what|what (?:do you|did you) mean/iu);
+        expect(follow).toMatch(
+          /brief|assignment|work|task|mind|ready|send|yes|sure|absolutely/iu,
+        );
+        if (calls <= 6)
+          expect(await ask("Oxirgi kunlarda nimalar qildingiz?")).toContain(
+            "reading club",
+          );
+        if (calls <= 7)
+          expect(await ask("Чем ты занимался в последние дни?")).toContain(
+            "reading club",
+          );
+        expect(await db.employeeRun.count({ where: { lane: "work" } })).toBe(1);
+      } finally {
+        guard.mockRestore();
+        console.info("Billable request upper bound", calls);
+      }
+    },
+    240000,
+  );
+  (process.env.EMPLOYEE_LIVE_MODEL ? it : it.skip)(
     "live synthetic conversation with bounded requests and an isolated project",
     async () => {
       const plannerModel = process.env.EMPLOYEE_LIVE_MODEL!;
@@ -3636,8 +3868,47 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
             !init?.body
           )
             return new Response(null, { status: 400 });
-          const input = JSON.parse(String(init.body)).input;
-          captures.push(JSON.parse(input));
+          const ctx = JSON.parse(JSON.parse(String(init.body)).input);
+          captures.push(ctx);
+          const hello = "Hello 👋",
+            recent = "What have you been doing lately ?",
+            offer = "Soo, do you want one ?";
+          function fixtureReply() {
+            if (ctx.step === "route") {
+              if (ctx.message === hello) return decision("chat");
+              if (ctx.message === recent) return decision("recap");
+              if (ctx.message === offer)
+                return decision("chat", "none", { reply: "One what exactly?" });
+              if (ctx.message === "What are you working on?")
+                return decision("status");
+              if (ctx.message === "How should I phrase that goal?")
+                return decision("chat");
+              if (ctx.message === "Give me a shorter version")
+                return decision("revise", ctx.focus);
+              return decision("assign", "none", {
+                understanding:
+                  "I’ll keep the reminder brief and include the meeting time.",
+              });
+            }
+            if (ctx.step === "chat") {
+              if (
+                ctx.message === hello &&
+                ctx.employeeName === "Atlas" &&
+                !ctx.name
+              )
+                return "Hi Atlas! 👋 How can I help?";
+              if (
+                ctx.message === offer &&
+                ctx.topic.at(-2)?.role === "employee" &&
+                ctx.topic.at(-2)?.text.includes("free for a new assignment") &&
+                !ctx.capabilities.length
+              )
+                return "Yes, I’m ready. What would you like me to work on?";
+              return "Read-only chat reply.";
+            }
+            return plan;
+          }
+          const value = fixtureReply();
           return Response.json({
             status: "completed",
             output: [
@@ -3647,29 +3918,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
                   {
                     type: "output_text",
                     text:
-                      JSON.parse(input).step === "route"
-                        ? JSON.stringify(
-                            decision(
-                              JSON.parse(input).message ===
-                                "What are you working on?"
-                                ? "status"
-                                : JSON.parse(input).message ===
-                                    "How should I phrase that goal?"
-                                  ? "chat"
-                                  : "assign",
-                              "none",
-                              JSON.parse(input).message ===
-                                "Write a short reminder for tomorrow’s design review at 10:00."
-                                ? {
-                                    understanding:
-                                      "I’ll keep the reminder brief and include the meeting time.",
-                                  }
-                                : {},
-                            ),
-                          )
-                        : JSON.parse(input).step === "chat"
-                          ? "Read-only chat reply."
-                          : JSON.stringify(plan),
+                      typeof value === "string" ? value : JSON.stringify(value),
                   },
                 ],
               },

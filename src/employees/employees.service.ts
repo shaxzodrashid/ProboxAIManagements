@@ -40,6 +40,7 @@ import { fingerprint, validTimezone } from "./employee-contract";
 import {
   searchSources,
   searchProject,
+  resolveSources,
   sourceRefs,
   type SearchHit,
   type SourceRef,
@@ -88,40 +89,6 @@ const messageView = (m: EmployeeMessage) => ({
 @Injectable()
 export class EmployeesService {
   constructor(private readonly db: PrismaService) {}
-  // Share evidence only inside one authorized, repeatable-read snapshot.
-  // Two revisions of the same source must never validate one another.
-  private async resolveSources(
-    tx: Tx,
-    e: ProjectEmployee,
-    grants: Set<string>,
-    work: Pick<EmployeeWork, "sourceRefs">[],
-  ) {
-    const refKey = (r: SourceRef) =>
-      JSON.stringify([r.type, r.id, r.version, r.start, r.match]);
-    const all = [
-      ...new Map(
-        work
-          .flatMap((w) => sourceRefs(w.sourceRefs))
-          .map((ref) => [refKey(ref), ref]),
-      ).values(),
-    ];
-    const live = new Map<string, SearchHit>();
-    for (let i = 0; i < all.length; i += 40) {
-      const hits = await searchSources(
-        tx,
-        e,
-        grants,
-        { q: "" },
-        all.slice(i, i + 40),
-      );
-      for (const hit of hits) live.set(refKey(hit), hit);
-    }
-    return (refs: SourceRef[]) =>
-      refs.flatMap((ref) => {
-        const hit = live.get(refKey(ref));
-        return hit ? [hit] : [];
-      });
-  }
   private async projectRuns(
     tx: Tx,
     e: ProjectEmployee,
@@ -422,7 +389,7 @@ export class EmployeesService {
           });
           for (const w of older) results.set(w.id, w);
         }
-        const resolve = await this.resolveSources(tx, e, grants, [
+        const resolve = await resolveSources(tx, e, grants, [
           ...results.values(),
         ]);
         return {
