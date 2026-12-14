@@ -4,17 +4,18 @@ The Video package uses the existing project Marketplace and tool policies. A tur
 
 ## Build and stage
 
-Apply the backend Prisma migrations as part of the normal release. The migration adds the project-scoped `video_records` table. Start from your verified combined Image Editor/Codex worker. Build with the VideoPlugin source as a named BuildKit context.
+Apply the backend Prisma migrations as part of the normal release. The migration adds the project-scoped `video_records` table. Start from your verified combined Image Editor/Codex worker. Use a clean, pinned VideoPlugin checkout as the sole Docker build context. Use the same Docker daemon for the base image, build, and smoke test.
 
 ```sh
-docker buildx build --load \
-  --build-arg BASE_IMAGE="$PROBOXAI_PLUGIN_IMAGE" \
-  --build-context video=../VideoPlugin \
-  -f deploy/video/Dockerfile -t probox-video-worker:reviewed deploy/video
+docker tag "$PROBOXAI_PLUGIN_IMAGE" probox-video-base:reviewed
+docker build --build-arg BASE_IMAGE=probox-video-base:reviewed \
+  -f deploy/video/Dockerfile -t probox-video-worker:reviewed ../VideoPlugin
 PROBOXAI_VIDEO_TEST_IMAGE=probox-video-worker:reviewed node -r ts-node/register/transpile-only scripts/smoke-video-broker.ts
 ```
 
 The smoke creates and removes its own local PostgreSQL container, Codex profile, workspace and broker. It uses a synthetic provider credential and verifies budget admission without spending. Use immutable source revisions and a tested image digest for deployment. The build provisions FFmpeg, Chromium, the Director runtime, and multilingual Whisper small weights for local alignment. A reviewed runtime image with the same lock file can accelerate packaging through the optional `VIDEO_RUNTIME_IMAGE` build argument.
+
+For the app2 upgrade from v0.5.1, run `deploy/app2-release-0.6.1.sh` from the verified v0.6.1 tag with the full release commit as its only argument. The script stages the worker on the rootless daemon, checks the video broker and any enabled employee Image Editor, and verifies database reachability before migration. The broker uses the private PostgreSQL container address. Recheck the connection if the container address changes. General employee Session execution requires its own gateway configuration.
 
 ## Operator settings
 

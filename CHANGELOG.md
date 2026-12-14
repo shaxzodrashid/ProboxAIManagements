@@ -1,5 +1,12 @@
 # Backend changelog
 
+## 0.6.1 — Video worker deployment on app2
+
+- Build the pinned VideoPlugin checkout using plain Docker without requiring
+  Buildx. The upgrade runs directly from v0.5.1 and retains the v0.6.0 migration.
+- Test the existing employee Image Editor on the combined image and update
+  its pin alongside the plugin worker when already enabled.
+
 ## 0.6.0 — Video in project Sessions
 
 - Add the Video broker, project spending limits and quote confirmations.

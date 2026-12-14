@@ -62,7 +62,16 @@ async function main() {
     let ready = false;
     for (let i = 0; i < 50; i++) {
       if (
-        await docker(["exec", db, "pg_isready", "-U", "postgres"]).then(
+        // Initialization starts a socket-only server before the final TCP listener.
+        await docker([
+          "exec",
+          db,
+          "pg_isready",
+          "-h",
+          "127.0.0.1",
+          "-U",
+          "postgres",
+        ]).then(
           () => true,
           () => false,
         )
