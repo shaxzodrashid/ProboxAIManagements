@@ -1,5 +1,11 @@
 # Backend changelog
 
+## 0.6.3 — OpenAI Sessions with project plugins
+
+- Keep the installation key in memory when a project plugin profile requests
+  file-based Codex login storage. Preserve the separate MCP OAuth store and
+  the existing login behavior for Sessions without an installation key.
+
 ## 0.6.2 — OpenAI Session authentication and GPT-6.3 Astra
 
 - Use the installation's OpenAI API key for new and resumed OpenAI turns

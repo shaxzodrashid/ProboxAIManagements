@@ -12,6 +12,11 @@ provider ID `openai`. It does not write the key to project profiles or command
 arguments. Keep the key out of workspace files. The isolated employee gateway
 and Video media providers have separate configuration.
 
+For projects with plugins, use v0.6.3 or later. In v0.6.2 the profile's
+file-based login setting overrode the in-memory store and the worker refused
+to submit the installation key. Upgrading an already configured service
+requires no key rotation, new plugin installation or workspace changes.
+
 For [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra),
 use `gpt-6.3-astra` with low, medium, high, xhigh or max. Fresh installations
 use medium and priority 9 for this model. Publish it through Model Catalog

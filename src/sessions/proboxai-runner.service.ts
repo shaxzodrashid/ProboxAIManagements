@@ -343,9 +343,16 @@ export class ProboxAiRunner implements OnModuleDestroy {
             sandbox !== "read-only",
             managed?.inputs,
           );
+        // Profile flags come last. Preserve MCP OAuth and personal logins,
+        // but never let the profile persist an installation API key.
+        const pluginConfig = openaiApiKey
+          ? profile.settings.config.filter(
+              (entry) => !entry.startsWith("cli_auth_credentials_store="),
+            )
+          : profile.settings.config;
         command = this.plugins!.worker.command(
           actor,
-          [...args, ...configArgs(profile.settings.config)],
+          [...args, ...configArgs(pluginConfig)],
           {
             cwd: options.cwd,
             writable: sandbox !== "read-only",

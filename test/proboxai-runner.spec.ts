@@ -5,6 +5,9 @@ import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os = require("node:os");
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
+import { settingsFor } from "../src/plugins/plugin-settings";
+import { type Install, imageEditorSelector } from "../src/plugins/plugin-types";
+import { videoSelector } from "../src/plugins/video-broker";
 import {
   type LaunchOptions,
   workerInputPath,
@@ -24,6 +27,13 @@ jest.mock("../src/sessions/image-editor-pilot", () => ({
 }));
 jest.mock("../src/plugins/worker-workspace", () => ({
   prepareEditorWorkspace: jest.fn(),
+}));
+jest.mock("../src/plugins/video-broker", () => ({
+  ...jest.requireActual("../src/plugins/video-broker"),
+  startVideoBroker: jest.fn(async () => ({
+    volume: "fixture",
+    stop: async () => {},
+  })),
 }));
 
 const spawnMock = jest.mocked(spawn);
@@ -204,6 +214,94 @@ describe("ProboxAiRunner start", () => {
       archiveDirectories.map((directory) => rm(directory, { recursive: true })),
     );
   });
+
+  it.each([
+    ["openai", "synthetic-key", "ephemeral"],
+    ["openai", "", "file"],
+    ["deepmind", "synthetic-key", "file"],
+  ] as const)(
+    "uses the right Codex login store for %s with both media plugins (case %#)",
+    async (providerId, key, store) => {
+      const home = process.env.PROBOXAI_ARCHIVE_DIR!;
+      jest.spyOn(os, "homedir").mockReturnValue(home);
+      const catalog = join(home, "media-models.json");
+      await writeFile(catalog, '{"schemaVersion":1,"models":[]}');
+      jest.replaceProperty(process, "env", {
+        ...process.env,
+        CODEX_PROVIDER_CATALOG: catalog,
+        OPENAI_API_KEY: key,
+      });
+      const actor = { projectId: "marketing", userId: "tester" };
+      const installs: Install[] = [imageEditorSelector, videoSelector].map(
+        (selector) => ({
+          id: selector,
+          selector,
+          version: "test",
+          approvals: [],
+          inventory: {
+            digest: "",
+            description: null,
+            skills: [],
+            hooks: [],
+            apps: [],
+            appTemplates: [],
+            scheduledTasks: [],
+            onboardingSkill: null,
+            dependencies: [{ name: selector.split("@")[0]!, kind: "none" }],
+          },
+        }),
+      );
+      const settings = settingsFor(
+        actor,
+        installs,
+        [],
+        installs.map((p) => p.selector),
+      );
+      const command = jest.fn(
+        (_actor: unknown, _args: string[], _options: LaunchOptions) => {
+          throw new Error("Captured worker launch");
+        },
+      );
+      const cwd = "/opt/apps/Marketing";
+      const runner = new ProboxAiRunner(
+        {
+          assertAllowedPath: jest.fn(),
+          executionDirectory: async () => ({
+            valid: true,
+            normalizedPath: cwd,
+          }),
+        } as never,
+        {
+          session: async () => ({ installs, settings }),
+          worker: { command },
+        } as never,
+      );
+      await expect(
+        runner.start(
+          {
+            sessionId: "media-test",
+            cwd,
+            sandbox: "workspace-write",
+            archiveToDatabase: true,
+            prompt: "Use Image Editor and the Video Plugin.",
+            providerId,
+            pluginActor: actor,
+          },
+          jest.fn(),
+        ),
+      ).rejects.toThrow("Captured worker launch");
+      const [, args, options] = command.mock.calls[0]!;
+      expect(
+        args.filter((v) => v.startsWith("cli_auth_credentials_store=")),
+      ).toEqual(['cli_auth_credentials_store="' + store + '"']);
+      expect(args).toContain('mcp_oauth_credentials_store="file"');
+      expect(settings.config).toContain('cli_auth_credentials_store="file"');
+      expect(args.join(" ")).not.toContain("synthetic-key");
+      expect(options.env).not.toHaveProperty("OPENAI_API_KEY");
+      expect(options.imageEditorWorkspace).toBe(true);
+      expect(options.videoSocket).toBe("fixture");
+    },
+  );
 
   it.each([
     ["read-only", undefined, false, false, false],
