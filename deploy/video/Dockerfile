@@ -17,7 +17,8 @@ USER root
 WORKDIR /opt/video
 COPY uv.lock /tmp/video-build.lock
 RUN cmp uv.lock /tmp/video-build.lock
-COPY pyproject.toml ./
+# The runtime already has pyproject.toml. A no-op COPY immediately before
+# copying src can break the classic builder (moby/moby#37965).
 COPY src ./src
 RUN uv pip install --no-cache --python /opt/video/.venv/bin/python --reinstall --no-deps .
 COPY director/package*.json director/*.mjs /opt/video/director/

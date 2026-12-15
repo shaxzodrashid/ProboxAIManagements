@@ -43,6 +43,7 @@ export interface LaunchOptions {
   writable?: boolean;
   managedInputs?: string;
   imageEditorWorkspace?: boolean;
+  imageEditorFonts?: boolean;
   videoSocket?: string;
   env?: NodeJS.ProcessEnv;
   entrypoint?: string;
@@ -151,6 +152,23 @@ export class PluginWorker {
             ",target=/usr/local/bin/bwrap,readonly",
         );
       }
+    }
+    if (options.imageEditorFonts) {
+      if (
+        !options.cwd ||
+        !options.imageEditorWorkspace ||
+        !(
+          args[0] === "app-server" ||
+          options.entrypoint === "/opt/image-editor/.venv/bin/image-editor-mcp"
+        )
+      )
+        throw workerUnavailable();
+      // Only the broker owns the writable cache. No worker needs network
+      // access, a provider key or write access to this socket directory.
+      flags.push(
+        "--mount",
+        "type=volume,source=probox-google-fonts-socket-v1,target=/run/image-editor-fonts,readonly,volume-nocopy",
+      );
     }
     if (options.videoSocket) {
       if (!/^probox-video-[a-f0-9-]{36}-socket$/.test(options.videoSocket))

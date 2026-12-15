@@ -224,6 +224,7 @@ export class ImageWorkspace {
       workId: string;
       pinnedPaths: string[];
       disabled: string[];
+      imageEditorFonts?: boolean;
       authorize: () => Promise<boolean>;
       emit: ImageEvent;
     },
@@ -335,8 +336,9 @@ export class ImageWorkspace {
       workspace_id: this.workspaceId,
       project_path: "design.image-work",
     };
-    if (name === "font_search") args.options = { source: "local" };
-    else {
+    if (name === "font_search") {
+      if (!this.context.imageEditorFonts) args.options = { source: "local" };
+    } else {
       Object.assign(args, project);
       if (
         ![

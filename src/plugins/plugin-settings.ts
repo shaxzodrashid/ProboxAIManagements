@@ -111,6 +111,26 @@ export function dependencyPolicy(
   };
 }
 
+// The font service receives no project data. Only make its socket available
+// to a trusted, active Image Editor installation with font lookup allowed.
+export function managedGoogleFonts(install?: Install) {
+  if (
+    process.env.PROBOXAI_IMAGE_EDITOR_GOOGLE_FONTS !== "true" ||
+    install?.selector !== imageEditorSelector
+  )
+    return false;
+  const dep = install.inventory.dependencies.find(
+    (d) =>
+      d.name === imageEditorServer && d.kind === "none" && !d.url && !d.direct,
+  );
+  if (!dep) return false;
+  const policy = dependencyPolicy([install], install, dep);
+  return (
+    policy.default.mode !== "deny" &&
+    !policy.tools.some((t) => t.tool === "font_search" && t.mode === "deny")
+  );
+}
+
 export function dependencySetup(
   kind: Dependency["kind"],
   workerConfigured: boolean,

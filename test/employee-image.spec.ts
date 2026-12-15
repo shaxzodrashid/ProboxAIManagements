@@ -119,6 +119,17 @@ it("does not forward any service credentials or connector volumes on rootless cg
     /fixture-secret|fixture-db|ANTHROPIC_API_KEY|type=volume|--memory|--cpus|--pids-limit/,
   );
   expect(command.args[command.args.indexOf("--network") + 1]).toBe("none");
+  const brokered = worker.command(actor, args, {
+    ...options,
+    imageEditorFonts: true,
+  });
+  expect(brokered.args[brokered.args.indexOf("--network") + 1]).toBe("none");
+  expect(brokered.args.filter((arg) => arg.includes("type=volume"))).toEqual([
+    "type=volume,source=probox-google-fonts-socket-v1,target=/run/image-editor-fonts,readonly,volume-nocopy",
+  ]);
+  expect(JSON.stringify(brokered)).not.toMatch(
+    /fixture-secret|fixture-db|fonts-cache/,
+  );
   expect(command.args).toEqual(
     expect.arrayContaining([
       pin,
@@ -139,7 +150,7 @@ it("does not forward any service credentials or connector volumes on rootless cg
     worker.command(actor, args, { ...options, entrypoint: "codex" }),
   ).toThrow();
 });
-function fixture(disabled: string[] = []) {
+function fixture(disabled: string[] = [], imageEditorFonts = false) {
   const available = [
     "workspace_register",
     "project_create",
@@ -183,11 +194,28 @@ function fixture(disabled: string[] = []) {
     workId: "test",
     pinnedPaths: ["inputs/one/test.png"],
     disabled,
+    imageEditorFonts,
     authorize,
     emit: async () => {},
   });
   return { editor, rpc, authorize };
 }
+it.each([true, false])(
+  "respects broker availability for employee font searches (%s)",
+  async (enabled) => {
+    const { editor, rpc } = fixture([], enabled);
+    await editor.prepare();
+    await editor.perform({
+      id: "search",
+      name: "font_search",
+      input: { query: "Geologica", options: { source: "google" } },
+    });
+    expect(rpc.call).toHaveBeenLastCalledWith("font_search", {
+      query: "Geologica",
+      options: { source: enabled ? "google" : "local" },
+    });
+  },
+);
 it("requires a preview, pins inputs and rejects disabled or untrusted tools and parameters", async () => {
   const { editor, rpc, authorize } = fixture(["font_search"]);
   const tools = await editor.prepare();

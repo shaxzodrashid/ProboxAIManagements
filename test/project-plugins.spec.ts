@@ -32,6 +32,7 @@ import { PrismaService } from "../src/prisma/prisma.service";
 import {
   dependencyPolicy,
   dependencySetup,
+  managedGoogleFonts,
   settingsFor,
 } from "../src/plugins/plugin-settings";
 import { browserProxyAllowed } from "../src/browser-sessions/browser-session.controller";
@@ -521,6 +522,57 @@ describe("project plugin grants", () => {
     const theirs = settingsFor(b, [p], [], []);
     expect(theirs.env).toEqual({});
     expect(theirs.config.join(" ")).toContain('"docs"={"enabled"=false');
+  });
+  it("mounts the read-only font socket only for authorized Image Editor sessions", () => {
+    const dep = { name: "image-editor", kind: "none" as const };
+    const editor: Install = {
+      ...p,
+      selector: imageEditorSelector,
+      inventory: { ...p.inventory, dependencies: [dep] },
+      approvals: [],
+    };
+    const config = jest.replaceProperty(process, "env", {
+      ...process.env,
+      PROBOXAI_IMAGE_EDITOR_GOOGLE_FONTS: "false",
+    });
+    try {
+      expect(managedGoogleFonts(editor)).toBe(false);
+      process.env.PROBOXAI_IMAGE_EDITOR_GOOGLE_FONTS = "true";
+      expect(managedGoogleFonts(editor)).toBe(true);
+      expect(managedGoogleFonts(undefined)).toBe(false);
+      expect(managedGoogleFonts(p)).toBe(false);
+      expect(managedGoogleFonts({ ...editor, inventory: p.inventory })).toBe(
+        false,
+      );
+      for (const tool of [undefined, "font_search"]) {
+        expect(
+          managedGoogleFonts({
+            ...editor,
+            approvals: [{ server: dep.name, mode: "deny", tool }],
+          }),
+        ).toBe(false);
+      }
+      const worker = new PluginWorker();
+      const options = {
+        cwd: process.cwd(),
+        writable: true,
+        imageEditorWorkspace: true,
+        imageEditorFonts: true,
+      };
+      const cmd = worker.command(a, ["app-server"], options);
+      expect(cmd.args).toContain(
+        "type=volume,source=probox-google-fonts-socket-v1,target=/run/image-editor-fonts,readonly,volume-nocopy",
+      );
+      expect(cmd.args.join(" ")).not.toMatch(/fonts-cache|--network/);
+      expect(() => worker.command(a, ["plugins"], options)).toThrow();
+      expect(
+        worker
+          .command(a, ["app-server"], { ...options, imageEditorFonts: false })
+          .args.join(" "),
+      ).not.toContain("google-fonts");
+    } finally {
+      config.restore();
+    }
   });
   it("defaults the installed local editor's tools to approve and preserves explicit rules", () => {
     const dep = { name: "image-editor", kind: "none" as const };

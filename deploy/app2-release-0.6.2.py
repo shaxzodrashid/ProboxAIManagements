@@ -1,4 +1,4 @@
-"""Run as root with python3 -I on app2. No migrations or worker rebuild."""
+"""App2, Python 3.6+. Use --resume on the pinned release after a partial setup."""
 
 import fcntl
 import getpass
@@ -45,10 +45,10 @@ def current():
     return (CURRENT / ".deployment-commit").read_text().strip()
 
 
-def private_key():
+def private_key(saved=None):
     # Refuse getpass's echoing fallback, even in a redirected shell.
     warnings.simplefilter("error", getpass.GetPassWarning)
-    key = getpass.getpass("OpenAI project API key (hidden): ").strip()
+    key = saved or getpass.getpass("OpenAI project API key (hidden): ").strip()
     require(re.fullmatch(r"sk-[A-Za-z0-9_-]{30,512}", key) and
             not key.startswith("sk-admin-"), "Expected an OpenAI inference key.")
     conn = http.client.HTTPSConnection("api.openai.com", timeout=20)
@@ -92,8 +92,23 @@ def replace(expected, content):
             os.fsync(tmp.fileno())
             require(ENV.read_bytes() == expected, "Service settings changed concurrently.")
             os.replace(path, ENV)
-        finally:
-            path.unlink(missing_ok=True)
+        except BaseException:
+            # After a successful rename there is no temporary path to clean up.
+            # Python 3.6 does not support Path.unlink(missing_ok=True).
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            raise
+
+
+def key_loaded(key):
+    pid = subprocess.check_output(["systemctl", "show", SERVICE, "-p", "MainPID",
+                                   "--value"], universal_newlines=True).strip()
+    require(pid.isdigit() and int(pid) > 1, "No live backend PID.")
+    values = Path("/proc", pid, "environ").read_bytes().split(b"\0")
+    return [v for v in values if v.startswith(b"OPENAI_API_KEY=")] == [
+        b"OPENAI_API_KEY=" + key]
 
 
 def verify_running(key):
@@ -111,12 +126,7 @@ def verify_running(key):
         time.sleep(2)
     else:
         raise SystemExit("Readiness timed out.")
-    pid = subprocess.check_output(["systemctl", "show", SERVICE, "-p", "MainPID",
-                                   "--value"], text=True).strip()
-    require(pid.isdigit() and int(pid) > 1, "No live backend PID.")
-    values = Path("/proc", pid, "environ").read_bytes().split(b"\0")
-    require([v for v in values if v.startswith(b"OPENAI_API_KEY=")] ==
-            [b"OPENAI_API_KEY=" + key], "Running service did not load the new key.")
+    require(key_loaded(key), "Running service did not load the new key.")
 
 
 def deploy(release):
@@ -132,13 +142,14 @@ def deploy(release):
     """, "_", release, REPO, STATE)
 
 
-def main(release):
+def main(release, resume=False):
     require(os.geteuid() == 0 and re.fullmatch("[a-f0-9]{40}", release),
             "Expected root and the pinned release commit.")
     os.umask(0o077)
     with open("/run/lock/proboxai-app2-cutover.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         require(current() in (BASE, release), "Expected v0.6.1 or the pinned v0.6.2.")
+        require(not resume or current() == release, "Resume requires the pinned v0.6.2.")
         require(ref("cat-file", "-t", "refs/tags/" + TAG) == "tag" and
                 ref("rev-parse", "refs/tags/" + TAG + "^{commit}") == release and
                 ref("rev-parse", release + "^") == BASE, "Release provenance mismatch.")
@@ -147,34 +158,54 @@ def main(release):
         require(not any(SETTING.search(ENV.with_name(n).read_bytes()) for n in OTHERS),
                 "OpenAI is defined in another environment file.")
         original = ENV.read_bytes()
-        key = private_key()
+        # Only reuse the exact format the original installer wrote. The lookup
+        # still verifies the credential against OpenAI before any restart.
+        saved = re.search(rb"(?m)^OPENAI_API_KEY=(sk-[A-Za-z0-9_-]{30,512})$", original)
+        key = private_key(saved.group(1).decode("ascii") if resume and saved else None)
         updated = candidate(original, key)
         # Upgrade first so a rejected build or rollback never hands the new
         # credential to the old worker implementation.
-        if current() != release:
+        if not resume and current() != release:
             deploy(release)
         with (STATE / "deploy.lock").open("r") as lifecycle:
             fcntl.flock(lifecycle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             require(current() == release, "Runtime changed during deployment.")
+            require(ENV.read_bytes() == original, "Service settings changed concurrently.")
+            if updated == original and key_loaded(key):
+                verify_running(key)
+                print("v0.6.2 ready. Running OPENAI_API_KEY verified. No restart needed.")
+                return
             api("env", "-i", "PATH=" + os.environ["PATH"], "HOME=" +
                 pwd.getpwnam("proboxai").pw_dir, "/usr/local/bin/node", "--env-file=" + str(ENV),
                 *["--env-file=" + str(ENV.with_name(n)) for n in OTHERS],
                 "scripts/inspect-employee-rollout.mjs", "idle", cwd=CURRENT,
                 stdout=subprocess.DEVNULL)
-            replace(original, updated)
+            require(ENV.read_bytes() == original, "Service settings changed concurrently.")
+            if updated != original:
+                replace(original, updated)
             try:
                 subprocess.run(["systemctl", "restart", SERVICE], check=True)
                 verify_running(key)
             except BaseException:
-                replace(updated, original)
-                subprocess.run(["systemctl", "restart", SERVICE], check=True)
-                print("Restored prior environment on v0.6.2.", file=sys.stderr)
+                if updated != original:
+                    replace(updated, original)
+                    subprocess.run(["systemctl", "restart", SERVICE], check=True)
+                    print("Restored prior environment on v0.6.2.", file=sys.stderr)
                 raise
         print("v0.6.2 ready. Running OPENAI_API_KEY verified. Live GPT turn still untested.")
 
 
 if __name__ == "__main__":
     try:
-        main(sys.argv[1])
+        require(len(sys.argv) == 2 or (len(sys.argv) == 3 and sys.argv[2] == "--resume"),
+                "Supply the release commit and optionally --resume.")
+        main(sys.argv[1], resume=len(sys.argv) == 3)
+    except subprocess.CalledProcessError as exc:
+        sys.exit("STOP: {} failed (exit {}).".format(exc.cmd[0], exc.returncode))
     except Exception as exc:
-        sys.exit("STOP: " + type(exc).__name__ + " during app2 rollout. No secrets printed.")
+        # Error arguments can contain secrets. Report only the installer line.
+        frame = exc.__traceback__
+        while frame.tb_next and frame.tb_next.tb_frame.f_code.co_filename == __file__:
+            frame = frame.tb_next
+        sys.exit("STOP: {} at installer line {} (Python {}).".format(
+            type(exc).__name__, frame.tb_lineno, sys.version.split()[0]))

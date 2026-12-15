@@ -230,6 +230,7 @@ describe("ProboxAiRunner start", () => {
         ...process.env,
         CODEX_PROVIDER_CATALOG: catalog,
         OPENAI_API_KEY: key,
+        PROBOXAI_IMAGE_EDITOR_GOOGLE_FONTS: "true",
       });
       const actor = { projectId: "marketing", userId: "tester" };
       const installs: Install[] = [imageEditorSelector, videoSelector].map(
@@ -299,6 +300,7 @@ describe("ProboxAiRunner start", () => {
       expect(args.join(" ")).not.toContain("synthetic-key");
       expect(options.env).not.toHaveProperty("OPENAI_API_KEY");
       expect(options.imageEditorWorkspace).toBe(true);
+      expect(options.imageEditorFonts).toBe(true);
       expect(options.videoSocket).toBe("fixture");
     },
   );

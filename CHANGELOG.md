@@ -1,5 +1,14 @@
 # Backend changelog
 
+## 0.6.4 — Google Fonts in managed Image Editor workspaces
+
+- Connect authorized project Sessions and employee image jobs to a persistent
+  Google Fonts cache through a read-only socket mount. Keep the worker's network
+  restrictions and existing project tool policy.
+- Report when an OpenAI project account needs to sign in before a turn starts.
+- Include the app2 installer recovery, PostgreSQL backup and classic Docker
+  builder compatibility fixes.
+
 ## 0.6.3 — OpenAI Sessions with project plugins
 
 - Keep the installation key in memory when a project plugin profile requests

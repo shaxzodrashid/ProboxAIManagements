@@ -1,0 +1,43 @@
+name: probox-google-fonts
+services:
+  fonts:
+    image: "${PROBOXAI_PLUGIN_IMAGE:?Set the pinned Image Editor worker image}"
+    pull_policy: never
+    entrypoint:
+      [
+        "/opt/image-editor/.venv/bin/python",
+        "-I",
+        "-m",
+        "image_editor_plugin.font_broker",
+      ]
+    init: true
+    restart: unless-stopped
+    user: node
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=32m
+    volumes:
+      - socket:/run/image-editor-fonts
+      - cache:/var/cache/image-editor-fonts
+    healthcheck:
+      test:
+        - CMD
+        - /opt/image-editor/.venv/bin/python
+        - -I
+        - -c
+        - |-
+          import socket
+          s = socket.socket(socket.AF_UNIX)
+          s.settimeout(2)
+          s.connect('/run/image-editor-fonts/broker.sock')
+          s.close()
+      interval: 15s
+      timeout: 5s
+      retries: 3
+volumes:
+  socket:
+    name: probox-google-fonts-socket-v1
+  cache:
+    name: probox-google-fonts-cache-v1

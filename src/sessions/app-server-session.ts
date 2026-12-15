@@ -310,6 +310,30 @@ export class AppServerSession {
         if (login.type !== "apiKey")
           throw new Error("OpenAI Session login was not confirmed");
       }
+      if (providerId === "openai" && this.options.projectAccount) {
+        // Only an explicit signed-out response is conclusive. Older workers
+        // may not support account/read. Never persist account fields.
+        const account = await this.request(
+          "account/read",
+          { refreshToken: false },
+          undefined,
+          false,
+          3000,
+        ).catch(() => null);
+        if (
+          !this.requestedStop &&
+          account?.requiresOpenaiAuth === true &&
+          account.account === null
+        ) {
+          this.code = 1;
+          await this.emit("runner.error", {
+            code: "CODEX_PROJECT_LOGIN_REQUIRED",
+          });
+          this.finish();
+          await this.pump;
+          return this.code;
+        }
+      }
       const response = await this.request(
         threadId ? "thread/resume" : "thread/start",
         {
@@ -715,6 +739,7 @@ export class AppServerSession {
     params: Json,
     beforeResolve?: (result: Json) => void,
     abortOnTimeout = true,
+    timeoutMs = 30000,
   ) {
     return new Promise<Json>((resolve, reject) => {
       const id = ++this.nextId;
@@ -723,7 +748,7 @@ export class AppServerSession {
         const error = new Error(`Runner ${method} timed out`);
         reject(error);
         if (abortOnTimeout) this.abort(error);
-      }, 30000);
+      }, timeoutMs);
       timer.unref();
       this.pending.set(id, {
         resolve: (value) => {

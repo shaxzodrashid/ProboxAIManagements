@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { setTimeout as wait } from "node:timers/promises";
 import type { PluginWorker } from "../plugins/plugin-worker";
+import { managedGoogleFonts } from "../plugins/plugin-settings";
 import { prepareEditorWorkspace } from "../plugins/worker-workspace";
 import { providerKey } from "./employee-model-catalog";
 import { readPayload } from "./employee-model";
@@ -203,6 +204,7 @@ export async function startImageEditor(
     cwd: string;
     inputs: string;
     sessionId: string;
+    imageEditorFonts: boolean;
     authorize: () => Promise<boolean>;
   },
   signal: AbortSignal,
@@ -230,6 +232,7 @@ export async function startImageEditor(
     writable: true,
     managedInputs: options.inputs,
     imageEditorWorkspace: true,
+    imageEditorFonts: options.imageEditorFonts,
   });
   const child = spawn(command.bin, command.args, {
     env: command.env,
@@ -311,9 +314,17 @@ export async function runImageSession(
       throw new Error("IMAGE_REFERENCE_INVALID");
     prior = await imageReference(inputs, assignment.reference);
   }
+  const imageEditorFonts =
+    !tool.disabled.includes("font_search") && managedGoogleFonts(tool.install);
   const editor = await startImageEditor(
     worker,
-    { cwd: options.cwd, inputs, sessionId: options.sessionId, authorize },
+    {
+      cwd: options.cwd,
+      inputs,
+      sessionId: options.sessionId,
+      authorize,
+      imageEditorFonts,
+    },
     signal,
   );
   observe("STOP_UNCONFIRMED");
@@ -325,6 +336,7 @@ export async function runImageSession(
       workId: assignment.workId,
       pinnedPaths: assignment.pinnedPaths,
       disabled: tool.disabled,
+      imageEditorFonts,
       authorize,
       emit,
     });

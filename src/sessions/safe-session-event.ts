@@ -145,7 +145,11 @@ export const appServerEventTypes = new Set([
 /** Current user-authorized disclosure. Legacy metadata is still read under its original schema. */
 export function safeRunnerEvent(event: RunnerEvent) {
   const item = record(event.payload.item);
-  if (event.type === "runner.error" && isImageEditorFailure(event.payload.code))
+  if (
+    event.type === "runner.error" &&
+    (isImageEditorFailure(event.payload.code) ||
+      event.payload.code === "CODEX_PROJECT_LOGIN_REQUIRED")
+  )
     return {
       type: event.type,
       payload: { projectionVersion: 1, code: event.payload.code },

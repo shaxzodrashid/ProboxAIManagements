@@ -1,5 +1,6 @@
 import { Injectable, OnModuleDestroy, Optional } from "@nestjs/common";
 import { startVideoBroker, videoSelector } from "../plugins/video-broker";
+import { managedGoogleFonts } from "../plugins/plugin-settings";
 import { ProjectPlugins } from "../plugins/project-plugins.service";
 import {
   employeeToolConfig,
@@ -86,6 +87,7 @@ export interface RunnerOptions {
   videoInstalled?: boolean;
   pluginActor?: PluginActor;
   pluginProfile?: string;
+  projectAccount?: boolean;
 }
 export interface RunnerEvent {
   type: string;
@@ -271,9 +273,10 @@ export class ProboxAiRunner implements OnModuleDestroy {
             options.pluginProfile,
           )
         : null;
-    const projectEditor =
-      profile?.installs.some((p) => p.selector === imageEditorSelector) ??
-      false;
+    const editorInstall = profile?.installs.find(
+      (p) => p.selector === imageEditorSelector,
+    );
+    const projectEditor = !!editorInstall;
     const video = profile?.installs.find((p) => p.selector === videoSelector);
     const mediaWorkspace = projectEditor || !!video || !!delegation;
     if (managed && !employee && (!profile || !mediaWorkspace))
@@ -357,6 +360,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
             cwd: options.cwd,
             writable: sandbox !== "read-only",
             imageEditorWorkspace: mediaWorkspace,
+            imageEditorFonts: managedGoogleFonts(editorInstall),
             videoSocket: videoBroker?.volume,
             ...(managed ? { managedInputs: managed.inputs } : {}),
             mounts: [
@@ -439,6 +443,10 @@ export class ProboxAiRunner implements OnModuleDestroy {
         command = this.plugins!.worker.command(workerActor, gatedArgs, {
           employee,
           imageEditorWorkspace: !!delegation,
+          imageEditorFonts:
+            employeeEditor &&
+            !delegation.disabled.includes("font_search") &&
+            managedGoogleFonts(delegation.install),
           videoSocket: videoBroker?.volume,
           cwd: managed.work,
           writable: true,
@@ -497,6 +505,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
       {
         ...options,
         ...(employee ? { providerId: "employee_gateway" } : {}),
+        projectAccount: !!profile && !openaiApiKey,
         prompt,
         attachments,
         videoInstalled: !!video,

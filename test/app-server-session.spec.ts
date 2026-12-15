@@ -3,6 +3,7 @@ import { PassThrough } from "node:stream";
 import { AppServerSession } from "../src/sessions/app-server-session";
 import type { RunnerEvent } from "../src/sessions/proboxai-runner.service";
 import { requestsImageEditor } from "../src/sessions/image-editor-readiness";
+import { safeRunnerEvent } from "../src/sessions/safe-session-event";
 
 function fixture(responses: Record<string, unknown> = {}, heldMethod?: string) {
   const child = Object.assign(new EventEmitter(), {
@@ -45,6 +46,75 @@ const options = {
   providerId: "openai",
 };
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+describe("project Codex account", () => {
+  it.each([undefined, "thread"])(
+    "reports a missing login before dispatch (%s)",
+    async (threadId) => {
+      const events: RunnerEvent[] = [];
+      const f = fixture({
+        "account/read": {
+          requiresOpenaiAuth: true,
+          account: null,
+          userId: "private",
+        },
+      });
+      const run = new AppServerSession(
+        f.child as never,
+        { ...options, projectAccount: true, threadId },
+        async (event) => {
+          events.push(event);
+        },
+        async (item) => item,
+      );
+      await expect(run.run()).resolves.toBe(1);
+      expect(f.requests.map((request) => request.method)).toEqual([
+        "initialize",
+        "initialized",
+        "account/read",
+      ]);
+      const error = events.find((event) => event.type === "runner.error")!;
+      expect(error.payload).toEqual({ code: "CODEX_PROJECT_LOGIN_REQUIRED" });
+      expect(
+        safeRunnerEvent({
+          ...error,
+          payload: { ...error.payload, private: "hidden" },
+        }).payload,
+      ).toEqual({ projectionVersion: 1, code: "CODEX_PROJECT_LOGIN_REQUIRED" });
+      expect(JSON.stringify(events)).not.toContain("private");
+    },
+  );
+
+  it.each([
+    ["openai", { requiresOpenaiAuth: true, account: { type: "chatgpt" } }],
+    ["openai", { requiresOpenaiAuth: false, account: null }],
+    ["openai", {}],
+    ["anthropic", { requiresOpenaiAuth: true, account: null }],
+  ] as const)(
+    "keeps existing dispatch for %s with %j",
+    async (providerId, result) => {
+      const f = fixture({ "account/read": result });
+      const run = new AppServerSession(
+        f.child as never,
+        { ...options, projectAccount: true, providerId },
+        async () => {},
+        async (item) => item,
+      );
+      const running = run.run();
+      await tick();
+      expect(f.requests.some((r) => r.method === "account/read")).toBe(
+        providerId === "openai",
+      );
+      expect(f.requests.some((r) => r.method === "turn/start")).toBe(true);
+      f.notify("turn/started", { threadId: "thread", turn: { id: "turn" } });
+      f.notify("turn/completed", {
+        threadId: "thread",
+        turn: { id: "turn", status: "completed" },
+      });
+      await expect(running).resolves.toBe(0);
+    },
+  );
+});
 
 describe("Image Editor turn readiness", () => {
   it.each([

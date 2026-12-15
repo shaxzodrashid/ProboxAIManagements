@@ -4,6 +4,11 @@ A project installs a complete Codex marketplace package. Membership and `project
 
 ## Install Image Editor in a project
 
+For managed Google Fonts, see the [worker and font service rollout](../deploy/google-fonts/README.md).
+With the service enabled, Image Editor can use the same font files across sessions and
+employee image jobs. The worker keeps its network policy and receives only read access
+to the socket directory. Only the font service has access to the persistent cache.
+
 Open **Settings → Installation → Plugins**, select the project, open **Marketplace → Image Editor** and confirm **Install plugin**. The shared catalog lists `image-editor@image-editor-local` for each project. Installing or removing it changes only the selected project. Members can open **Installed → Image Editor → Check capabilities** and use it on their next turn.
 
 The hosted package includes the editor skills and the managed editing runtime. A writable session can register `/workspace`, edit layers and export PNG, JPEG and PSD files at the project root or inside an existing writable subdirectory. Installing the local Image Editor approves its tools by default. Project managers can still require a prompt or deny a server or tool. This also applies to existing installations with no explicit rule. Read-only and Plan sessions keep the project mounted read-only. The hosted edition supports deterministic editing. When migrating an existing pilot to project installations, retire the previous `PROBOXAI_IMAGE_EDITOR_PILOT_ENABLED` setting so selecting and removing packages in Settings controls access.

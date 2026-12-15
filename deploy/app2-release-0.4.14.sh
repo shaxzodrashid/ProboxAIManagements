@@ -60,12 +60,40 @@ await send(s.PutObjectCommand,{Key,Body,IfNoneMatch:"*"});try{let blocked=false;
 JS
 install -d -m 0700 /var/backups/proboxai-rollouts
 backup=$(mktemp -d /var/backups/proboxai-rollouts/library.XXXXXXXX)
-runtime - <<'JS' >"$backup/database.dump"
-const u=new URL(process.env.DATABASE_URL),env={...process.env,PGHOST:u.hostname,PGPORT:u.port||"5432",PGDATABASE:decodeURIComponent(u.pathname.slice(1)),PGUSER:decodeURIComponent(u.username),PGPASSWORD:decodeURIComponent(u.password)};
-if(u.searchParams.has("sslmode"))env.PGSSLMODE=u.searchParams.get("sslmode");
-const r=require("node:child_process").spawnSync("pg_dump",["--format=custom","--no-password"],{env,stdio:"inherit"});process.exit(r.status??1);
-JS
-pg_restore --list "$backup/database.dump" >"$backup/database.contents"
+app2_pg_backup() {
+  local backup=${1:?backup directory required} image
+  local -a engine=(docker -H unix:///var/run/docker.sock)
+  image=$("${engine[@]}" inspect --type container -f '{{if .State.Running}}{{.Image}}{{end}}' proboxai-postgres-1)
+  [[ $image =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "PostgreSQL container is not running" >&2; return 1; }
+  local -a client=("${engine[@]}" run --rm -i --pull=never --read-only --cap-drop=ALL --security-opt=no-new-privileges --user postgres)
+  echo "Backing up the API database with the existing PostgreSQL image..."
+  runtime -e '
+    let u; try { u = new URL(process.env.DATABASE_URL); } catch { throw Error("Invalid DATABASE_URL"); }
+    const host = u.hostname.replace(/^\[|\]$/g, "");
+    if (!["postgresql:","postgres:"].includes(u.protocol) || !["127.0.0.1","localhost","::1"].includes(host) ||
+        ["host","hostaddr","port","dbname","service"].some(k => u.searchParams.has(k)))
+      throw Error("Unexpected app2 database target; stopping before migration");
+    const v = [host,u.port || "5432",decodeURIComponent(u.pathname.slice(1)),decodeURIComponent(u.username),
+               decodeURIComponent(u.password),u.searchParams.get("sslmode") || process.env.PGSSLMODE || "prefer"];
+    if (!v[2] || !v[3] || v.some(x => x.includes("\0"))) throw Error("Invalid database connection fields");
+    process.stdout.write(v.join("\0") + "\0");
+  ' | "${client[@]}" --network=host --entrypoint=bash "$image" -euc '
+    for k in PGHOST PGPORT PGDATABASE PGUSER PGPASSWORD PGSSLMODE; do
+      IFS= read -r -d "" "$k"
+      export "$k"
+    done
+    exec pg_dump --no-password --format=custom
+  ' > "$backup/database.dump.partial"
+  test -s "$backup/database.dump.partial"
+  echo "Checking the archive without connecting to a database..."
+  "${client[@]}" --network=none --entrypoint=pg_restore "$image" --list \
+    < "$backup/database.dump.partial" > "$backup/database.contents"
+  "${client[@]}" --network=none --entrypoint=pg_restore "$image" --file=/dev/null \
+    < "$backup/database.dump.partial"
+  mv -- "$backup/database.dump.partial" "$backup/database.dump"
+  (cd "$backup" && sha256sum database.dump > database.dump.sha256)
+}
+app2_pg_backup "$backup"
 echo "Database backup: $backup/database.dump"
 if [[ -z $(runtime -p 'process.env.PROBOXAI_MANAGED_WORKSPACE_ROOT || ""') ]]; then
   cp -p /etc/proboxai/proboxai.env "$backup/prior.env"
