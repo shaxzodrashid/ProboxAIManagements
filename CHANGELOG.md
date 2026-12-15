@@ -1,5 +1,13 @@
 # Backend changelog
 
+## 0.6.2 — OpenAI Session authentication and GPT-6.3 Astra
+
+- Use the installation's OpenAI API key for new and resumed OpenAI turns
+  when configured. Keep the existing Codex login path when the key is absent.
+- Include GPT-6.3 Astra in new catalogs. Existing installations use Model
+  Catalog to publish the model without changing the provider default.
+- Add an optional 36-folder Image Editor and Video worker check.
+
 ## 0.6.1 — Video worker deployment on app2
 
 - Build the pinned VideoPlugin checkout using plain Docker without requiring

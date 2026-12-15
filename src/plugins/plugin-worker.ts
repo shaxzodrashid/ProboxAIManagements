@@ -59,6 +59,7 @@ const maximumOutput = 16 * 1024 * 1024;
 export class PluginWorker {
   private dockerEnvironment(): NodeJS.ProcessEnv {
     const env = { ...process.env };
+    delete env.OPENAI_API_KEY;
     if (env.PROBOXAI_PLUGIN_DOCKER_HOST) {
       env.DOCKER_HOST = env.PROBOXAI_PLUGIN_DOCKER_HOST;
       delete env.DOCKER_CONTEXT;

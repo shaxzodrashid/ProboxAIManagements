@@ -71,6 +71,21 @@ describe("ModelCatalogService", () => {
     ).toThrow();
   });
 
+  it("offers GPT-6.3 Astra with only its supported fixed efforts", () => {
+    const model = "gpt-6.3-astra";
+    expect(catalog.resolve("openai", model).effectiveReasoningEffort).toBe(
+      "medium",
+    );
+    for (const effort of ["low", "medium", "high", "xhigh", "max"])
+      expect(catalog.resolve("openai", model, effort).effectiveModel).toBe(
+        model,
+      );
+    for (const effort of ["none", "minimal", "ultra"])
+      expect(() => catalog.resolve("openai", model, effort)).toThrow(
+        BadRequestException,
+      );
+  });
+
   it("keeps every Telegram selection callback within the 64-byte limit", () => {
     for (const provider of catalog.list())
       for (const model of provider.models) {

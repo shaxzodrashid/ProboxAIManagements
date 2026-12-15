@@ -1,6 +1,15 @@
 [
   {
     "providerId": "openai",
+    "id": "gpt-6.3-astra",
+    "displayName": "GPT-6.3 Astra",
+    "defaultReasoningEffort": "medium",
+    "supportedReasoningEfforts": ["low", "medium", "high", "xhigh", "max"],
+    "maxOutputTokens": 128000,
+    "priority": 9
+  },
+  {
+    "providerId": "openai",
     "id": "gpt-6-astra",
     "displayName": "GPT-6 Astra",
     "defaultReasoningEffort": "low",

@@ -250,7 +250,7 @@ export class AppServerSession {
     this.deadline.unref();
   }
 
-  async run() {
+  async run(openaiApiKey?: string) {
     const {
       threadId,
       model,
@@ -293,6 +293,23 @@ export class AppServerSession {
         },
       });
       this.write({ method: "initialized" });
+      if (openaiApiKey) {
+        const { config } = await this.request("config/read", {
+          includeLayers: false,
+        });
+        if (
+          providerId !== "openai" ||
+          record(config).cli_auth_credentials_store !== "ephemeral" ||
+          record(config).openai_base_url !== "https://api.openai.com/v1"
+        )
+          throw new Error("Cannot verify private OpenAI Session configuration");
+        const login = await this.request("account/login/start", {
+          type: "apiKey",
+          apiKey: openaiApiKey,
+        });
+        if (login.type !== "apiKey")
+          throw new Error("OpenAI Session login was not confirmed");
+      }
       const response = await this.request(
         threadId ? "thread/resume" : "thread/start",
         {

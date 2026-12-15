@@ -198,12 +198,24 @@ export class ProboxAiRunner implements OnModuleDestroy {
     const selectedSandbox = resolveSessionSandbox(options.sandbox);
     const sandbox = options.mode === "plan" ? "read-only" : selectedSandbox;
     const isolated = hasIndependentRunnerIsolation();
+    // App Server ignores OPENAI_API_KEY for normal turns. Use its private
+    // stdio login, scoped to this process, never a persistent profile login.
+    const openaiApiKey =
+      !employee && options.providerId === "openai"
+        ? process.env.OPENAI_API_KEY?.trim() || undefined
+        : undefined;
     const args = [
       "app-server",
       "--listen",
       "stdio://",
       "-c",
       "model_provider=" + JSON.stringify(options.providerId),
+      ...(openaiApiKey
+        ? configArgs([
+            'cli_auth_credentials_store="ephemeral"',
+            'openai_base_url="https://api.openai.com/v1"',
+          ])
+        : []),
       "-c",
       "tools.update_plan.enabled=true",
       "-c",
@@ -350,7 +362,6 @@ export class ProboxAiRunner implements OnModuleDestroy {
               ...Object.fromEntries(
                 Object.entries(env).filter(([key]) =>
                   [
-                    "OPENAI_API_KEY",
                     "ANTHROPIC_API_KEY",
                     "GEMINI_API_KEY",
                     "AWS_REGION",
@@ -532,11 +543,12 @@ export class ProboxAiRunner implements OnModuleDestroy {
       terminate,
     );
     this.connections.set(options.sessionId, connection);
-    const consume = connection.run();
-    if (profile) child.stderr.resume();
-    const stderr = profile
-      ? Promise.resolve()
-      : this.consumeStderr(child, archivePath, onEvent);
+    const consume = connection.run(openaiApiKey);
+    if (profile || openaiApiKey) child.stderr.resume();
+    const stderr =
+      profile || openaiApiKey
+        ? Promise.resolve()
+        : this.consumeStderr(child, archivePath, onEvent);
     const exit = new Promise<number>((resolveExit, reject) => {
       child.once("error", reject);
       child.once("close", (code) => {
@@ -762,7 +774,6 @@ export class ProboxAiRunner implements OnModuleDestroy {
       CODEX_HOME,
       PROBOXAI_RUNNER_TOKEN,
       PROBOXAI_CODEX_BIN,
-      OPENAI_API_KEY,
       ANTHROPIC_API_KEY,
       GEMINI_API_KEY,
       AWS_ACCESS_KEY_ID,
@@ -781,7 +792,6 @@ export class ProboxAiRunner implements OnModuleDestroy {
       ...(CODEX_HOME ? { CODEX_HOME } : {}),
       PROBOXAI_RUNNER_TOKEN,
       PROBOXAI_CODEX_BIN,
-      ...(OPENAI_API_KEY ? { OPENAI_API_KEY } : {}),
       ANTHROPIC_API_KEY,
       GEMINI_API_KEY,
       AWS_ACCESS_KEY_ID,

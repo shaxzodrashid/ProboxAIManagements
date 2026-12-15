@@ -2,6 +2,23 @@
 
 ## Manage the runtime catalog
 
+### OpenAI Sessions
+
+As of v0.6.2, setting `OPENAI_API_KEY` on the backend bills ordinary OpenAI
+Session turns to that API project across the installation, including resumed
+turns. With an empty or absent key the runner uses its usual Codex login.
+The API-key path uses the OpenAI Responses endpoint and keeps the public
+provider ID `openai`. It does not write the key to project profiles or command
+arguments. Keep the key out of workspace files. The isolated employee gateway
+and Video media providers have separate configuration.
+
+For [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra),
+use `gpt-6.3-astra` with low, medium, high, xhigh or max. Fresh installations
+use medium and priority 9 for this model. Publish it through Model Catalog
+on existing installations and check the provider default in the preview.
+
+### Registry and publication
+
 ProboxAI stores the installation-wide model registry in PostgreSQL. Its management API publishes the same versioned JSON file that the backend and the Codex fork read. OpenAI, Anthropic, and Google DeepMind accept new sessions. The fork keeps the Bedrock providers disabled for new sessions.
 
 Apply the Prisma migrations and run the updated backend with the updated CLI. Set `PROBOXAI_MODEL_CATALOG_ADMIN_IDS` to a comma-separated list of operator user IDs. Each operator also needs `settings.manage` and an access token. The backend creates `~/.proboxai/provider-models.json` under its service account, or uses the absolute path in `CODEX_PROVIDER_CATALOG`. Both runner transports pass that path to Codex. A standalone CLI can read the same file by setting that variable. All backend instances and runners serving the same installation should share this path on a filesystem supporting atomic rename. Keep it outside user-editable project directories.

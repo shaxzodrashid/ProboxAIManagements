@@ -117,7 +117,7 @@ async function main() {
         const running = promisify(execFile)(cmd.bin, cmd.args, {
           env: cmd.env,
           windowsHide: true,
-          timeout: 120000,
+          timeout: process.argv.includes("--many-folders") ? 300000 : 120000,
         });
         running.child.stdin?.end();
         return await running;
@@ -158,7 +158,7 @@ async function main() {
       imageEditorWorkspace: true,
       videoSocket: broker.volume,
     };
-    const setup = String.raw`import asyncio,json,os,pathlib,subprocess
+    const setup = String.raw`import asyncio,json,os,pathlib,subprocess,sys
 from mcp import ClientSession,StdioServerParameters
 from mcp.client.stdio import stdio_client
 assert not os.getenv("FAL_KEY") and not os.getenv("VIDEO_DATABASE_URL") and os.getenv("GEMINI_API_KEY")!="synthetic-host-only"
@@ -188,7 +188,18 @@ async def main():
     registration=await editor_call("workspace_register",{"root":"/workspace"})
     project={"workspace_id":registration["outputs"]["workspace_id"],"project_path":"story.image-work"}
     created=await editor_call("project_create",{**project,"name":"Video fixture","width":96,"height":64})
-    await editor_call("export_png",{**project,"output_path":"opening.png","expected_revision":created["revision"]})
+    exported=await editor_call("export_png",{**project,"output_path":"opening.png","expected_revision":created["revision"]})
+    if "--many-folders" in sys.argv:
+     for index in range(36):
+      folder=f"Campaign {index//6+1}/Job {index%6+1}"
+      path=pathlib.Path("/workspace",folder)
+      path.mkdir(parents=True)
+      png=folder+"/opening.png"
+      exported=await editor_call("export_png",{**project,"output_path":png,"expected_revision":exported["revision"]})
+      assert (path/"opening.png").is_file()
+      report=await call("media_probe",{"source":png,"output_dir":folder+"/review"})
+      assert report.get("report","").startswith(folder+"/review/"),report
+      assert pathlib.Path("/workspace",report["report"]).is_file()
    subprocess.run(["ffmpeg","-nostdin","-v","error","-loop","1","-framerate","10","-i","/workspace/opening.png","-t","1","-pix_fmt","yuv420p","-c:v","libx264","/workspace/fixture.mp4"],check=True)
   sheet=await call("video_contact_sheet",{"source":"fixture.mp4","rows":1,"columns":3})
   assert pathlib.Path("/workspace",sheet["path"]).is_file(),sheet
@@ -201,6 +212,7 @@ asyncio.run(main())`;
           "EXPECT",
           'assert result["error"]["code"]=="budget_unconfigured",result',
         ),
+        ...(process.argv.includes("--many-folders") ? ["--many-folders"] : []),
       ],
       options,
     );
@@ -223,6 +235,10 @@ asyncio.run(main())`;
     console.log(
       "Hosted Codex discovered both plugins, produced a contact sheet in the Session workspace, and enforced PostgreSQL budget setup and confirmation.",
     );
+    if (process.argv.includes("--many-folders"))
+      console.log(
+        "Verified Image Editor exports and Video reports across 36 nested job folders.",
+      );
   } finally {
     if (broker) await broker.stop();
     await docker(["rm", "-f", db]).catch(() => undefined);
