@@ -9,7 +9,7 @@ import {
 } from "../library/library-policy";
 import type { Tx } from "./employee-access";
 import { createEmployeeTask, reviewTask } from "./employee-effects";
-import { sessionTarget } from "./employee-session-policy";
+import { sessionTarget, employeeInputs } from "./employee-session-policy";
 import { assignmentDigest, delegatedTool } from "./employee-tools";
 
 export async function sessionProposal(
@@ -19,6 +19,7 @@ export async function sessionProposal(
   grants: Set<string>,
 ) {
   const target = sessionTarget(step.target, true);
+  await employeeInputs(tx, e, step, target);
   const tool = await delegatedTool(tx, e.projectId, e.ownerId, target.plugin);
   let task;
   if (tool) {
@@ -51,9 +52,9 @@ export async function approveAssignment(
     step,
     grants,
   );
-  if (!tool) return {};
   if (step.digest !== digest)
     throw new ConflictException("SESSION_ASSIGNMENT_CHANGED");
+  if (!tool) return {};
   const p = e.projectId;
   if (
     !(await libraryAccess(tx, e.ownerId, p, "projects.files.write", true))

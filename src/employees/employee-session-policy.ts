@@ -20,6 +20,7 @@ export type SessionTarget = {
   taskId: string;
   jobId: string;
   inputRevisionIds: string[];
+  attachmentIds?: string[];
 };
 const uuid =
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
@@ -31,7 +32,14 @@ export function sessionTarget(v: unknown, proposal = false): SessionTarget {
     !s ||
     typeof s !== "object" ||
     Object.keys(s).some(
-      (k) => !["taskId", "jobId", "inputRevisionIds", "plugin"].includes(k),
+      (k) =>
+        ![
+          "taskId",
+          "jobId",
+          "inputRevisionIds",
+          "attachmentIds",
+          "plugin",
+        ].includes(k),
     ) ||
     (s.plugin !== undefined &&
       s.plugin !== "image-editor" &&
@@ -40,6 +48,19 @@ export function sessionTarget(v: unknown, proposal = false): SessionTarget {
     typeof s.jobId !== "string" ||
     (!provision && (!uuid.test(s.taskId) || !uuid.test(s.jobId))) ||
     !Array.isArray(s.inputRevisionIds) ||
+    (s.attachmentIds !== undefined &&
+      (!Array.isArray(s.attachmentIds) ||
+        s.attachmentIds.length > 6 ||
+        s.attachmentIds.some(
+          (id) => typeof id !== "string" || !uuid.test(id),
+        ) ||
+        new Set(
+          [...s.inputRevisionIds, ...s.attachmentIds].map((id) =>
+            String(id).toLowerCase(),
+          ),
+        ).size !==
+          s.inputRevisionIds.length + s.attachmentIds.length ||
+        s.inputRevisionIds.length + s.attachmentIds.length > 10)) ||
     s.inputRevisionIds.length > 10 ||
     s.inputRevisionIds.some((id) => typeof id !== "string" || !uuid.test(id)) ||
     new Set(s.inputRevisionIds.map((x) => x.toLowerCase())).size !==
@@ -51,7 +72,79 @@ export function sessionTarget(v: unknown, proposal = false): SessionTarget {
     taskId: s.taskId.toLowerCase(),
     jobId: s.jobId.toLowerCase(),
     inputRevisionIds: s.inputRevisionIds.map((x) => x.toLowerCase()).sort(),
+    ...(s.attachmentIds?.length
+      ? { attachmentIds: s.attachmentIds.map((x) => x.toLowerCase()).sort() }
+      : {}),
   };
+}
+// Resolve only the subset named on the reviewed assignment and already
+// present in this work's evidence. No general attachment lookup for workers.
+export async function employeeInputs(
+  tx: Tx,
+  e: ProjectEmployee,
+  step: EmployeeWork,
+  target: SessionTarget,
+) {
+  const ids = target.attachmentIds;
+  if (!ids?.length) return [];
+  const refs = Array.isArray(step.sourceRefs)
+    ? (step.sourceRefs as { type: string; id: string; version: string }[])
+    : [];
+  const files = await tx.employeeAttachment.findMany({
+    where: {
+      libraryRevisionId: null,
+      id: { in: ids },
+      message: {
+        role: { in: ["owner", "decision"] },
+        topic: { employeeId: e.id },
+      },
+    },
+    select: { id: true, sha256: true, mime: true, size: true },
+    orderBy: { id: "asc" },
+  });
+  if (
+    files.length !== ids.length ||
+    files.reduce((n, f) => n + f.size, 0) > 24 * 1024 * 1024 ||
+    files.some(
+      (f) =>
+        (target.plugin === "image-editor" && !f.mime.startsWith("image/")) ||
+        !refs.some(
+          (r) =>
+            r.type === "attachment" && r.id === f.id && r.version === f.sha256,
+        ),
+    )
+  )
+    throw new ForbiddenException("Employee attachment unavailable");
+  return files.map((f) => {
+    const ext =
+      (
+        {
+          "image/png": "png",
+          "image/jpeg": "jpg",
+          "image/webp": "webp",
+          "image/gif": "gif",
+          "audio/mpeg": "mp3",
+          "audio/wav": "wav",
+          "audio/ogg": "ogg",
+          "audio/flac": "flac",
+          "video/mp4": "mp4",
+          "video/quicktime": "mov",
+          "video/webm": "webm",
+          "application/pdf": "pdf",
+          "text/csv": "csv",
+          "text/tab-separated-values": "tsv",
+          "text/markdown": "md",
+          "application/json": "json",
+          "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+            "docx",
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+            "xlsx",
+          "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+            "pptx",
+        } as Record<string, string>
+      )[f.mime] ?? "txt";
+    return { ...f, name: "attachment." + ext, employeeId: e.id };
+  });
 }
 export function authorizedAssignment(step: EmployeeWork, e: ProjectEmployee) {
   return (
@@ -106,12 +199,20 @@ export async function employeeSessionAuthority(
   const target = sessionTarget(step.target);
   const tool = await delegatedTool(tx, e.projectId, e.ownerId, target.plugin);
   if (
+    target.attachmentIds?.length &&
+    (step.decision !== "approve" ||
+      step.reviewerId !== e.ownerId ||
+      step.digest !== assignmentDigest(target, step.instruction, tool))
+  )
+    throw new ForbiddenException("Employee file review changed");
+  const attachments = await employeeInputs(tx, e, step, target);
+  if (
     tool &&
     (!grants.has("sessions.manage") ||
       step.digest !== assignmentDigest(target, step.instruction, tool))
   )
     throw new ForbiddenException("Employee tool delegation changed");
-  return { step, e, grants, target, tool };
+  return { step, e, grants, target, tool, attachments };
 }
 export function employeeExecutor() {
   const image = process.env.PROBOXAI_EMPLOYEE_SESSION_IMAGE,

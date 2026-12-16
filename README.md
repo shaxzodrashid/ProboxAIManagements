@@ -26,6 +26,8 @@ See the [App Server contract](Docs/session-app-server.md) for live controls,
 deployment settings and the real-CLI integration test.
 The [project plugin API](Docs/project-plugins.md) covers marketplace packages,
 personal connections, native tool approval rules and worker configuration.
+Install [ProboxAI Context](Docs/project-plugins.md#proboxai-context) to let AI
+Sessions search and cite project documents, tasks, prior Sessions and chats.
 
 Runner events persist bounded public projections and separately sanitized retained
 detail with integrity metadata. Keyed initial runs use database archives; legacy

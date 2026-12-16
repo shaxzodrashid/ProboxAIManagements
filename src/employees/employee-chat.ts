@@ -20,7 +20,9 @@ export function messageMode(dto: EmployeeMessageDto, origin: string) {
     origin !== "owner" || dto.reviseRunId
       ? "work"
       : (dto.mode ??
-        (dto.text.trim().toLowerCase() === "/status" ? "status" : "route"));
+        (["/status", "/schedules"].includes(dto.text.trim().toLowerCase())
+          ? "status"
+          : "route"));
   if (
     (dto.focusRunId && mode === "work") ||
     (dto.reviseRunId && dto.mode && dto.mode !== "work")
@@ -95,6 +97,9 @@ const labels = {
       summary: "Compiling results",
       browser: "Reading a page",
       design_review: "Design review",
+      read_file: "Checking a file",
+      document: "Preparing a download",
+      schedule: "Preparing a schedule",
     },
     setup: "Waiting for setup",
     source: "Source changed",
@@ -132,6 +137,9 @@ const labels = {
       summary: "Natijalarni jamlash",
       browser: "Sahifani o‘qish",
       design_review: "Dizaynni tekshirish",
+      read_file: "Faylni tekshirish",
+      document: "Fayl tayyorlash",
+      schedule: "Jadvalni tayyorlash",
     },
     setup: "Sozlash kerak",
     source: "Manba o‘zgardi",
@@ -169,6 +177,9 @@ const labels = {
       summary: "Подготовка итогов",
       browser: "Чтение страницы",
       design_review: "Проверка дизайна",
+      read_file: "Проверка файла",
+      document: "Подготовка файла",
+      schedule: "Подготовка расписания",
     },
     setup: "Необходима настройка",
     source: "Источник изменился",
@@ -369,7 +380,15 @@ export async function recentCompletions(
         where: {
           state: "done",
           kind: {
-            in: ["draft", "task", "session", "analysis", "summary", "plan"],
+            in: [
+              "draft",
+              "task",
+              "session",
+              "analysis",
+              "summary",
+              "plan",
+              "document",
+            ],
           },
         },
         select: { id: true, kind: true, artifactId: true, sourceRefs: true },
@@ -382,7 +401,7 @@ export async function recentCompletions(
   const keys = rows.flatMap((r) => [
     r.id + ":answer",
     ...r.work.flatMap((w) =>
-      w.kind === "session"
+      w.kind === "session" || w.kind === "document"
         ? [r.id + ":file:" + w.id]
         : ["analysis", "summary"].includes(w.kind)
           ? [r.id + ":result:" + w.id]
@@ -436,9 +455,13 @@ export async function recentCompletions(
     if (
       row.work.some(
         (w) =>
-          w.kind === "session" &&
+          (w.kind === "session" || w.kind === "document") &&
           delivered.has(row.id + ":file:" + w.id) &&
-          sourceRefs(w.sourceRefs).some((ref) => ref.type === "file"),
+          sourceRefs(w.sourceRefs).some(
+            (ref) =>
+              ref.type === "file" ||
+              (ref.type === "attachment" && ref.id === w.artifactId),
+          ),
       )
     )
       kind = "file";

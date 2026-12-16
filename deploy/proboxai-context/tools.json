@@ -1,0 +1,194 @@
+[
+  {
+    "name": "overview",
+    "title": "Explore this ProboxAI project",
+    "description": "Start here for the current project, task and Session, available sources, search capabilities and chat scope. No arguments.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "search",
+    "title": "Find ProboxAI sources",
+    "description": "Search live project evidence by phrase, keywords, typo, ID, task or Session short key, reference or ProboxAI link. Omit query to browse newest first. Open hits with read or follow a conversation with timeline.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Short terms in English, Uzbek or Russian. Double-quote a literal phrase for strict matching."
+        },
+        "sources": {
+          "type": "array",
+          "description": "Optional source filter. article is published, draft is private. thread names a Session, turn is user text, response is assistant text. topic and message are your project employee chats.",
+          "items": {
+            "type": "string",
+            "enum": [
+              "article",
+              "draft",
+              "task",
+              "comment",
+              "checklist",
+              "thread",
+              "turn",
+              "response",
+              "topic",
+              "message",
+              "memory",
+              "file",
+              "job",
+              "person",
+              "group_message"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 15,
+          "uniqueItems": true
+        },
+        "within": {
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 3,
+          "description": "Restrict to children of a task, thread, topic or a user-selected group. Use its full reference."
+        },
+        "assignee": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 45,
+          "description": "Task filter. Use me or a person:id from search. Task filters return only board tasks."
+        },
+        "taskState": {
+          "type": "string",
+          "enum": ["active", "open", "completed", "archived"],
+          "description": "Task filter. Active excludes archived tasks. Open and completed require explicit human completion state on an active task."
+        },
+        "column": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Task filter. Current board column name, case-insensitive. Independent of completion."
+        },
+        "since": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 35,
+          "description": "Inclusive ISO timestamp, with timezone."
+        },
+        "until": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 35,
+          "description": "Exclusive ISO timestamp, with timezone."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "default": 8
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000,
+          "default": 0,
+          "description": "Use nextOffset with the same query and filters."
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "read",
+    "title": "Read a ProboxAI source",
+    "description": "Read the original source by reference with provenance, related records and typed details. Page longer text using nextOffset and the same version. Library files expose metadata only.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 3,
+          "description": "Copy the full type:id from a result. Never guess a short key."
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000,
+          "default": 0
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Optional returned version. Detect changes between search and read or between pages."
+        }
+      },
+      "required": ["ref"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "timeline",
+    "title": "Read a conversation",
+    "description": "Read a task discussion, Session transcript, employee topic or a user-selected group in chronological order. Defaults to the most recent page. Supply a child reference as anchor for surrounding context.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "parent": {
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 3,
+          "description": "task:id, thread:id, topic:id or group:id from a result."
+        },
+        "anchor": {
+          "type": "string",
+          "maxLength": 128,
+          "minLength": 3,
+          "description": "Optional child reference from this conversation."
+        },
+        "direction": {
+          "type": "string",
+          "enum": ["around", "before", "after"],
+          "description": "With anchor, around includes it. Before and after exclude it."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "default": 8
+        }
+      },
+      "required": ["parent"],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  }
+]

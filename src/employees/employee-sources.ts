@@ -19,25 +19,66 @@ export type SourceRow = {
   role: string | null;
 };
 
+// A past answer is an example, not a standing instruction. Resolve it from the
+// current completed revision each time. Exclude any evidence-dependent answers
+// (including private files) rather than lose their access or revision checks.
+export function priorAnswers(employeeId: string, ownerId: string) {
+  return Prisma.sql`
+    SELECT 'experience'::text AS type,w.id,m.text AS title,
+      concat_ws(E'\n',w.instruction,w.result) AS body,w."reviewedAt" AS at,
+      w."updatedAt"::text AS revision,m.id AS parent,'decision'::text AS role
+    FROM "EmployeeWork" w
+    JOIN "EmployeeRun" r ON r.id=w."runId"
+    JOIN "EmployeeTopic" t ON t.id=r."topicId"
+    JOIN "EmployeeMessage" m ON m.id=r."messageId"
+    WHERE t."employeeId"=${employeeId} AND r.lane='work' AND r.status='completed'
+      AND m.role='owner' AND w.kind='question' AND w.state='done'
+      AND w.decision='answer' AND w."reviewerId"=${ownerId} AND w."reviewedAt" IS NOT NULL
+      AND w.result IS NOT NULL AND (w."sourceRefs" IS NULL OR w."sourceRefs"='[]'::jsonb)`;
+}
+
+export function liveRevisions(projectId: string) {
+  return Prisma.sql`SELECT r.id,r."requestedName",r."objectKey",r.sha256,r.size FROM "LibraryRevision" r
+    JOIN "LibraryEntry" f ON f.id=r."entryId" AND f."projectId"=r."projectId"
+    JOIN "Project" p ON p.id=r."projectId" AND p.status='READY' AND p."archivedAt" IS NULL
+    WHERE r."projectId"=${projectId} AND f.kind='file' AND NOT f.archived AND f."trashDepth"=0 AND f."trashedAt" IS NULL
+      AND NOT EXISTS (SELECT 1 FROM "LibraryEntry" a WHERE a."projectId"=r."projectId" AND
+        (a.id=ANY(f.ancestors) OR a.id=r."jobId") AND (a.archived OR a."trashDepth">0 OR a."trashedAt" IS NOT NULL))`;
+}
+
 // All three routes (lexical, indexing and dense) use these live source joins.
 // Never derive the allowed set from the shadow index or caller-supplied IDs.
 export async function allowedSources(
   tx: Tx,
-  e: ProjectEmployee,
+  e: Pick<ProjectEmployee, "ownerId" | "projectId" | "workspaceId"> & {
+    id?: string;
+    capabilities?: string[];
+  },
   grants: Set<string>,
   types?: Set<string>,
   sessionId?: string,
 ) {
   const want = (type: string) => !types || types.has(type);
   const queries: Prisma.Sql[] = [];
-  if (want("message") || want("decision"))
+  if (e.id && types?.has("experience") && e.capabilities?.includes("search"))
+    queries.push(priorAnswers(e.id, e.ownerId));
+  // Private message files are resolved by their exact references only.
+  // Do not index file contents or include them in unrelated project searches.
+  if (e.id && types?.has("attachment"))
+    queries.push(Prisma.sql`
+    SELECT 'attachment'::text AS type,f.id,f.name AS title,f.mime AS body,m."createdAt" AS at,f.sha256::text AS revision,m.id AS parent,m.role
+    FROM "EmployeeAttachment" f JOIN "EmployeeMessage" m ON m.id=f."messageId" JOIN "EmployeeTopic" t ON t.id=m."topicId"
+    WHERE t."employeeId"=${e.id} AND (f."libraryRevisionId" IS NULL OR
+      (${grants.has("projects.files.read")} AND EXISTS (SELECT 1 FROM (${liveRevisions(e.projectId)}) r
+        WHERE r.id=f."libraryRevisionId" AND r.sha256=f.sha256)))`);
+  if (e.id && (want("message") || want("decision")))
     queries.push(Prisma.sql`
     SELECT 'message'::text AS type,m.id,t.title,m.text AS body,m."createdAt" AS at,m.sequence::text AS revision,m."topicId" AS parent,m.role
     FROM "EmployeeMessage" m JOIN "EmployeeTopic" t ON t.id=m."topicId"
     WHERE t."employeeId"=${e.id} AND (${want("message")} OR m.role='decision')
       AND m."requestKey" NOT LIKE '%:ack' AND m."requestKey" NOT LIKE '%:routing-delay'
       AND m."requestKey" NOT LIKE '%:attention:%'`);
-  if (want("memory"))
+  if (e.id && want("memory"))
     queries.push(Prisma.sql`
     SELECT 'memory'::text AS type,m.id,m.title,m.text AS body,m."updatedAt" AS at,m.revision::text AS revision,m."sourceMessageId" AS parent,m.category AS role
     FROM "EmployeeMemory" m WHERE m."employeeId"=${e.id}`);
@@ -113,27 +154,38 @@ export async function allowedSources(
         AND p."projectId"=${e.projectId} AND (s."selectedProjectId" IS NULL OR s."selectedProjectId"=p."projectId")
         AND s."managedWorkspaceId" IS NULL AND h."deletedAt" IS NULL AND h."archivedAt" IS NULL
         ${sessionId ? Prisma.sql`AND s.id=${sessionId}` : Prisma.empty}`;
-    if (want("turn"))
-      queries.push(Prisma.sql`
-      SELECT 'turn'::text AS type,v.id,a.title,v.prompt AS body,v."startedAt" AT TIME ZONE 'UTC' AS at,
-        coalesce(v."inputHash",v.id) AS revision,a.id AS parent,'user'::text AS role
-        FROM (SELECT s.id,t.title ${sessions}) a JOIN "ProboxAiTurn" v ON v."sessionId"=a.id`);
-    if (want("response"))
-      queries.push(Prisma.sql`
-      SELECT 'response'::text AS type,v.id,a.title,v."rawPayload"#>>'{item,text}' AS body,v."createdAt" AT TIME ZONE 'UTC' AS at,
-        v."payloadHash" AS revision,a.id AS parent,'assistant'::text AS role
-        FROM (SELECT s.id,t.title ${sessions}) a JOIN "SessionEvent" v ON v."sessionId"=a.id
-        WHERE v.type='item.completed' AND (v."projectionVersion"=2 OR (v."projectionVersion"=4 AND v."rawPayload"->'snapshot'='true'::jsonb)) AND v."rawPayload"#>>'{item,type}'='agent_message'
-          AND jsonb_typeof(v."rawPayload"#>'{item,text}')='string'`);
+    queries.push(...sessionTextSources(sessions, want));
   }
   return queries.length
     ? Prisma.join(queries, " UNION ALL ")
     : Prisma.sql`SELECT NULL::text AS type,NULL::text AS id,NULL::text AS title,NULL::text AS body,NULL::timestamptz AS at,NULL::text AS revision,NULL::text AS parent,NULL::text AS role WHERE false`;
 }
 
+// Callers supply the authorized Session relation. Both readers use the same
+// public snapshots, never raw tool output, encrypted inputs or partial deltas.
+export function sessionTextSources(
+  sessions: Prisma.Sql,
+  want: (type: string) => boolean,
+) {
+  const queries: Prisma.Sql[] = [];
+  if (want("turn"))
+    queries.push(Prisma.sql`
+      SELECT 'turn'::text AS type,v.id,a.title,v.prompt AS body,v."startedAt" AT TIME ZONE 'UTC' AS at,
+        coalesce(v."inputHash",v.id) AS revision,a.id AS parent,'user'::text AS role
+        FROM (SELECT s.id,t.title ${sessions}) a JOIN "ProboxAiTurn" v ON v."sessionId"=a.id`);
+  if (want("response"))
+    queries.push(Prisma.sql`
+      SELECT 'response'::text AS type,v.id,a.title,v."rawPayload"#>>'{item,text}' AS body,v."createdAt" AT TIME ZONE 'UTC' AS at,
+        v."payloadHash" AS revision,a.id AS parent,'assistant'::text AS role
+        FROM (SELECT s.id,t.title ${sessions}) a JOIN "SessionEvent" v ON v."sessionId"=a.id
+        WHERE v.type='item.completed' AND (v."projectionVersion"=2 OR (v."projectionVersion"=4 AND v."rawPayload"->'snapshot'='true'::jsonb)) AND v."rawPayload"#>>'{item,type}'='agent_message'
+          AND jsonb_typeof(v."rawPayload"#>'{item,text}')='string'`);
+  return queries;
+}
+
 export async function validatedRows(
   tx: Tx,
-  e: ProjectEmployee,
+  e: Pick<ProjectEmployee, "projectId">,
   rows: SourceRow[],
 ) {
   const docs = rows.filter((r) => r.type === "article");
@@ -196,6 +248,8 @@ export const sourcePaths: Record<string, string> = {
 };
 export function sourceHref(project: string, r: SourceRow) {
   const root = "/projects/" + project + "/";
+  if (r.type === "attachment" || r.type === "experience")
+    return root + "employee?message=" + r.parent;
   if (r.type === "turn" || r.type === "response")
     return root + "sessions?sessionId=" + r.parent + "&" + r.type + "=" + r.id;
   return root + sourcePaths[r.type] + r.id;

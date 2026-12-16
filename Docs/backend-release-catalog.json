@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.7.0",
+      "gitRef": "refs/tags/v0.7.0",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.6.4",
       "gitRef": "refs/tags/v0.6.4",
       "channel": "production",
@@ -325,6 +331,34 @@
     }
   ],
   "features": [
+    {
+      "id": "proboxai-context",
+      "title": "Project-scoped Context plugin with read-only overview, search, source reads and timelines",
+      "since": "0.7.0",
+      "state": "supported",
+      "contract": "Docs/project-plugins.md"
+    },
+    {
+      "id": "employee-attachments",
+      "title": "Private employee uploads, linked library revisions, document analysis and report downloads",
+      "since": "0.7.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "employee-calendar",
+      "title": "Sponsor-approved local weekday schedules with end dates and occurrence limits",
+      "since": "0.7.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "employee-question-options",
+      "title": "Numbered answers and file replies to pending employee questions",
+      "since": "0.7.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
     {
       "id": "employee-conversation",
       "title": "Contextual intake, acknowledgement before work, independent chat and assignment corrections",

@@ -21,6 +21,17 @@ const stopWords = new Set(
 );
 export const keywordsOf = (value: string) =>
   termsOf(value).filter((term) => term.length > 1 && !stopWords.has(term));
+const vocabulary = [
+  ["price", "pricing", "narx", "narxi", "narxlar", "цена", "цены", "стоимость"],
+  ["quote", "quotes", "quotation", "taklif", "kotirovka", "смета", "сметы"],
+  ["customer", "client", "mijoz", "клиент"],
+  ["approved", "confirmed", "tasdiqlangan", "утвержден", "подтвержден"],
+  ["decision", "decide", "decided", "qaror", "решение", "решили"],
+  ["partner", "hamkor", "партнер", "партнёр"],
+];
+export function synonymsFor(words: readonly string[]) {
+  return vocabulary.filter((row) => row.some((w) => words.includes(w))).flat();
+}
 // These aliases identify product features, never resources or authorization.
 const features = [
   {

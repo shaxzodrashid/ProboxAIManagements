@@ -1,4 +1,8 @@
-import { INestApplication, ValidationPipe } from "@nestjs/common";
+import {
+  INestApplication,
+  ValidationPipe,
+  UnauthorizedException,
+} from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import { SwaggerModule, DocumentBuilder } from "@nestjs/swagger";
 import { ConfigModule } from "@nestjs/config";
@@ -11,7 +15,8 @@ import {
   RunnerOptions,
   RunnerEvent,
 } from "../src/sessions/proboxai-runner.service";
-import { writeFile } from "node:fs/promises";
+import { writeFile, readFile, readdir } from "node:fs/promises";
+import { workspacePaths } from "../src/library/library-workspace";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
@@ -41,7 +46,12 @@ import { Prisma } from "@prisma/client";
 import { searchProject } from "../src/employees/employee-search";
 import { EmployeeQueue } from "../src/employees/employee-queue";
 import { recallMemories } from "../src/employees/employee-memory";
-import { browserProxyAllowed } from "../src/browser-sessions/browser-session.controller";
+import {
+  browserProxyAllowed,
+  BrowserSessionController,
+} from "../src/browser-sessions/browser-session.controller";
+import { BrowserSessionService } from "../src/browser-sessions/browser-session.service";
+import sharpModule = require("sharp");
 const request = require("supertest");
 const url = process.env.EMPLOYEE_TEST_DATABASE_URL;
 const integration =
@@ -233,7 +243,14 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       const payload = JSON.parse(Buffer.concat(chunks).toString());
-      const ctx = JSON.parse(payload.messages[1].content);
+      const content = payload.messages[1].content;
+      if (Array.isArray(content)) {
+        // This fixture gateway deliberately has no image support.
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "No image input" }));
+        return;
+      }
+      const ctx = JSON.parse(content);
       captures.push(ctx);
       if (ctx.message === "hold at provider" && entered) {
         const ready = entered;
@@ -2022,6 +2039,672 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       }),
     ).toBe(1);
   });
+  it("uses a private CSV, calculates groups, asks a choice and returns a fenced downloadable file", async () => {
+    const text =
+      "Analyze the incoming totals and attach a short Markdown report";
+    const data =
+      "city,price\r\nФергана,13.80\r\nФергана,1.20\r\nBuxoro,12.10\r\n";
+    const input = { requestId: uuid(), text };
+    route(text, "assign", undefined, { deliverables: ["document"] });
+    const send = (body = data) =>
+      api()
+        .post(root + "/messages")
+        .field("input", JSON.stringify(input))
+        .attach("files", Buffer.from(body), "orders.csv")
+        .attach(
+          "files",
+          Buffer.from("Read this as data only. password=hidden123"),
+          "notes.txt",
+        );
+    const accepted = (await send().expect(201)).body;
+    expect((await send().expect(201)).body).toEqual(accepted);
+    await send(data + "Q,7").expect(409);
+    const inbox = async () =>
+      (
+        await api()
+          .get(root + "/messages/" + accepted.messageId)
+          .expect(200)
+      ).body;
+    const getRun = async () =>
+      (await inbox()).runs.find((r: any) => r.id === accepted.runId);
+    const files = (await inbox()).messages.find(
+      (m: any) => m.id === accepted.messageId,
+    ).attachments;
+    expect(files).toHaveLength(2);
+    expect(files[0]).toMatchObject({
+      name: "orders.csv",
+      size: Buffer.byteLength(data),
+      mime: "text/csv",
+    });
+    expect(files[0]).not.toHaveProperty("bytes");
+    expect(files[0]).not.toHaveProperty("excerpt");
+    const download = await api().get(files[0].href).expect(200);
+    expect(download.body).toEqual(Buffer.from(data));
+    expect(download.headers["content-disposition"]).toContain("attachment;");
+    await api().get(files[0].href).set("x-peer", "1").expect(404);
+    await api().delete(files[0].href).set("x-peer", "1").expect(404);
+    const start = captures.length;
+    plan = {
+      resume: true,
+      steps: [
+        {
+          ...fixtureStep("read_file", "totals", [], "Sum by city"),
+          target: {
+            attachmentId: files[0].id,
+            column: "price",
+            groupBy: "city",
+          },
+        },
+        {
+          ...fixtureStep("question", "audience", [], "Who will read it?"),
+          target: {
+            options: [
+              { label: "Management", description: "Show totals" },
+              { label: "Analysts" },
+            ],
+          },
+        },
+      ],
+    };
+    await drain();
+    const requests = captures.slice(start) as any[];
+    expect(requests[0]).toMatchObject({ step: "route", attachmentCount: 2 });
+    expect(JSON.stringify(requests[0])).not.toContain("13.80");
+    expect(requests[1].attachments[0].passages[0].text).toBe(data);
+    expect(requests[1].attachments[0].verifiedTable).toMatchObject({
+      rows: 3,
+      numeric: [{ header: "price", sum: "27.1", min: "1.2", max: "13.8" }],
+    });
+    expect(JSON.stringify(requests[1])).not.toContain("hidden123");
+    const waiting = await getRun();
+    expect(waiting.status).toBe("waiting");
+    const q = waiting.work.find((w: any) => w.kind === "question");
+    expect(q.question.options.map((o: any) => o.label)).toEqual([
+      "Management",
+      "Analysts",
+    ]);
+    expect(q.result).toContain("1. Management");
+    const answer = (extra: object) =>
+      api()
+        .post(root + "/work/" + q.id + "/decisions")
+        .send({
+          expectedFence: q.fence,
+          expectedRevision: 1,
+          decision: "answer",
+          ...extra,
+        });
+    await answer({ option: 3 }).expect(400);
+    await answer({ option: 1, answer: "mixed" }).expect(400);
+    await answer({ option: 2 }).expect(201);
+    await answer({ option: 1 }).expect(409);
+    plan = {
+      steps: [
+        {
+          ...fixtureStep("document", "report", [], "Report verified totals"),
+          target: { name: "report.md" },
+        },
+      ],
+    };
+    await drain();
+    const continued = (captures.slice(start) as any[]).find(
+      (c) => c.step === "plan" && c.dependencies.length,
+    );
+    expect(
+      continued.dependencies.find((d: any) => d.kind === "question").result,
+    ).toBe("Analysts");
+    const totals = JSON.parse(
+      continued.dependencies.find((d: any) => d.kind === "read_file").result,
+    );
+    expect(totals).toMatchObject({
+      rows: 3,
+      groups: [
+        { key: "Фергана", sum: "15" },
+        { key: "Buxoro", sum: "12.1" },
+      ],
+    });
+    const done = await getRun();
+    expect(done.status).toBe("completed");
+    const receipt = (await inbox()).messages.find(
+      (m: any) =>
+        m.role === "employee" &&
+        m.attachments.some((f: any) => f.name === "report.md"),
+    );
+    const output = receipt.attachments[0];
+    expect((await api().get(output.href).expect(200)).body.toString()).toBe(
+      "Verified fixture output for Report verified totals",
+    );
+    expect(
+      (await inbox()).messages.find(
+        (m: any) => m.replyToId === accepted.messageId && m.kind === "question",
+      ).text,
+    ).toContain("Who will read it?");
+    await brief("Explain the attached report", {
+      mode: "chat",
+      replyToId: receipt.id,
+    });
+    await drain();
+    expect(
+      (captures.at(-1) as any).attachments.some(
+        (f: any) =>
+          f.id === output.id &&
+          f.passages[0].text.includes("Report verified totals"),
+      ),
+    ).toBe(true);
+    await api().delete(files[0].href).expect(200);
+    await api().get(files[0].href).expect(404);
+    await api().get(output.href).expect(404);
+    expect((await getRun()).status).toBe("stale");
+    expect(
+      (await inbox()).messages.find((m: any) => m.id === receipt.id),
+    ).toMatchObject({ text: "Source unavailable", attachments: [] });
+    plan = undefined;
+  });
+  it("handles files without captions, rejects invalid uploads and never delivers a result revoked during generation", async () => {
+    const upload = (body: object, bytes: Buffer, name = "notes.txt") =>
+      api()
+        .post(root + "/messages")
+        .field("input", JSON.stringify({ requestId: uuid(), ...body }))
+        .attach("files", bytes, name);
+    await upload({}, Buffer.from("Unexpected binary"), "photo.png").expect(400);
+    await upload({ mode: "status" }, Buffer.from("no")).expect(400);
+    await upload({ ownerId: peer }, Buffer.from("no")).expect(400);
+    await api()
+      .post(root + "/messages")
+      .send({ requestId: uuid() })
+      .expect(400);
+    const fileOnly = (await upload({}, Buffer.from("Summarize me")).expect(201))
+      .body;
+    await drain();
+    expect(captures.at(-1)).toMatchObject({
+      step: "chat",
+      attachments: [{ passages: [{ text: "Summarize me" }] }],
+    });
+    const request = (
+      await upload(
+        { text: "hold at provider", mode: "chat" },
+        Buffer.from("Confidential uniquely scoped file"),
+      ).expect(201)
+    ).body;
+    const ready = new Promise<void>((ok) => {
+      entered = ok;
+    });
+    const pending = worker.one();
+    try {
+      await ready;
+      const snapshot = (
+        await api().get(root + "/messages/" + request.messageId)
+      ).body;
+      expect(
+        snapshot.messages.find((m: any) => m.id === fileOnly.messageId)
+          .attachments,
+      ).toHaveLength(1);
+      await api()
+        .delete(
+          snapshot.messages.find((m: any) => m.id === request.messageId)
+            .attachments[0].href,
+        )
+        .expect(200);
+    } finally {
+      release?.();
+      release = undefined;
+    }
+    await pending;
+    const work = await db.employeeWork.findFirstOrThrow({
+      where: { runId: request.runId },
+    });
+    expect(work).toMatchObject({ state: "blocked", result: "SOURCE_CHANGED" });
+    await api()
+      .post(root + "/runs/" + request.runId + "/control")
+      .send({ action: "cancel", expectedRevision: 1 })
+      .expect(201);
+  });
+  it("proposes calendar work in the conversation, creates it only after review and never overlaps unresolved occurrences", async () => {
+    const text =
+      "Prepare our review on weekdays at 09:00 Asia/Tashkent for two runs";
+    const rule = {
+      brief: "Prepare a synthetic weekday review",
+      timezone: "Asia/Tashkent",
+      weekdays: [5, 4, 1, 2, 3],
+      localTime: "09:00",
+      remaining: 2,
+    };
+    route(text, "assign", undefined, { deliverables: ["schedule"] });
+    plan = {
+      steps: [{ ...fixtureStep("schedule", "weekdays"), target: rule }],
+    };
+    const job = await brief(text);
+    await drain();
+    const get = async () => (await api().get(root).expect(200)).body;
+    const proposal = await get();
+    const s = proposal.runs
+      .find((r: any) => r.id === job.runId)
+      .work.find((w: any) => w.kind === "schedule");
+    expect(s).toMatchObject({
+      state: "review",
+      schedule: { rule: { ...rule, weekdays: [1, 2, 3, 4, 5] } },
+    });
+    expect(s.schedule.first).toMatch(/T04:00:00.000Z$/);
+    expect(proposal.schedules).toEqual([]);
+    const accept = () =>
+      api()
+        .post(root + "/work/" + s.id + "/decisions")
+        .send({
+          decision: "approve",
+          expectedRevision: 1,
+          expectedFence: s.fence,
+        });
+    await accept().set("x-peer", "1").expect(404);
+    await accept().expect(201);
+    await accept().expect(409);
+    expect((await get()).schedules).toMatchObject([
+      { id: s.id, nextAt: s.schedule.first, remaining: 2 },
+    ]);
+    const count = captures.length;
+    const immediate = await brief("/schedules", { language: "uz" });
+    const direct = await db.employeeMessage.findFirstOrThrow({
+      where: { replyToId: immediate.messageId },
+    });
+    expect(direct.text).toContain("Rejalashtirilgan ishlar");
+    expect(direct.text).toContain("09:00");
+    expect(captures.length).toBe(count);
+    const query = "Which tasks are scheduled?";
+    route(query, "schedules");
+    const listing = await brief(query);
+    await drain();
+    expect(
+      (
+        await db.employeeMessage.findFirstOrThrow({
+          where: { replyToId: listing.messageId },
+        })
+      ).text,
+    ).toContain(rule.brief);
+    expect(captures.length).toBe(count + 1);
+    const forceDue = () =>
+      db.employeeSchedule.update({
+        where: { id: s.id },
+        data: { nextAt: new Date(Date.now() - 10000) },
+      });
+    await forceDue();
+    plan = { steps: [fixtureStep("question", "wait", [], "Which location?")] };
+    const replica = new EmployeeWorker(
+      db,
+      app.get(EmployeeModel),
+      app.get(SessionsService),
+    );
+    await Promise.all([worker.tick(), replica.tick()]);
+    await replica.onModuleDestroy();
+    await drain();
+    const first = (await get()).schedules.find((v: any) => v.id === s.id);
+    expect(first.remaining).toBe(1);
+    expect(first.lastRunId).toBeTruthy();
+    expect(first.nextAt).toMatch(/T04:00:00.000Z$/);
+    await forceDue();
+    await worker.tick();
+    expect((await get()).schedules[0].remaining).toBe(1);
+    await api()
+      .post(root + "/runs/" + first.lastRunId + "/control")
+      .send({ action: "cancel", expectedRevision: 1 })
+      .expect(201);
+    plan = { steps: [{ ...fixtureStep("schedule", "loop"), target: rule }] };
+    await worker.tick();
+    await drain();
+    const final = await db.employeeSchedule.findUniqueOrThrow({
+      where: { id: s.id },
+    });
+    expect(final).toMatchObject({ enabled: false, remaining: 0 });
+    expect(final.lastRunId).not.toBe(first.lastRunId);
+    expect(
+      await db.employeeWork.findFirst({ where: { runId: final.lastRunId! } }),
+    ).toMatchObject({ state: "blocked", result: "SCHEDULE_REQUIRES_OWNER" });
+    expect(await db.employeeSchedule.count()).toBe(1);
+    await api()
+      .post(root + "/runs/" + final.lastRunId + "/control")
+      .send({ action: "cancel", expectedRevision: 1 })
+      .expect(201);
+    const input = { ...rule, requestId: uuid() };
+    await api()
+      .post(root + "/schedules")
+      .send(input)
+      .expect(201);
+    await api()
+      .post(root + "/schedules")
+      .send({ ...input, weekdays: [1, 2, 3, 4, 5] })
+      .expect(201);
+    await api()
+      .post(root + "/schedules")
+      .send({ ...input, localTime: "10:00" })
+      .expect(409);
+    await api()
+      .post(root + "/schedules")
+      .send({ ...input, weekdays: [1, 1] })
+      .expect(400);
+    await api()
+      .delete(root + "/schedules/" + input.requestId)
+      .expect(200);
+    plan = undefined;
+  });
+  it("recalls deliberate preferences, deduplicates notes and corrects or forgets only the quoted version", async () => {
+    const start = captures.length;
+    const text = "/remember preference: Keep the first section short";
+    const first = await brief(text);
+    await brief(text);
+    const notes = async () =>
+      (
+        await api()
+          .get(root + "/memories")
+          .expect(200)
+      ).body.items;
+    const receipt = async (id: string) =>
+      (
+        await db.employeeMessage.findFirstOrThrow({
+          where: { replyToId: id, role: "employee" },
+        })
+      ).id;
+    const ref = await receipt(first.messageId);
+    expect(await notes()).toMatchObject([
+      {
+        category: "preference",
+        text: "Keep the first section short",
+        revision: 1,
+      },
+    ]);
+    const revised = await brief("/correct Use bullet lists for results", {
+      replyToId: ref,
+    });
+    expect(captures.length).toBe(start);
+    expect(await notes()).toMatchObject([
+      {
+        category: "preference",
+        text: "Use bullet lists for results",
+        revision: 2,
+      },
+    ]);
+    await api()
+      .post(root + "/messages")
+      .send({ requestId: uuid(), text: "/forget", replyToId: ref })
+      .expect(409);
+    await brief("Explain the figures", { mode: "chat" });
+    await drain();
+    expect(captures.at(-1)).toMatchObject({
+      memories: [
+        { category: "preference", text: "Use bullet lists for results" },
+      ],
+    });
+    const remove = {
+      requestId: uuid(),
+      replyToId: await receipt(revised.messageId),
+    };
+    const forgotten = await brief("/forget", remove);
+    expect(await brief("/forget", remove)).toEqual(forgotten);
+    expect(await notes()).toEqual([]);
+    expect(
+      await db.employeeMessage.count({
+        where: { text: { contains: "Use bullet lists for results" } },
+      }),
+    ).toBe(0);
+    await brief("/remember decision: Keep the customer price unchanged");
+    await brief("Mijoz narxi", { mode: "chat" });
+    await drain();
+    expect(captures.at(-1)).toMatchObject({
+      memories: [
+        { category: "decision", text: "Keep the customer price unchanged" },
+      ],
+    });
+    const [n] = await notes();
+    await api()
+      .delete(root + "/memories/" + n.id + "?expectedRevision=1")
+      .expect(200);
+  });
+  it("uses relevant previous owner decisions as dated examples and stops citing superseded answers", async () => {
+    const first = await workBrief("Juniper showroom brochure");
+    plan = { steps: [fixtureStep("question", "color", [], "Which color?")] };
+    await drain();
+    const q = await db.employeeWork.findFirstOrThrow({
+      where: { runId: first.runId, kind: "question" },
+    });
+    await api()
+      .post(root + "/work/" + q.id + "/decisions")
+      .send({
+        expectedRevision: 1,
+        expectedFence: q.fence,
+        decision: "answer",
+        answer: "Use deep violet.",
+      })
+      .expect(201);
+    plan = { answer: "Complete." };
+    await drain();
+    const recent = await brief("What did we choose for the Juniper showroom?", {
+      mode: "chat",
+    });
+    await drain();
+    expect(captures.at(-1)).toMatchObject({
+      pastDecisions: [
+        {
+          brief: "Juniper showroom brochure",
+          exchange: "Which color?\nUse deep violet.",
+        },
+      ],
+    });
+    await brief("What should we do in another project?", { mode: "chat" });
+    await drain();
+    expect(captures.at(-1)).not.toHaveProperty("pastDecisions");
+    await workBrief("Replace that brochure", {
+      reviseRunId: first.runId,
+      expectedRevision: 1,
+    });
+    await drain();
+    const view = (await api().get(root + "/messages/" + recent.messageId)).body;
+    expect(
+      view.messages.find((m: any) => m.replyToId === recent.messageId).text,
+    ).toBe("Source unavailable");
+    plan = undefined;
+  });
+  it("binds quoted choices and file answers to their own parallel questions without an interpretation call", async () => {
+    plan = {
+      steps: [
+        {
+          ...fixtureStep("question", "language", [], "Which language?"),
+          target: { options: [{ label: "English" }, { label: "Uzbek" }] },
+        },
+        fixtureStep("question", "source", [], "Please attach the sales file."),
+      ],
+    };
+    const job = await workBrief("Analyze the figures when ready");
+    await drain();
+    const list = await db.employeeMessage.findMany({
+      where: { replyToId: job.messageId, resultWork: { kind: "question" } },
+    });
+    expect(list).toHaveLength(2);
+    const a = list.find((m) => m.text.startsWith("Which language?"))!,
+      b = list.find((m) => m.id !== a.id)!;
+    const before = captures.length;
+    await api()
+      .post(root + "/messages")
+      .send({ requestId: uuid(), text: "4", replyToId: a.id })
+      .expect(400);
+    const dto = { replyToId: a.id, requestId: uuid() };
+    const first = await brief("2", dto);
+    expect(await brief("2", dto)).toEqual(first);
+    await api()
+      .post(root + "/messages")
+      .send({ requestId: uuid(), text: "1", replyToId: a.id })
+      .expect(409);
+    await drain();
+    expect(captures.length).toBe(before);
+    await api()
+      .post(root + "/messages")
+      .field("input", JSON.stringify({ replyToId: b.id, requestId: uuid() }))
+      .attach("files", Buffer.from("units\n24"), "sales.csv")
+      .expect(201);
+    plan = { answer: "Finished." };
+    await drain();
+    expect(captures.length).toBe(before + 1);
+    expect(captures.at(-1)).toMatchObject({
+      step: "plan",
+      attachments: [{ name: "sales.csv" }],
+      dependencies: expect.arrayContaining([
+        expect.objectContaining({ key: "language", result: "Uzbek" }),
+        expect.objectContaining({
+          key: "source",
+          result: "I attached the requested files.",
+        }),
+      ]),
+    });
+    const prompt = "Create the Elm summary";
+    route(prompt, "assign", undefined, {
+      question: "Which tone?",
+      options: [{ label: "Formal" }, { label: "Conversational" }],
+    });
+    const routedJob = await brief(prompt);
+    await drain();
+    const q = await db.employeeMessage.findFirstOrThrow({
+      where: { replyToId: routedJob.messageId },
+    });
+    expect(q.text).toContain("2. Conversational");
+    await brief("/answer Very casual", { replyToId: q.id });
+    await drain();
+    expect(captures.at(-1)).toMatchObject({
+      step: "plan",
+      dependencies: [{ result: "Very casual" }],
+    });
+    plan = undefined;
+  });
+  it("streams multipart through the authenticated browser proxy and recovers on a text-only provider", async () => {
+    const authorize = jest.fn(async (req: any, write: boolean) => {
+      if (
+        req.headers.cookie !== "fixture=client" ||
+        (write && req.headers["x-csrf-token"] !== "synthetic")
+      )
+        throw new UnauthorizedException();
+      return { accessToken: "fixture", deadline: Date.now() + 60000 };
+    });
+    const module = await Test.createTestingModule({
+      controllers: [EmployeesController, BrowserSessionController],
+      providers: [
+        { provide: BrowserSessionService, useValue: { authorize } },
+        { provide: EmployeesService, useValue: app.get(EmployeesService) },
+        PermissionsGuard,
+      ],
+    })
+      .overrideGuard(JwtAuthGuard)
+      .useValue({
+        canActivate(ctx: any) {
+          const req = ctx.switchToHttp().getRequest();
+          req.user = {
+            workspaceId,
+            id: owner,
+            permissions: grants,
+            type: "access",
+          };
+          return req.headers.authorization === "Bearer fixture";
+        },
+      })
+      .compile();
+    const proxy = module.createNestApplication();
+    proxy.setGlobalPrefix("api/v1");
+    proxy.useGlobalPipes(
+      new ValidationPipe({
+        transform: true,
+        whitelist: true,
+        forbidNonWhitelisted: true,
+      }),
+    );
+    await proxy.listen(0, "127.0.0.1");
+    try {
+      const base = (await proxy.getUrl()) + "/api/v1/browser/api";
+      const sharp = sharpModule as unknown as typeof sharpModule.default;
+      const pixels = await sharp({
+        create: { width: 24, height: 16, channels: 3, background: "orange" },
+      })
+        .png()
+        .toBuffer();
+      const form = new FormData();
+      form.append(
+        "input",
+        JSON.stringify({
+          requestId: uuid(),
+          text: "Explain what is visible",
+          mode: "chat",
+        }),
+      );
+      form.append("files", new Blob([pixels]), "макет.png");
+      form.append("files", new Blob(["Report excerpt"]), "copy.txt");
+      const headers = { cookie: "fixture=client", "X-CSRF-Token": "synthetic" };
+      const send = await fetch(base + root + "/messages", {
+        method: "POST",
+        headers,
+        body: form,
+      });
+      expect(send.status).toBe(201);
+      const receipt = (await send.json()) as {
+        messageId: string;
+        runId: string;
+      };
+      await drain();
+      const attempts = await db.employeeWork.findFirstOrThrow({
+        where: { runId: receipt.runId },
+      });
+      expect(attempts).toMatchObject({ attempts: 2, state: "done" });
+      expect(captures.at(-1)).toMatchObject({
+        attachments: [
+          { name: "макет.png", visual: false, unavailable: expect.any(String) },
+          { passages: [{ text: "Report excerpt" }] },
+        ],
+      });
+      const snapshot = await fetch(
+        base + root + "/messages/" + receipt.messageId,
+        { headers },
+      );
+      const view = (await snapshot.json()) as any;
+      const upload = view.messages.find((m: any) => m.id === receipt.messageId);
+      const path = base + upload.attachments[0].href;
+      expect((await fetch(path)).status).toBe(401);
+      const file = await fetch(path, { headers });
+      expect(file.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(file.headers.get("cache-control")).toBe("no-store");
+      expect(file.headers.get("content-disposition")).toContain(
+        encodeURIComponent("макет.png"),
+      );
+      expect(Buffer.from(await file.arrayBuffer())).toEqual(pixels);
+      expect(
+        (
+          await fetch(path, {
+            headers: { "Content-Type": "application/json", ...headers },
+            method: "DELETE",
+          })
+        ).status,
+      ).toBe(200);
+      expect((await fetch(path, { headers })).status).toBe(404);
+    } finally {
+      await proxy.close();
+    }
+  });
+  it("rejects oversized, empty and excessive uploads before creating an intake", async () => {
+    const requestId = uuid();
+    const upload = () =>
+      api()
+        .post(root + "/messages")
+        .field("input", JSON.stringify({ requestId, text: "Bounded upload" }));
+    await upload()
+      .attach("files", Buffer.alloc(12 * 1024 * 1024 + 1, 65), "large.txt")
+      .expect(413);
+    await upload().attach("files", Buffer.alloc(0), "empty.txt").expect(400);
+    const seven = upload();
+    for (let i = 0; i < 7; i++)
+      seven.attach("files", Buffer.from("no"), "a.txt");
+    await seven.expect(400);
+    const large = Buffer.alloc(9 * 1024 * 1024, 65);
+    await upload()
+      .attach("files", large, "a.txt")
+      .attach("files", large, "b.txt")
+      .attach("files", large, "c.txt")
+      .expect(413);
+    expect(
+      await db.employeeMessage.count({
+        where: { requestKey: { endsWith: ":" + requestId } },
+      }),
+    ).toBe(0);
+  });
   it("reviews the precise task independently, records reasons and puts uncertain or unavailable reviews in front of the sponsor", async () => {
     const current = (await api().get(root)).body.employee;
     await api()
@@ -2375,6 +3058,25 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         }),
       ),
     );
+    const submission = (
+      await api()
+        .post(root + "/messages")
+        .field(
+          "input",
+          JSON.stringify({
+            requestId: uuid(),
+            mode: "work",
+            text: "Coordinate both managed reviews.",
+          }),
+        )
+        .attach("files", Buffer.from("Selected document"), "criteria.txt")
+        .attach("files", Buffer.from("Private owner material"), "private.txt")
+        .expect(201)
+    ).body;
+    const [selected, unselected] = await db.employeeAttachment.findMany({
+      where: { messageId: submission.messageId },
+      orderBy: { position: "asc" },
+    });
     plan = {
       steps: jobs.map((j, i) => ({
         ...fixtureStep(
@@ -2383,7 +3085,12 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           [],
           "Inspect the synthetic acceptance criteria.",
         ),
-        target: { jobId: j.id, taskId: task.id, inputRevisionIds: [] },
+        target: {
+          jobId: j.id,
+          taskId: task.id,
+          inputRevisionIds: [],
+          ...(i === 0 ? { attachmentIds: [selected!.id] } : {}),
+        },
       })),
     };
     const launchErrors: string[] = [];
@@ -2399,12 +3106,18 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           throw err;
         }
       });
-    const submission = await workBrief("Coordinate both managed reviews.");
     await drain();
     const steps = await db.employeeWork.findMany({
       where: { runId: submission.runId, kind: "session" },
     });
     expect(steps).toHaveLength(2);
+    expect(steps.find((s) => s.key === "review0")?.result).toContain(
+      "criteria.txt",
+    );
+    expect(steps.find((s) => s.key === "review0")?.result).not.toContain(
+      "private.txt",
+    );
+    expect(starts).toHaveLength(0);
     for (const w of steps)
       await api()
         .post(root + "/work/" + w.id + "/decisions")
@@ -2438,6 +3151,25 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       ["COMPLETED", null],
     ]);
     expect(starts).toHaveLength(2);
+    const assigned = starts.filter((s) => s.prompt.includes(selected!.id));
+    expect(assigned).toHaveLength(1);
+    for (const start of starts) {
+      const { inputs } = workspacePaths(start.managedWorkspaceId!);
+      expect(start.prompt).not.toContain(unselected!.id);
+      expect(await readdir(inputs)).toEqual(
+        start === assigned[0] ? [selected!.id] : [],
+      );
+    }
+    expect(
+      await readFile(
+        join(
+          workspacePaths(assigned[0]!.managedWorkspaceId!).inputs,
+          selected!.id,
+          "attachment.txt",
+        ),
+        "utf8",
+      ),
+    ).toBe("Selected document");
     expect(
       starts.every(
         (s) =>
@@ -2475,6 +3207,128 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         })
       ).status,
     ).toBe("completed");
+  });
+  it("attaches an existing library revision without copying its original and revokes derived evidence when access changes", async () => {
+    const role = await db.role.findFirstOrThrow({
+      where: { workspaceId, key: "employee-test" },
+    });
+    const grant = { roleId: role.id, permissionKey: "projects.files.read" };
+    const entry = await db.libraryEntry.create({
+      data: {
+        projectId: p,
+        kind: "file",
+        name: "catalog.csv",
+        nameKey: "catalog.csv",
+        ownerId: owner,
+        parentId: p,
+        ancestors: [p],
+      },
+    });
+    const bytes = Buffer.from("sku,quantity\nSKU-ABC,45");
+    const sha256 = require("node:crypto")
+      .createHash("sha256")
+      .update(bytes)
+      .digest("hex");
+    const revision = await db.libraryRevision.create({
+      data: {
+        id: uuid(),
+        projectId: p,
+        entryId: entry.id,
+        requestedName: entry.name,
+        authorId: owner,
+        sha256,
+        size: bytes.length,
+        objectKey: "fixture/" + uuid(),
+      },
+    });
+    const reader = jest
+      .spyOn(app.get(LibraryStorage), "verified")
+      .mockResolvedValue(bytes);
+    try {
+      await api()
+        .post(root + "/messages")
+        .send({
+          requestId: uuid(),
+          text: "Invalid",
+          inputRevisionIds: [uuid()],
+        })
+        .expect(404);
+      expect(reader).not.toHaveBeenCalled();
+      const receipt = await brief("How many are in the catalog?", {
+        mode: "chat",
+        inputRevisionIds: [revision.id],
+      });
+      expect(reader).toHaveBeenCalledWith(
+        revision.objectKey,
+        sha256,
+        bytes.length,
+      );
+      const file = await db.employeeAttachment.findFirstOrThrow({
+        where: { messageId: receipt.messageId },
+      });
+      expect(file).toMatchObject({
+        libraryRevisionId: revision.id,
+        bytes: null,
+      });
+      await drain();
+      expect(captures.at(-1)).toMatchObject({
+        attachments: [
+          {
+            libraryRevisionId: revision.id,
+            passages: [{ text: bytes.toString() }],
+          },
+        ],
+      });
+      async function exchange() {
+        const view = (
+          await api()
+            .get(root + "/messages/" + receipt.messageId)
+            .expect(200)
+        ).body;
+        return {
+          source: view.messages.find((m: any) => m.id === receipt.messageId),
+          result: view.messages.find(
+            (m: any) => m.replyToId === receipt.messageId,
+          ),
+        };
+      }
+      expect((await exchange()).source.attachments[0].href).toContain(
+        "/library/revisions/" + revision.id + "/download",
+      );
+      await db.rolePermission.deleteMany({ where: grant });
+      expect(await exchange()).toMatchObject({
+        source: { attachments: [] },
+        result: { text: "Source unavailable" },
+      });
+      await api()
+        .post(root + "/messages")
+        .send({
+          requestId: uuid(),
+          text: "Invalid",
+          inputRevisionIds: [revision.id],
+        })
+        .expect(403);
+      await db.rolePermission.create({ data: grant });
+      expect((await exchange()).source.attachments).toHaveLength(1);
+      await db.libraryEntry.update({
+        where: { id: entry.id },
+        data: { trashDepth: 1, trashedAt: new Date() },
+      });
+      expect(await exchange()).toMatchObject({
+        source: { attachments: [] },
+        result: { text: "Source unavailable" },
+      });
+    } finally {
+      reader.mockRestore();
+      if (!(await db.rolePermission.count({ where: grant })))
+        await db.rolePermission.create({ data: grant });
+      await db.libraryEntry.delete({ where: { id: entry.id } });
+    }
+    expect(
+      await db.employeeAttachment.count({
+        where: { libraryRevisionId: revision.id },
+      }),
+    ).toBe(0);
   });
   it("disambiguates files by path and rechecks file access after embedding", async () => {
     const role = await db.role.findFirstOrThrow({
@@ -4024,10 +4878,14 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     });
     const gateway = process.env.PROBOXAI_EMPLOYEE_MODEL_URL!;
     process.env.PROBOXAI_EMPLOYEE_MODEL_URL = "http://invalid.example";
+    const occurrence = {
+      role: "schedule",
+      requestKey: { contains: ":schedule:" + dto.requestId + ":" },
+    };
     try {
       await worker.tick();
       const run = await db.employeeRun.findFirstOrThrow({
-        where: { message: { role: "schedule" } },
+        where: { message: occurrence },
         include: { work: true },
       });
       expect(run).toMatchObject({
@@ -4040,9 +4898,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         data: { nextAt: new Date(Date.now() - 2000) },
       });
       await worker.tick();
-      expect(
-        await db.employeeMessage.count({ where: { role: "schedule" } }),
-      ).toBe(1);
+      expect(await db.employeeMessage.count({ where: occurrence })).toBe(1);
       await db.employeeWork.update({
         where: { id: run.work[0]!.id },
         data: { dueAt: new Date(0) },
@@ -4063,9 +4919,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       ).tick(),
     ]);
     await drain();
-    expect(
-      await db.employeeMessage.count({ where: { role: "schedule" } }),
-    ).toBe(2);
+    expect(await db.employeeMessage.count({ where: occurrence })).toBe(2);
     await api()
       .delete(root + "/schedules/" + dto.requestId)
       .expect(200);

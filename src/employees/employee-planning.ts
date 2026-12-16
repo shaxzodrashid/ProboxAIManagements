@@ -1,7 +1,21 @@
 import type { EmployeeWork, Prisma, ProjectEmployee } from "@prisma/client";
-import type { PlanStep, Plan } from "./employee-contract";
+import {
+  delegatedStep,
+  type PlanStep,
+  type Plan,
+  fingerprint,
+} from "./employee-contract";
 import type { Output } from "./employee-routing";
 import { refsJson, type SourceRef } from "./employee-search";
+import { readTarget } from "./employee-documents";
+
+function sameRead(a: unknown, b: unknown) {
+  const canonical = (target: unknown) => {
+    const t = readTarget(target);
+    return fingerprint([t.attachmentId, t.offset ?? 0, t.column, t.groupBy]);
+  };
+  return canonical(a) === canonical(b);
+}
 
 export function requiredOutputs(work: EmployeeWork): Output[] {
   const values = (work.target as { deliverables?: Output[] } | null)
@@ -9,7 +23,13 @@ export function requiredOutputs(work: EmployeeWork): Output[] {
   return Array.isArray(values) ? values : [];
 }
 function satisfies(step: PlanStep, kind: Output) {
-  if (kind === "task" || kind === "draft") return step.kind === kind;
+  if (
+    kind === "task" ||
+    kind === "draft" ||
+    kind === "document" ||
+    kind === "schedule"
+  )
+    return step.kind === kind;
   if (step.kind !== "session") return false;
   const plugin =
     step.target && "plugin" in step.target ? step.target.plugin : undefined;
@@ -21,7 +41,9 @@ export function missingOutputs(plan: Plan, required: Output[]) {
   if (!("steps" in plan)) return required;
   if (
     plan.resume ||
-    plan.steps.every((s) => ["question", "search", "browser"].includes(s.kind))
+    plan.steps.every((s) =>
+      ["question", "search", "browser", "read_file"].includes(s.kind),
+    )
   )
     return [];
   return required.filter(
@@ -36,16 +58,21 @@ export function planningRows(
   e: ProjectEmployee,
   plan: Extract<Plan, { steps: PlanStep[] }>,
   refs: SourceRef[],
-  earlier: Pick<EmployeeWork, "key" | "instruction" | "kind">[],
+  earlier: (Pick<EmployeeWork, "key" | "instruction" | "kind"> & {
+    target?: unknown;
+  })[],
 ) {
   const required = requiredOutputs(step);
   const gatherOnly = plan.steps.every((s) =>
-    ["search", "browser", "question"].includes(s.kind),
+    ["search", "browser", "question", "read_file"].includes(s.kind),
   );
   const resume =
     plan.resume ||
     (gatherOnly &&
-      (required.length > 0 || plan.steps.some((s) => s.kind === "question")));
+      (required.length > 0 ||
+        plan.steps.some(
+          (s) => s.kind === "question" || s.kind === "read_file",
+        )));
   const occupied = new Set(earlier.map((p) => p.key));
   const map = new Map<string, string>();
   const rows: Prisma.EmployeeWorkCreateManyInput[] = [];
@@ -60,7 +87,7 @@ export function planningRows(
         ...p.dependencies.map((k) => map.get(k)!),
       ]),
     ];
-    const denied = p.kind !== "question" && !e.capabilities.includes(p.kind);
+    const denied = !delegatedStep(p.kind, e.capabilities);
     rows.push({
       runId: step.runId,
       ...p,
@@ -77,7 +104,11 @@ export function planningRows(
     if (
       plan.steps.every((p) =>
         earlier.some(
-          (w) => w.kind === p.kind && w.instruction === p.instruction,
+          (w) =>
+            w.kind === p.kind &&
+            (p.kind === "read_file"
+              ? sameRead(w.target, p.target)
+              : w.instruction === p.instruction),
         ),
       )
     )
@@ -101,7 +132,9 @@ export function planningRows(
       sinks.length === 1 &&
       sinks[0]!.kind === "analysis" &&
       plan.steps.every((p) =>
-        ["analysis", "search", "browser", "question"].includes(p.kind),
+        ["analysis", "search", "browser", "question", "read_file"].includes(
+          p.kind,
+        ),
       );
     if (
       !finalWriter &&

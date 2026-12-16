@@ -11,6 +11,8 @@ import {
   Put,
   Query,
   StreamableFile,
+  UploadedFiles,
+  UseInterceptors,
   UseGuards,
 } from "@nestjs/common";
 import {
@@ -18,8 +20,17 @@ import {
   ApiOkResponse,
   ApiCreatedResponse,
   ApiQuery,
+  ApiBody,
+  ApiConsumes,
+  ApiExtraModels,
+  getSchemaPath,
 } from "@nestjs/swagger";
 import { fingerprint } from "./employee-contract";
+import type { IncomingAttachment } from "../sessions/session-attachments";
+import {
+  EmployeeAttachmentInterceptor,
+  attachmentLimits,
+} from "./employee-attachments";
 import {
   conditionalInboxResponse,
   settingsResponse,
@@ -108,13 +119,91 @@ export class EmployeesController {
     return this.service.settings(a, p.toLowerCase(), b);
   }
   @ApiCreatedResponse({ schema: acceptanceResponse })
+  @ApiConsumes("application/json", "multipart/form-data")
+  @ApiExtraModels(EmployeeMessageDto)
+  @ApiBody({
+    schema: {
+      oneOf: [
+        { $ref: getSchemaPath(EmployeeMessageDto) },
+        {
+          type: "object",
+          required: ["input", "files"],
+          properties: {
+            input: {
+              type: "string",
+              description:
+                "JSON-encoded EmployeeMessageDto. Text can be omitted with files.",
+            },
+            files: {
+              type: "array",
+              minItems: 1,
+              maxItems: attachmentLimits.count,
+              items: { type: "string", format: "binary" },
+              description:
+                "Repeat files for each attachment. 12 MiB per file, 24 MiB total.",
+            },
+          },
+        },
+      ],
+    },
+  })
+  @UseInterceptors(EmployeeAttachmentInterceptor)
   @Post("messages")
   message(
     @CurrentUser() a: AuthenticatedUser,
     @Param("projectId", uuid) p: string,
     @Body() b: EmployeeMessageDto,
+    @UploadedFiles() files?: IncomingAttachment[],
   ) {
-    return this.service.message(a, p.toLowerCase(), b);
+    return this.service.message(a, p.toLowerCase(), b, files);
+  }
+  @Get("attachments/:id")
+  @Header("Cache-Control", "private, no-store")
+  @Header("X-Content-Type-Options", "nosniff")
+  @ApiOkResponse({
+    content: {
+      "application/octet-stream": {
+        schema: { type: "string", format: "binary" },
+      },
+    },
+  })
+  async download(
+    @CurrentUser() a: AuthenticatedUser,
+    @Param("projectId", uuid) p: string,
+    @Param("id", uuid) id: string,
+  ) {
+    const file = await this.service.download(
+      a,
+      p.toLowerCase(),
+      id.toLowerCase(),
+    );
+    return new StreamableFile(file.bytes, {
+      type: "application/octet-stream",
+      length: file.bytes.length,
+      disposition:
+        "attachment; filename*=UTF-8''" +
+        encodeURIComponent(file.name).replace(
+          /['()*]/g,
+          (c) => "%" + c.charCodeAt(0).toString(16),
+        ),
+    });
+  }
+  @Delete("attachments/:id")
+  @ApiOkResponse({
+    schema: {
+      type: "object",
+      properties: {
+        id: { type: "string", format: "uuid" },
+        removed: { type: "boolean" },
+      },
+    },
+  })
+  removeFile(
+    @CurrentUser() a: AuthenticatedUser,
+    @Param("projectId", uuid) p: string,
+    @Param("id", uuid) id: string,
+  ) {
+    return this.service.removeFile(a, p.toLowerCase(), id.toLowerCase());
   }
   @Get("messages/:id")
   @ApiQuery(versionQuery)

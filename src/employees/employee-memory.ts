@@ -2,10 +2,12 @@ import { BadRequestException, ConflictException } from "@nestjs/common";
 import { EmployeeMemory, Prisma, ProjectEmployee } from "@prisma/client";
 import { historyText } from "../sessions/session-history";
 import { Tx, unavailable } from "./employee-access";
-import { EmployeeMemoryDto } from "./employee.dto";
-import { keywordsOf } from "./employee-terms";
+import type { EmployeeMemoryDto } from "./employee.dto";
+import { randomUUID } from "node:crypto";
+import { keywordsOf, synonymsFor } from "./employee-terms";
 import { dropVectors } from "./employee-vector-scan";
 import { fingerprint } from "./employee-contract";
+import { priorAnswers, type SourceRow } from "./employee-sources";
 
 export function memoryVersion(
   m: Pick<EmployeeMemory, "revision" | "updatedAt" | "title" | "text">,
@@ -25,17 +27,101 @@ export function noteCommand(text: string) {
     /^(?:\/remember\s+|(?:please\s+)?remember(?:\s+that\s+|\s*:\s*)|(?:eslab qol(?:ing)?|yodda saqla(?:ng)?|запомни(?:те)?)\s*[:،,]\s*)([\s\S]+)$/iu.exec(
       text.trim(),
     );
-  const body = match?.[1]?.trim();
+  const raw = match?.[1]?.trim();
+  const typed =
+    raw && /^(preference|decision|procedure|fact)\s*:\s*([\s\S]+)$/iu.exec(raw);
+  const body = typed ? typed[2]!.trim() : raw;
   if (!body || body.endsWith("?")) return null;
   if (body.length > 2000) throw new BadRequestException("Memory is too long");
   const title = Array.from(body.split("\n")[0]!).slice(0, 90).join("");
   return {
     title,
     text: body,
-    category: "fact" as const,
+    category: (typed
+      ? typed[1]!.toLowerCase()
+      : "fact") as EmployeeMemoryDto["category"],
     pinned: false,
     expectedRevision: 0,
   };
+}
+
+// A reply can revise only the exact memory receipt currently in view.
+// Neither a quoted chat answer that happens to cite a memory, nor an old
+// receipt for a corrected note can authorize a change.
+export async function memoryIntent(
+  tx: Tx,
+  e: ProjectEmployee,
+  text: string,
+  replyToId?: string,
+) {
+  if (!replyToId) {
+    const note = noteCommand(text);
+    return note ? { action: "save" as const, note } : null;
+  }
+  const edit = /^\/correct\s+([\s\S]+)$/iu.exec(text);
+  if (!edit && !/^\/forget$/iu.test(text)) return null;
+  const receipt = await tx.employeeMessage.findFirst({
+    where: {
+      id: replyToId,
+      role: "employee",
+      topic: { employeeId: e.id },
+      resultWork: { kind: "memory" },
+    },
+    select: { resultWork: { select: { sourceRefs: true } } },
+  });
+  const refs = receipt?.resultWork?.sourceRefs as
+    { type: string; id: string; version: string }[] | undefined;
+  const ref = refs?.[0];
+  if (ref?.type !== "memory")
+    throw new BadRequestException("Reply to the saved memory receipt");
+  const old = await tx.employeeMemory.findFirst({
+    where: { id: ref.id, employeeId: e.id },
+  });
+  if (!old || ref.version !== memoryVersion(old))
+    throw new ConflictException("Memory changed");
+  if (!edit) return { action: "forget" as const, old };
+  const body = edit[1]!.trim();
+  if (!body || body.length > 2000)
+    throw new BadRequestException("Use a correction of 1 to 2000 characters");
+  return {
+    action: "correct" as const,
+    old,
+    note: {
+      title: Array.from(body.split("\n")[0]!).slice(0, 90).join(""),
+      text: body,
+      category: old.category as EmployeeMemoryDto["category"],
+      pinned: old.pinned,
+      expectedRevision: old.revision,
+    },
+  };
+}
+export async function applyMemoryIntent(
+  tx: Tx,
+  e: ProjectEmployee,
+  intent: NonNullable<Awaited<ReturnType<typeof memoryIntent>>>,
+  sourceMessageId: string,
+) {
+  if (intent.action === "forget") {
+    await forgetMemory(tx, e, intent.old.id, intent.old.revision);
+    return null;
+  }
+  if (intent.action === "save") {
+    const previous = await tx.employeeMemory.findFirst({
+      where: {
+        employeeId: e.id,
+        text: intent.note.text,
+        category: intent.note.category,
+      },
+      orderBy: [{ pinned: "desc" }, { updatedAt: "desc" }],
+    });
+    if (previous) return previous;
+  }
+  return saveMemory(
+    tx,
+    e,
+    intent.action === "correct" ? intent.old.id : randomUUID(),
+    { ...intent.note, sourceMessageId },
+  );
 }
 
 const select = {
@@ -157,6 +243,39 @@ function clearMemoryIndex(tx: Tx, e: ProjectEmployee, id: string) {
     where: { employeeId: e.id, type: "memory", sourceId: id },
   });
 }
+
+export async function recallAnswers(
+  tx: Tx,
+  e: ProjectEmployee,
+  brief: string,
+  before: Date,
+) {
+  const terms = keywordsOf(brief)
+    .filter((t) => t.length >= 3)
+    .slice(0, 12);
+  if (!e.capabilities.includes("search") || terms.length < 2) return [];
+  const rows = await tx.$queryRaw<SourceRow[]>(Prisma.sql`
+    SELECT a.* FROM (${priorAnswers(e.id, e.ownerId)}) a
+    CROSS JOIN LATERAL (
+      SELECT count(*) AS matches FROM unnest(${terms}::text[]) AS terms(term)
+      WHERE strpos(employee_lexical_key(a.title),term)>0
+    ) rank
+    WHERE a.at<${before} AND rank.matches>=2
+    ORDER BY rank.matches DESC,a.at DESC,a.id LIMIT 3`);
+  return rows
+    .filter(
+      (r) => historyText(r.title) === r.title && historyText(r.body) === r.body,
+    )
+    .map((r) => ({
+      type: "experience",
+      id: r.id,
+      version: r.revision,
+      at: r.at.toISOString(),
+      brief: r.title.slice(0, 400),
+      exchange: r.body.slice(0, 1200),
+      href: "/projects/" + e.projectId + "/employee?message=" + r.parent,
+    }));
+}
 export async function forgetMemory(
   tx: Tx,
   e: ProjectEmployee,
@@ -184,6 +303,7 @@ export async function recallMemories(
   const terms = keywordsOf(brief)
     .filter((t) => t.length >= 3)
     .slice(0, 12);
+  const related = synonymsFor(terms).filter((t) => !terms.includes(t));
   const rows = await tx.$queryRaw<
     Pick<
       EmployeeMemory,
@@ -196,11 +316,11 @@ export async function recallMemories(
     )
     SELECT id,title,text,pinned,category,revision,"updatedAt" FROM notes
     CROSS JOIN LATERAL (
-      SELECT sum(CASE WHEN strpos(heading,term)>0 THEN 4 WHEN strpos(body,term)>0 THEN 1 ELSE 0 END) AS score
-      FROM unnest(${terms}::text[]) AS word(term)
+      SELECT sum(weight * CASE WHEN strpos(heading,term)>0 THEN 4 WHEN strpos(body,term)>0 THEN 1 ELSE 0 END) AS score
+      FROM (SELECT unnest(${terms}::text[]) AS term, 4 AS weight UNION ALL SELECT unnest(${related}::text[]),1) AS words
     ) ranks
-    WHERE pinned OR score>0
-    ORDER BY pinned DESC,score DESC,"updatedAt" DESC,id LIMIT 12`);
+    WHERE pinned OR score>0 OR category='preference'
+    ORDER BY pinned DESC,score DESC NULLS LAST,"updatedAt" DESC,id LIMIT 12`);
   return [
     ...rows.filter((r) => r.pinned),
     ...rows.filter((r) => !r.pinned).slice(0, 4),

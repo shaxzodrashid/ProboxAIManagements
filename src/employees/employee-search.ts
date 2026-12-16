@@ -16,7 +16,12 @@ import {
   validatedRows,
   SourceRow,
 } from "./employee-sources";
-import { featureAlias, lexicalKey, keywordsOf } from "./employee-terms";
+import {
+  featureAlias,
+  lexicalKey,
+  keywordsOf,
+  synonymsFor,
+} from "./employee-terms";
 import { nearest, withHash, passage } from "./employee-index";
 import { encode, searchMode } from "./employee-encoder";
 
@@ -35,14 +40,6 @@ export interface SearchHit extends SourceRef {
   topicId?: string;
   location?: string;
 }
-const vocabulary = [
-  ["price", "pricing", "narx", "narxi", "narxlar", "цена", "цены", "стоимость"],
-  ["quote", "quotes", "quotation", "taklif", "kotirovka", "смета", "сметы"],
-  ["customer", "client", "mijoz", "клиент"],
-  ["approved", "confirmed", "tasdiqlangan", "утвержден", "подтвержден"],
-  ["decision", "decide", "decided", "qaror", "решение", "решили"],
-  ["partner", "hamkor", "партнер", "партнёр"],
-];
 
 const logger = new Logger("EmployeeSearch");
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -128,9 +125,7 @@ export function lookup(input: EmployeeSearchDto, e: ProjectEmployee) {
     );
   if (sessionId) constrain(["turn", "response"]);
   const words = keywordsOf(q).slice(0, 16);
-  const synonyms = vocabulary
-    .filter((row) => row.some((w) => words.includes(w)))
-    .flat();
+  const synonyms = synonymsFor(words);
   const terms = [
     ...new Set([q, ...(alias ? [alias] : []), ...words, ...synonyms]),
   ].filter(Boolean);

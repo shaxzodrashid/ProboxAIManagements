@@ -11,6 +11,7 @@ export function sessionAttachmentRoute(method: string, path: string) {
     (path === "sessions" ||
       path === "sessions/creations" ||
       turnUpload.test(path) ||
+      new RegExp(`^projects/${uuid}/employee/messages$`, "i").test(path) ||
       projectUpload.test(path) ||
       new RegExp(
         "^projects/" + uuid + "/library/intents/" + uuid + "/bytes$",

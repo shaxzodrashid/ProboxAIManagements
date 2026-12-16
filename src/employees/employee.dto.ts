@@ -114,6 +114,18 @@ export class EmployeeSettingsDto {
 }
 export class EmployeeMessageDto {
   @ValidateIf((_o, v) => v !== undefined)
+  @IsArray()
+  @ArrayMaxSize(6)
+  @ArrayUnique()
+  @IsUUID("4", { each: true })
+  @ApiPropertyOptional({
+    type: [String],
+    maxItems: 6,
+    description:
+      "Existing Project Files revision UUIDs. The file count and byte limits include these selections.",
+  })
+  inputRevisionIds?: string[];
+  @ValidateIf((_o, v) => v !== undefined)
   @IsIn(["work", "chat", "status"])
   @ApiPropertyOptional({
     enum: ["work", "chat", "status"],
@@ -137,10 +149,15 @@ export class EmployeeMessageDto {
   @IsUUID("4")
   @ApiProperty({ format: "uuid", description: "Stable UUIDv4 for this intent" })
   requestId!: string;
+  @ValidateIf((_o, v) => v !== undefined)
   @IsString()
-  @Length(1, 8000)
-  @Matches(/\S/)
-  @ApiProperty({ minLength: 1, maxLength: 8000 })
+  @Length(0, 8000)
+  @ApiProperty({
+    minLength: 1,
+    maxLength: 8000,
+    description:
+      "Required for JSON. A multipart input with files may omit text.",
+  })
   text!: string;
   @ValidateIf((_o, v) => v !== undefined)
   @IsUUID("4")
@@ -215,6 +232,17 @@ export class EmployeeDecisionDto {
   @Length(1, 3000)
   @ApiPropertyOptional({ minLength: 1, maxLength: 3000 })
   answer?: string;
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsInt()
+  @Min(1)
+  @Max(5)
+  @ApiPropertyOptional({
+    minimum: 1,
+    maximum: 5,
+    description:
+      "One-based index of the displayed option. Supply instead of answer.",
+  })
+  option?: number;
 }
 export class EmployeeRunControlDto {
   @IsInt() @Min(1) @ApiProperty({ minimum: 1 }) expectedRevision!: number;
@@ -293,7 +321,49 @@ export class EmployeeScheduleDto {
   @Matches(/\S/)
   @ApiProperty({ minLength: 1, maxLength: 8000 })
   brief!: string;
-  @IsDateString() @ApiProperty({ format: "date-time" }) nextAt!: string;
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsDateString()
+  @ApiPropertyOptional({
+    format: "date-time",
+    description:
+      "Absolute start for one-time or fixed-interval schedules. Omit for weekday schedules.",
+  })
+  nextAt?: string;
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsArray()
+  @ArrayUnique()
+  @ArrayMaxSize(7)
+  @IsInt({ each: true })
+  @Min(1, { each: true })
+  @Max(7, { each: true })
+  @ApiPropertyOptional({
+    type: [Number],
+    example: [1, 2, 3, 4, 5],
+    description:
+      "ISO weekdays from 1 (Monday) to 7 (Sunday). Requires localTime.",
+  })
+  weekdays?: number[];
+  @ValidateIf((_o, v) => v !== undefined)
+  @Matches(/^([01]\d|2[0-3]):[0-5]\d$/)
+  @ApiPropertyOptional({ example: "09:00" })
+  localTime?: string;
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsDateString()
+  @ApiPropertyOptional({
+    format: "date-time",
+    description: "Inclusive absolute end of the schedule.",
+  })
+  until?: string;
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsInt()
+  @Min(1)
+  @Max(10000)
+  @ApiPropertyOptional({
+    minimum: 1,
+    maximum: 10000,
+    description: "Maximum number of actual runs.",
+  })
+  remaining?: number;
   @IsOptional()
   @IsInt()
   @Min(1)

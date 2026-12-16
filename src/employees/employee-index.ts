@@ -12,7 +12,8 @@ export function withHash(rows: Prisma.Sql) {
     WHERE (length(trim(d.title))>0 OR length(trim(d.body))>0)`;
 }
 export const identity = Prisma.sql`c.type=d.type AND c."sourceId"=d.id AND c.version=d.revision AND c."contentHash"=d.hash`;
-export const indexScope = (e: ProjectEmployee) =>
+type IndexOwner = Pick<ProjectEmployee, "id" | "projectId" | "workspaceId">;
+export const indexScope = (e: IndexOwner) =>
   Prisma.sql`c."employeeId"=${e.id} AND c."workspaceId"=${e.workspaceId} AND c."projectId"=${e.projectId} AND c.generation=${generation}`;
 export const passage = (row: Pick<SourceRow, "title" | "body">) =>
   row.title + "\n" + row.body;
@@ -128,7 +129,7 @@ export async function indexBatch(
 
 export async function nearest(
   tx: Tx,
-  e: ProjectEmployee,
+  e: IndexOwner,
   allowed: Prisma.Sql,
   query: number[],
   limit: number,

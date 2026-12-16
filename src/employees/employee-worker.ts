@@ -36,7 +36,12 @@ import {
   planningRows,
   requiredOutputs,
 } from "./employee-planning";
-import { fingerprint, Plan, recallsLastNight } from "./employee-contract";
+import {
+  delegatedStep,
+  fingerprint,
+  Plan,
+  recallsLastNight,
+} from "./employee-contract";
 import {
   createEmployeeDraft,
   priorDraft,
@@ -69,7 +74,29 @@ import { LibraryAssets } from "../library/library-assets.service";
 import { availableRevision } from "../library/library-policy";
 import { designTarget, ownerLinkedDesign } from "./employee-design-review";
 import { workProgress } from "./employee-chat";
-import { recallMemories, memoryVersion } from "./employee-memory";
+import {
+  recallAnswers,
+  recallMemories,
+  memoryVersion,
+} from "./employee-memory";
+import {
+  attach,
+  attachmentContext,
+  type FilePart,
+} from "./employee-attachments";
+import {
+  readTarget,
+  inspectAttachment,
+  documentFile,
+  documentTarget,
+} from "./employee-documents";
+import { displayQuestion } from "./employee-questions";
+import {
+  scheduleRule,
+  scheduleHash,
+  firstOccurrence,
+  scheduleDescription,
+} from "./employee-calendar";
 import {
   admittedBrowserPage,
   browserConfig,
@@ -99,6 +126,7 @@ type Job =
     }
   | {
       context: Record<string, unknown>;
+      parts: FilePart[];
       lookup?: {
         employee: ProjectEmployee;
         query: string;
@@ -211,10 +239,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           });
           return;
         }
-        if (
-          !["plan", "question", "summary", "chat", "route"].includes(s.kind) &&
-          !e.capabilities.includes(s.kind)
-        ) {
+        if (!delegatedStep(s.kind, e.capabilities)) {
           await this.settle(tx, s, e, { state: "denied", result: refused });
           return;
         }
@@ -242,7 +267,10 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       s.kind !== "route" &&
       ["blocked", "queued", "denied"].includes(String(data.state)) &&
       typeof data.result === "string" &&
-      (data.state !== "queued" || data.result !== "DELIVERABLE_NOT_PLANNED") &&
+      (data.state !== "queued" ||
+        !["DELIVERABLE_NOT_PLANNED", "INVALID_DOCUMENT"].includes(
+          data.result,
+        )) &&
       data.decision !== "auto_denied"
     )
       await this.attention(tx, s, e, data.result);
@@ -468,6 +496,9 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         return;
       }
       const context = await conversation(tx, e, s, grants);
+      const attachments = sources.filter((x) => x.type === "attachment");
+      if (attachments.length)
+        context.input.attachmentCount = attachments.length;
       const fast =
         !context.input.pendingChange &&
         planner.providerId === "openai" &&
@@ -515,17 +546,71 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       });
       return;
     }
+    if (s.kind === "schedule") {
+      if (
+        s.run.message.role !== "owner" ||
+        refs.some((ref) => ref.type === "attachment")
+      )
+        throw new ConflictException("SCHEDULE_REQUIRES_OWNER");
+      const rule = scheduleRule(s.target);
+      let first: string;
+      try {
+        first = firstOccurrence(rule, new Date()).toISOString();
+      } catch {
+        throw new ConflictException("SCHEDULE_EXPIRED");
+      }
+      const route = await tx.employeeWork.findUnique({
+        where: { runId_key: { runId: s.runId, key: "_route" } },
+        select: { target: true },
+      });
+      const language = (
+        route?.target as { language?: "en" | "uz" | "ru" } | null
+      )?.language;
+      const result = scheduleDescription(rule, first, language);
+      await this.settle(tx, s, e, {
+        state: "review",
+        result,
+        sourceRefs: refsJson(refs),
+        target: { rule, first },
+        digest: fingerprint([s.run.revision, scheduleHash(rule), first]),
+      });
+      await notice(
+        tx,
+        e,
+        s.run,
+        "proposal:" + s.id,
+        "Schedule for review.",
+        "employee",
+        s.id,
+      );
+      return;
+    }
     if (s.kind === "question") {
-      await this.settle(tx, s, e, { state: "review", result: s.instruction });
+      const prompt = displayQuestion(s);
+      await this.settle(tx, s, e, {
+        state: "review",
+        result: prompt,
+        sourceRefs: refsJson(refs),
+      });
       await notice(
         tx,
         e,
         s.run,
         "question:" + s.id,
-        refs.length ? "Decision requested." : s.instruction,
+        refs.length ? "Decision requested." : prompt,
         "employee",
-        refs.length ? s.id : undefined,
+        s.id,
       );
+      return;
+    }
+    if (s.kind === "read_file") {
+      const result = await inspectAttachment(tx, e, refs, readTarget(s.target));
+      await this.settle(tx, s, e, {
+        state: "done",
+        result,
+        sourceRefs: refsJson(refs),
+        digest: fingerprint([s.target, result]),
+      });
       return;
     }
     if (s.kind === "search") {
@@ -680,10 +765,15 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         // from search results. New destinations belong to this assignment.
         const ownerText = (e.mandate + "\n" + s.run.message.text).toLowerCase();
         const { taskId, jobId, inputRevisionIds } = proposal.target;
-        if (e.autoReview && !s.decision)
+        if (
+          e.autoReview &&
+          !s.decision &&
+          !refs.some((r) => r.type === "attachment")
+        )
           return this.prepareReview(tx, s, e, grants, "assignment", refs);
         if (
           e.autonomous &&
+          !refs.some((r) => r.type === "attachment") &&
           !s.decision &&
           (revisionOfFile ||
             [taskId, jobId, ...inputRevisionIds].every(
@@ -714,7 +804,19 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           decision: null,
           reviewerId: null,
           digest: proposal.digest,
-          result: s.instruction,
+          sourceRefs: refsJson(refs),
+          result: proposal.target.attachmentIds?.length
+            ? s.instruction +
+              "\n\nRead-only attachments\n" +
+              proposal.target.attachmentIds
+                .map((id) => {
+                  const file = sources.find(
+                    (r) => r.type === "attachment" && r.id === id,
+                  )!;
+                  return file.title + " · " + file.version.slice(0, 12);
+                })
+                .join("\n")
+            : s.instruction,
         });
         return;
       }
@@ -727,9 +829,9 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     )
       throw new ForbiddenException();
     if (s.kind === "task" && s.result && s.digest && !s.decision) {
-      if (e.autoReview)
+      if (e.autoReview && !refs.some((r) => r.type === "attachment"))
         return this.prepareReview(tx, s, e, grants, "task", refs);
-      if (!e.autonomous) {
+      if (!e.autonomous || refs.some((r) => r.type === "attachment")) {
         await this.settle(tx, s, e, { state: "review" });
         return;
       }
@@ -811,6 +913,22 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       refs,
     });
     const memories = await recallMemories(tx, e, s.run.message.text);
+    const pastDecisions = await recallAnswers(
+      tx,
+      e,
+      s.run.message.text,
+      s.run.message.createdAt,
+    );
+    for (const previous of pastDecisions)
+      if (!refs.some((r) => r.type === "experience" && r.id === previous.id))
+        refs.push(previous);
+    const { files, parts } = await attachmentContext(
+      tx,
+      e,
+      refs,
+      s.run.message.text + " " + s.instruction,
+      s.result === "ATTACHMENT_INPUT_REJECTED" ? null : model.providerId,
+    );
     for (const m of memories) {
       if (!refs.some((ref) => ref.type === "memory" && ref.id === m.id))
         refs.push({
@@ -835,6 +953,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     return {
       kind,
       model,
+      parts,
       refs,
       ...(kind === "chat" &&
       capabilities.includes("search") &&
@@ -854,6 +973,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         : {}),
       recovery: { reason: s.result, attempts: s.attempts, step: s.kind },
       context: {
+        ...(files.length ? { attachments: files } : {}),
         ...(kind === "plan" && capabilities.includes("browser")
           ? {
               browserInstructions:
@@ -877,6 +997,13 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
                 inputRevisionIds: [
                   "owner-approved immutable file revision UUID",
                 ],
+                ...(files.length
+                  ? {
+                      attachmentIds: [
+                        "Optional subset of current owner upload IDs the specialist needs. Select only relevant files, raster images only for image-editor. Owner review required.",
+                      ],
+                    }
+                  : {}),
                 plugin: "optional exact sessionTools tool name",
               },
               sessionInstructions:
@@ -910,11 +1037,25 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         mandate: e.mandate,
         autonomous: e.autonomous,
         autoReview: e.autoReview,
-        capabilities: kind === "chat" ? [] : capabilities,
+        capabilities:
+          kind === "chat"
+            ? []
+            : [
+                ...capabilities,
+                ...(s.run.message.role === "owner" && !files.length
+                  ? ["schedule"]
+                  : []),
+                ...(capabilities.includes("analysis") ? ["document"] : []),
+                ...(files.length ? ["read_file"] : []),
+              ],
+        ...(s.kind === "document"
+          ? { outputFile: documentTarget(s.target) }
+          : {}),
         ...(kind === "chat"
           ? { currentWork: await workProgress(tx, e, focus) }
           : {}),
         memories,
+        ...(pastDecisions.length ? { pastDecisions } : {}),
         now: new Date().toISOString(),
         timezone: s.run.message.timezone,
         revision: s.run.revision,
@@ -1085,6 +1226,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
 
   private async execute(claim: Claim) {
     let usingDecisions = false;
+    let binaryRequest = false;
     let submittingSession = false;
     let savingFile = false;
     const ac = new AbortController();
@@ -1276,13 +1418,16 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             sources: [...(job.context.sources as unknown[]), ...additions],
           };
         }
+        binaryRequest = job.parts.length > 0;
         const output = await this.models.generate(
           job.kind,
           job.model,
           job.context,
           ac.signal,
           job.recovery,
+          job.parts,
         );
+        binaryRequest = false;
         await this.fenced(claim, async (tx, s, e, grants) => {
           if (
             job.refs.length &&
@@ -1297,6 +1442,19 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           };
           if (s.kind === "plan") {
             const plan = output.value as Plan;
+            if (
+              "steps" in plan &&
+              plan.steps.some((p) => p.kind === "schedule") &&
+              (s.run.message.role !== "owner" ||
+                job.refs.some((r) => r.type === "attachment"))
+            ) {
+              await this.settle(tx, s, e, {
+                ...usage,
+                state: "blocked",
+                result: "SCHEDULE_REQUIRES_OWNER",
+              });
+              return;
+            }
             const missing = missingOutputs(plan, requiredOutputs(s));
             if (missing.length) {
               const retry = s.attempts === 1;
@@ -1322,7 +1480,12 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
               const earlier = s.dependencies.length
                 ? await tx.employeeWork.findMany({
                     where: { runId: s.runId },
-                    select: { key: true, instruction: true, kind: true },
+                    select: {
+                      key: true,
+                      instruction: true,
+                      kind: true,
+                      target: true,
+                    },
                   })
                 : [];
               const rows = planningRows(s, e, plan, job.refs, earlier);
@@ -1349,11 +1512,50 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             s.kind === "chat"
               ? chatGreeting(output.value as string, e.name)
               : (output.value as string);
+          if (s.kind === "document") {
+            const { name } = documentTarget(s.target);
+            let file;
+            try {
+              file = documentFile(name, body);
+            } catch {
+              await this.settle(tx, s, e, {
+                ...usage,
+                state: s.attempts === 1 ? "queued" : "blocked",
+                result: "INVALID_DOCUMENT",
+                dueAt: new Date(),
+              });
+              return;
+            }
+            const result = "📎 " + name;
+            const receipt = await notice(
+              tx,
+              e,
+              s.run,
+              "file:" + s.id,
+              "File available.",
+              "employee",
+              s.id,
+            );
+            const [ref] = await attach(tx, e, receipt.id, [file]);
+            await this.settle(tx, s, e, {
+              ...usage,
+              state: "done",
+              result,
+              artifactId: ref!.id,
+              digest: file.sha256,
+              sourceRefs: refsJson([...job.refs, ref!]),
+            });
+            return;
+          }
           if (s.kind === "task") {
             if (!grants.has("tasks.create")) throw new ForbiddenException();
             await this.settle(tx, s, e, {
               ...usage,
-              state: e.autonomous || e.autoReview ? "queued" : "review",
+              state:
+                (e.autonomous || e.autoReview) &&
+                !job.refs.some((r) => r.type === "attachment")
+                  ? "queued"
+                  : "review",
               dueAt: new Date(),
               result: body,
               ...(await reviewTask(tx, e, s.title, body)),
@@ -1425,6 +1627,16 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           return;
         }
         const failure = safeFailure(err);
+        // Some catalog models are text-only. Retry a rejected binary request
+        // once using its text evidence, on the same route. Never retry refusals.
+        if (binaryRequest && failure === "MODEL_REQUEST_REJECTED") {
+          await this.settle(tx, s, e, {
+            state: "queued",
+            result: "ATTACHMENT_INPUT_REJECTED",
+            dueAt: new Date(),
+          });
+          return;
+        }
         if (s.kind === "route") {
           if (usingDecisions && failure !== "MODEL_REFUSED") {
             // A distinct reservation accounts for the selected planner fallback.

@@ -5,6 +5,7 @@ import {
   HttpException,
   Injectable,
   NestInterceptor,
+  PayloadTooLargeException,
   ServiceUnavailableException,
 } from "@nestjs/common";
 import type { Request, Response } from "express";
@@ -23,6 +24,17 @@ export const multipartSessionInput =
 
 @Injectable()
 export class SessionAttachmentInterceptor implements NestInterceptor {
+  protected readonly limits: {
+    count: number;
+    total: number;
+    perFile?: number;
+    sizeError: () => PayloadTooLargeException;
+  } = {
+    count: SESSION_ATTACHMENT_COUNT,
+    total: SESSION_ATTACHMENT_BYTES,
+    sizeError: attachmentSizeError,
+  };
+
   intercept(context: ExecutionContext, next: CallHandler) {
     const http = context.switchToHttp();
     const req = http.getRequest<Request>();
@@ -30,6 +42,7 @@ export class SessionAttachmentInterceptor implements NestInterceptor {
 
     return defer(() =>
       withAttachmentTemp(async (directory) => {
+        const { count, total, perFile, sizeError } = this.limits;
         let bytes = 0;
         const pending: Promise<void>[] = [];
         const upload = multer({
@@ -37,11 +50,12 @@ export class SessionAttachmentInterceptor implements NestInterceptor {
           limits: {
             fields: 1,
             fieldSize: 64 * 1024,
-            files: SESSION_ATTACHMENT_COUNT,
-            parts: SESSION_ATTACHMENT_COUNT + 2,
+            files: count,
+            parts: count + 2,
           },
           storage: {
             _handleFile(_req, file, callback) {
+              let fileBytes = 0;
               pending.push(
                 receiveAttachment(
                   directory,
@@ -49,8 +63,9 @@ export class SessionAttachmentInterceptor implements NestInterceptor {
                   file.stream,
                   (size) => {
                     bytes += size;
-                    if (bytes > SESSION_ATTACHMENT_BYTES)
-                      throw attachmentSizeError();
+                    fileBytes += size;
+                    if (bytes > total || (perFile && fileBytes > perFile))
+                      throw sizeError();
                   },
                 ).then(
                   (staged) => callback(null, staged),
@@ -63,7 +78,7 @@ export class SessionAttachmentInterceptor implements NestInterceptor {
               callback(null);
             },
           },
-        }).array("files", SESSION_ATTACHMENT_COUNT);
+        }).array("files", count);
 
         try {
           await new Promise<void>((resolve, reject) => {
@@ -75,9 +90,9 @@ export class SessionAttachmentInterceptor implements NestInterceptor {
           if (error instanceof HttpException) throw error;
           if ((error as NodeJS.ErrnoException)?.code?.startsWith("E"))
             throw new ServiceUnavailableException(
-              "Could not receive session attachments",
+              "Could not receive attachments",
             );
-          throw new BadRequestException("Invalid multipart session input");
+          throw new BadRequestException("Invalid multipart input");
         } finally {
           await Promise.allSettled(pending);
         }

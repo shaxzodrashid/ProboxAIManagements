@@ -8,7 +8,10 @@ export default tseslint.config(
   js.configs.recommended,
   ...tseslint.configs.recommended,
   prettier,
-  { files: ["scripts/**/*.mjs"], languageOptions: { globals: globals.node } },
+  {
+    files: ["scripts/**/*.mjs", "deploy/proboxai-context/**/*.mjs"],
+    languageOptions: { globals: globals.node },
+  },
   {
     files: ["scripts/**/*.cjs"],
     languageOptions: { globals: globals.node, sourceType: "commonjs" },

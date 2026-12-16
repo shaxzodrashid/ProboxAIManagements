@@ -136,7 +136,7 @@ function matchTitleOrKey(query: string, id: Prisma.Sql, key: Prisma.Sql) {
 }
 
 // Match the short keys already displayed by the session and task views.
-function shortKey(id: Prisma.Sql, prefix: "TASK-" | "#S-") {
+export function shortKey(id: Prisma.Sql, prefix: "TASK-" | "#S-") {
   const digits = Prisma.sql`right(regexp_replace(${id}, '[^0-9]', '', 'g'), 3)`;
   const nonzero = Prisma.sql`nullif(ltrim(${digits}, '0'), '')`;
   const fallback = Prisma.sql`upper(left(${id}, 4))`;

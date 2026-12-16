@@ -6,6 +6,7 @@ import { ManagedModelService } from "./managed-model.service";
 import { Module } from "@nestjs/common";
 import { LibraryModule } from "../library/library.module";
 import { ProjectPluginsModule } from "../plugins/project-plugins.module";
+import { ContextBroker } from "../plugins/context/broker";
 import { PersonalModelPreferencesController } from "./personal-model-preferences.controller";
 import { PersonalModelPreferencesService } from "./personal-model-preferences.service";
 import { AuthModule } from "../auth/auth.module";
@@ -35,6 +36,7 @@ import {
     SessionEventsService,
     SessionMentionsService,
     ProboxAiRunner,
+    ContextBroker,
     ManagedModelService,
     CatalogOperatorGuard,
     { provide: MODEL_CATALOG_FILE, useFactory: catalogFilePath },

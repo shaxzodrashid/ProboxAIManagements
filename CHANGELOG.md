@@ -1,5 +1,18 @@
 # Backend changelog
 
+## 0.7.0 — ProboxAI Context and employee files and schedules
+
+- Bundle ProboxAI Context 1.0.0 for project installation. Sessions can search,
+  read and cite permitted project sources and follow conversation timelines.
+  Each lookup checks the requesting member's access and active turn.
+- Accept private employee attachments and pinned Project Files revisions,
+  extract document text, and return downloadable reports. Require review
+  before delegating private files to a specialist.
+- Support numbered answers, memory corrections, and sponsor-approved schedules
+  with local weekdays, end dates and occurrence limits.
+- Align task list and detail fields. Apply the additive employee attachment
+  and calendar migration before switching the API and its consumers together.
+
 ## 0.6.4 — Google Fonts in managed Image Editor workspaces
 
 - Connect authorized project Sessions and employee image jobs to a persistent

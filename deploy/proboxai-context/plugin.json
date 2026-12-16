@@ -1,0 +1,21 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "proboxai",
+  "version": "1.0.0",
+  "description": "Search and read Spaces, project tasks, prior AI Sessions, employee chats and project files with traceable sources.",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "ProboxAI Context",
+        "shortDescription": "Find decisions, conversations and work in this project.",
+        "longDescription": "Find relevant project evidence, read the original, and trace a decision through tasks, Spaces and conversations. Read-only, scoped to the current Session requester.",
+        "category": "Productivity",
+        "capabilities": ["Interactive", "Read"],
+        "defaultPrompt": [
+          "Find the latest decisions about this task and cite the original sources.",
+          "What changed in Spaces and our related discussions this week?"
+        ]
+      }
+    }
+  }
+}

@@ -119,6 +119,16 @@ const attention = {
     ru: "Текущих данных недостаточно. Уточните недостающую деталь или укажите другой источник.",
     uz: "Mavjud ma’lumotlar yetarli emas. Tafsilotlarni aniqlashtiring yoki boshqa manbani ko‘rsating.",
   },
+  calendar: {
+    en: "I couldn’t schedule this. Send a new request with a future time and timezone, without attachments.",
+    ru: "Не удалось запланировать задание. Укажите будущее время и часовой пояс в новом сообщении без вложений.",
+    uz: "Ishni rejalashtira olmadim. Faylsiz yangi xabarda kelgusi vaqt va vaqt mintaqasini ko‘rsating.",
+  },
+  storage: {
+    en: "The private file space is full. Remove unneeded attachments before retrying.",
+    ru: "Место для личных файлов закончилось. Удалите ненужные вложения и повторите попытку.",
+    uz: "Shaxsiy fayllar uchun joy qolmadi. Keraksiz fayllarni o‘chirib qayta urinib ko‘ring.",
+  },
 };
 export const attentionReason: Record<string, keyof typeof attention> = {
   MODEL_UNCONFIGURED: "model",
@@ -133,6 +143,10 @@ export const attentionReason: Record<string, keyof typeof attention> = {
   AUTO_DENIED: "declined",
   DELIVERABLE_NOT_PLANNED: "output",
   REPEATED_PLAN: "repeated",
+  INVALID_DOCUMENT: "output",
+  ATTACHMENT_STORAGE_FULL: "storage",
+  SCHEDULE_EXPIRED: "calendar",
+  SCHEDULE_REQUIRES_OWNER: "calendar",
 };
 export async function blocker(tx: Tx, runId: string, code: string) {
   if (!Object.hasOwn(attentionReason, code)) return;

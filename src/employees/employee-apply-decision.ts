@@ -21,6 +21,8 @@ import {
   stoppedRuns,
 } from "./employee-runs";
 import { authorizedAssignment, sessionTarget } from "./employee-session-policy";
+import { replyAnswer, displayQuestion } from "./employee-questions";
+import { scheduleList } from "./employee-calendar";
 
 type Result = {
   value: Decision;
@@ -157,6 +159,7 @@ export async function applyDecision(
       if (!d.deliverables.length) return true;
       if (w.kind === "draft") return d.deliverables.includes("draft");
       if (w.kind === "task") return d.deliverables.includes("task");
+      if (w.kind === "document") return d.deliverables.includes("document");
       if (w.kind !== "session") return false;
       const plugin = sessionTarget(w.target).plugin;
       return d.deliverables.includes(
@@ -313,6 +316,10 @@ export async function applyDecision(
   });
   await finalize(d.action);
   switch (d.action) {
+    case "schedules": {
+      await notice(tx, e, run, "status", await scheduleList(tx, e, d.language));
+      break;
+    }
     case "recap":
     case "status": {
       const progress = await workProgress(
@@ -354,6 +361,7 @@ export async function applyDecision(
       const reply = d.reply && chatGreeting(historyText(d.reply), e.name);
       if (
         reply &&
+        !context.input.attachmentCount &&
         !message.replyToId &&
         !related &&
         !d.deliverables.length &&
@@ -408,7 +416,11 @@ export async function applyDecision(
         data: {
           state: "done",
           decision: "answer",
-          result: message.text,
+          result: replyAnswer(q, message.text),
+          sourceRefs: refsJson([
+            ...sourceRefs(q.sourceRefs),
+            ...refs.filter((r) => r.type === "attachment"),
+          ]),
           reviewerId: e.ownerId,
           reviewedAt: new Date(),
           fence: { increment: 1 },
@@ -439,7 +451,9 @@ export async function applyDecision(
         d.action === "assign" &&
         historyText(d.question) === d.question
       ) {
-        await tx.employeeWork.create({
+        const target = d.options ? { options: d.options } : null;
+        const prompt = displayQuestion({ instruction: d.question, target });
+        const question = await tx.employeeWork.create({
           data: {
             runId: run.id,
             key: "clarification",
@@ -447,10 +461,20 @@ export async function applyDecision(
             state: "review",
             title: "Clarification",
             instruction: d.question,
-            result: d.question,
+            result: prompt,
+            ...(target ? { target } : {}),
+            sourceRefs: refsJson(refs),
           },
         });
-        await notice(tx, e, run, "question", d.question);
+        await notice(
+          tx,
+          e,
+          run,
+          "question",
+          refs.length ? "Decision requested." : prompt,
+          "employee",
+          question.id,
+        );
         await tx.employeeWork.create({
           data: {
             runId: run.id,

@@ -307,7 +307,7 @@ export async function runImageSession(
   let prior;
   if (assignment.reference) {
     if (
-      assignment.pinnedPaths.length !== 1 ||
+      !assignment.pinnedPaths.length ||
       assignment.pinnedPaths[0] !== assignment.reference.path ||
       !(await authorize())
     )

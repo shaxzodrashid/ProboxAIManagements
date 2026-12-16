@@ -3,6 +3,7 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  Optional,
 } from "@nestjs/common";
 import {
   EmployeeMessage,
@@ -11,6 +12,7 @@ import {
   ProjectEmployee,
 } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
+import { LibraryAssets } from "../library/library-assets.service";
 import {
   employeeAccess,
   employeeSettings,
@@ -36,7 +38,8 @@ import {
   refreshRun,
   stoppedRuns,
 } from "./employee-runs";
-import { fingerprint, validTimezone } from "./employee-contract";
+import { fingerprint } from "./employee-contract";
+import { scheduleRule, scheduleHash, saveSchedule } from "./employee-calendar";
 import {
   searchSources,
   searchProject,
@@ -64,6 +67,21 @@ import { activeState } from "./employee-chat";
 import { prepareAvatar } from "./employee-avatar";
 import { browserConfig, browserTarget } from "./employee-browser";
 import { listMemories, saveMemory, forgetMemory } from "./employee-memory";
+import {
+  questionOptions,
+  ownerAnswer,
+  displayQuestion,
+} from "./employee-questions";
+import type { IncomingAttachment } from "../sessions/session-attachments";
+import {
+  attachmentFields,
+  fileRevisions,
+  fileRef,
+  attachmentLimits,
+  attachmentPath,
+  downloadAttachment,
+  prepareAttachments,
+} from "./employee-attachments";
 
 const messageView = (m: EmployeeMessage) => ({
   id: m.id,
@@ -88,7 +106,10 @@ const messageView = (m: EmployeeMessage) => ({
 });
 @Injectable()
 export class EmployeesService {
-  constructor(private readonly db: PrismaService) {}
+  constructor(
+    private readonly db: PrismaService,
+    @Optional() private readonly assets?: LibraryAssets,
+  ) {}
   private async projectRuns(
     tx: Tx,
     e: ProjectEmployee,
@@ -147,6 +168,8 @@ export class EmployeesService {
                   href = project + "/tasks?task=" + w.artifactId;
                 if (w.kind === "draft")
                   href = project + "/spaces?draft=" + w.artifactId;
+                if (w.kind === "document")
+                  href = attachmentPath(e.projectId, w.artifactId);
                 if (w.kind === "session" && grants.has("sessions.read"))
                   href = project + "/sessions?sessionId=" + w.artifactId;
               }
@@ -160,6 +183,18 @@ export class EmployeesService {
                 dependencies: w.dependencies,
                 model: w.model,
                 result: readable ? w.result : "SOURCE_CHANGED",
+                question:
+                  readable && w.kind === "question"
+                    ? {
+                        id: w.id,
+                        question: w.instruction,
+                        options: questionOptions(w),
+                      }
+                    : null,
+                schedule:
+                  readable && w.kind === "schedule" && w.digest
+                    ? w.target
+                    : null,
                 attempts: w.attempts,
                 retryAt:
                   readable &&
@@ -269,6 +304,7 @@ export class EmployeesService {
           autoReview: true,
           avatars: true,
           memory: true,
+          attachments: attachmentLimits,
           sessionTools,
         };
         if (!e) {
@@ -349,6 +385,12 @@ export class EmployeesService {
               brief: true,
               nextAt: true,
               intervalMinutes: true,
+              localTime: true,
+              weekdays: true,
+              until: true,
+              remaining: true,
+              lastAt: true,
+              lastRunId: true,
               timezone: true,
             },
           }),
@@ -372,7 +414,10 @@ export class EmployeesService {
         }
         const results = new Map<
           string,
-          Pick<EmployeeWork, "result" | "sourceRefs">
+          Pick<
+            EmployeeWork,
+            "result" | "sourceRefs" | "instruction" | "kind" | "target"
+          >
         >(runs.flatMap((r) => r.work.map((w) => [w.id, w] as const)));
         // A quoted message may point beyond the most recent closed runs.
         const missing = new Set(
@@ -385,12 +430,28 @@ export class EmployeesService {
         if (missing.size) {
           const older = await tx.employeeWork.findMany({
             where: { id: { in: [...missing] }, run: topic },
-            select: { id: true, result: true, sourceRefs: true },
+            select: {
+              id: true,
+              result: true,
+              sourceRefs: true,
+              instruction: true,
+              kind: true,
+              target: true,
+            },
           });
           for (const w of older) results.set(w.id, w);
         }
+        const files = await tx.employeeAttachment.findMany({
+          where: {
+            messageId: { in: recent.map((m) => m.id) },
+            message: { topic: { employeeId: e.id } },
+          },
+          select: attachmentFields,
+          orderBy: { position: "asc" },
+        });
         const resolve = await resolveSources(tx, e, grants, [
           ...results.values(),
+          { sourceRefs: files.filter((f) => f.libraryRevisionId).map(fileRef) },
         ]);
         return {
           employee: employeeSettings(e),
@@ -398,12 +459,30 @@ export class EmployeesService {
           messages: recent
             .sort((a, b) => a.sequence - b.sequence)
             .map((m) => {
-              if (!m.resultWorkId) return { ...messageView(m), sources: [] };
+              const attachments = files
+                .filter(
+                  (f) =>
+                    f.messageId === m.id &&
+                    (!f.libraryRevisionId || resolve([fileRef(f)]).length),
+                )
+                .map((f) => ({
+                  ...f,
+                  href: f.libraryRevisionId
+                    ? "/projects/" +
+                      p +
+                      "/library/revisions/" +
+                      f.libraryRevisionId +
+                      "/download"
+                    : attachmentPath(p, f.id),
+                }));
+              if (!m.resultWorkId)
+                return { ...messageView(m), attachments, sources: [] };
               const work = results.get(m.resultWorkId);
               if (!work)
                 return {
                   ...messageView(m),
                   text: "Source unavailable",
+                  attachments: [],
                   sources: [],
                 };
               const refs = sourceRefs(work.sourceRefs);
@@ -412,9 +491,12 @@ export class EmployeesService {
               );
               return {
                 ...messageView(m),
+                attachments: refs.length === sources.length ? attachments : [],
                 text:
                   refs.length === sources.length
-                    ? (work.result ?? m.text)
+                    ? work.kind === "question"
+                      ? displayQuestion(work)
+                      : (work.result ?? m.text)
                     : "Source unavailable",
                 sources: refs.length === sources.length ? sources : [],
               };
@@ -662,10 +744,64 @@ export class EmployeesService {
       return employeeSettings(e);
     });
   }
-  message(actor: Scope, p: string, dto: EmployeeMessageDto) {
+  async message(
+    actor: Scope,
+    p: string,
+    dto: EmployeeMessageDto,
+    files: IncomingAttachment[] = [],
+  ) {
+    const ids = (dto.inputRevisionIds ?? []).map((id) => id.toLowerCase());
+    if (!dto.text?.trim() && !files.length && !ids.length)
+      throw new BadRequestException("Include a message or file");
+    const revisions =
+      files.length || ids.length
+        ? await this.db.$transaction(async (tx) => {
+            const { employee } = await ownedEmployee(tx, actor, p);
+            return fileRevisions(tx, employee, ids);
+          })
+        : [];
+    const storage = this.assets?.storage;
+    const prepared = await prepareAttachments(
+      files,
+      revisions,
+      storage?.verified.bind(storage),
+    );
+    return this.db.$transaction(
+      async (tx) => {
+        const { employee } = await ownedEmployee(tx, actor, p, true);
+        if (ids.length) {
+          const current = await fileRevisions(tx, employee, ids);
+          if (
+            current.some(
+              (v, i) =>
+                v.sha256 !== revisions[i]?.sha256 ||
+                v.requestedName !== revisions[i]?.requestedName,
+            )
+          )
+            throw new ConflictException("SOURCE_CHANGED");
+        }
+        return admit(tx, employee, dto, "owner", undefined, prepared);
+      },
+      { timeout: 20000 },
+    );
+  }
+  download(actor: Scope, p: string, id: string) {
+    return this.db.$transaction(
+      async (tx) => {
+        const { employee, grants } = await ownedEmployee(tx, actor, p);
+        return downloadAttachment(tx, employee, grants, id);
+      },
+      { isolationLevel: "RepeatableRead" },
+    );
+  }
+  removeFile(actor: Scope, p: string, id: string) {
     return this.db.$transaction(async (tx) => {
       const { employee } = await ownedEmployee(tx, actor, p, true);
-      return admit(tx, employee, dto);
+      const result = await tx.employeeAttachment.deleteMany({
+        where: { id, message: { topic: { employeeId: employee.id } } },
+      });
+      if (!result.count) throw unavailable();
+      return { id, removed: true };
     });
   }
   memories(actor: Scope, p: string, q?: string, after?: string) {
@@ -714,14 +850,30 @@ export class EmployeesService {
       )
         throw new ConflictException("SOURCE_CHANGED");
       if (
-        (dto.decision === "answer" &&
-          (s.kind !== "question" || !dto.answer?.trim())) ||
+        (dto.decision === "answer" && s.kind !== "question") ||
         (dto.decision === "approve" && s.kind === "question") ||
-        (dto.decision !== "answer" && dto.answer !== undefined)
+        (dto.decision !== "answer" &&
+          (dto.answer !== undefined || dto.option !== undefined))
       )
         throw new BadRequestException(
           "Unsupported disposition for this review",
         );
+      const answer =
+        dto.decision === "answer"
+          ? ownerAnswer(s, dto.answer, dto.option)
+          : undefined;
+      if (s.kind === "schedule" && dto.decision === "approve") {
+        const { rule, first } = s.target as { rule: unknown; first: string };
+        const normalized = scheduleRule(rule);
+        if (
+          !first ||
+          s.digest !==
+            fingerprint([s.run.revision, scheduleHash(normalized), first])
+        )
+          throw new ConflictException("Schedule proposal changed");
+        await saveSchedule(tx, e, s.id, normalized, first);
+        await notice(tx, e, s.run, "scheduled", "Scheduled · " + first);
+      }
       if (
         dto.decision === "approve" &&
         s.kind === "task" &&
@@ -768,6 +920,7 @@ export class EmployeesService {
         dto.decision === "deny"
           ? "denied"
           : dto.decision === "answer" ||
+              s.kind === "schedule" ||
               s.kind === "design_review" ||
               (s.kind === "session" && s.artifactId && !exportFile)
             ? "done"
@@ -777,12 +930,15 @@ export class EmployeesService {
         data: {
           state,
           decision: dto.decision,
+          ...(s.kind === "schedule" && dto.decision === "approve"
+            ? { artifactId: s.id }
+            : {}),
           ...assignment,
           ...(exportFile ? { result: "SAVING_SESSION_OUTPUT" } : {}),
           reviewerId: actor.id,
           reviewedAt: new Date(),
           fence: { increment: 1 },
-          ...(dto.answer ? { result: dto.answer.trim() } : {}),
+          ...(answer ? { result: answer } : {}),
           ...(verified
             ? {
                 sourceRefs: [
@@ -798,15 +954,8 @@ export class EmployeesService {
           dueAt: new Date(),
         },
       });
-      if (dto.answer)
-        await notice(
-          tx,
-          e,
-          s.run,
-          "decision:" + id,
-          dto.answer.trim(),
-          "decision",
-        );
+      if (answer)
+        await notice(tx, e, s.run, "decision:" + id, answer, "decision");
       await refreshRun(tx, e, s.run);
       return { id, state };
     });
@@ -926,38 +1075,8 @@ export class EmployeesService {
   schedule(actor: Scope, p: string, dto: EmployeeScheduleDto) {
     return this.db.$transaction(async (tx) => {
       const { employee: e } = await ownedEmployee(tx, actor, p, true);
-      const id = dto.requestId.toLowerCase(),
-        nextAt = new Date(dto.nextAt),
-        brief = dto.brief.trim();
-      validTimezone(dto.timezone);
-      if (!/(Z|[+-]\d\d:\d\d)$/i.test(dto.nextAt))
-        throw new BadRequestException("Schedule requires an absolute instant");
-      const inputHash = fingerprint([
-        brief,
-        nextAt.toISOString(),
-        dto.intervalMinutes ?? null,
-        dto.timezone,
-      ]);
-      const previous = await tx.employeeSchedule.findUnique({ where: { id } });
-      if (previous) {
-        if (previous.employeeId !== e.id || previous.inputHash !== inputHash)
-          throw new ConflictException("Schedule key has different input");
-        return { id };
-      }
-      if (e.paused || nextAt.getTime() <= Date.now())
-        throw new ConflictException("Schedule is unavailable");
-      await tx.employeeSchedule.create({
-        data: {
-          id,
-          employeeId: e.id,
-          inputHash,
-          brief,
-          nextAt,
-          timezone: dto.timezone,
-          intervalMinutes: dto.intervalMinutes,
-        },
-      });
-      return { id };
+      const { requestId, ...rule } = dto;
+      return saveSchedule(tx, e, requestId.toLowerCase(), scheduleRule(rule));
     });
   }
   unschedule(actor: Scope, p: string, id: string) {

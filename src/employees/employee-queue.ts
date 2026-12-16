@@ -4,6 +4,7 @@ import { lockWorkspace } from "../prisma/workspace-lock";
 import { employeeAccess, ownerOf } from "./employee-access";
 import { EmployeeWakeup } from "./employee-wakeup";
 import { admit } from "./employee-runs";
+import { nextOccurrence } from "./employee-calendar";
 
 export type Claim = { id: string; fence: number; workspaceId: string };
 type Slot = "route" | "chat" | "work";
@@ -152,7 +153,7 @@ export class EmployeeQueue {
         AND NOT EXISTS (
           SELECT 1 FROM "EmployeeMessage" m JOIN "EmployeeRun" r ON r."messageId"=m.id
           WHERE m.role='schedule' AND split_part(m."requestKey",':',3)=s.id
-            AND r.status IN ('queued','running','stopping')
+            AND r.status IN ('queued','running','stopping','waiting','blocked','needs_verification')
         )
       ORDER BY s."nextAt",s.id LIMIT 50`;
     // Each occurrence gets its own short transaction. Failures in one
@@ -199,25 +200,29 @@ export class EmployeeQueue {
         });
         return;
       }
-      await admit(
+      if ((s.until && s.until.getTime() < now) || s.remaining === 0) {
+        await tx.employeeSchedule.update({
+          where: { id: s.id },
+          data: { enabled: false },
+        });
+        return;
+      }
+      const receipt = await admit(
         tx,
         s.employee,
         { requestId: s.id, text: s.brief, timezone: s.timezone },
         "schedule",
         "schedule:" + s.id + ":" + s.nextAt.toISOString(),
       );
-      const period = (s.intervalMinutes ?? 0) * 60000;
+      const nextAt = nextOccurrence(s, new Date(now));
       await tx.employeeSchedule.update({
         where: { id: s.id },
-        data: period
-          ? {
-              nextAt: new Date(
-                s.nextAt.getTime() +
-                  (1 + Math.floor((now - s.nextAt.getTime()) / period)) *
-                    period,
-              ),
-            }
-          : { enabled: false },
+        data: {
+          lastRunId: receipt.runId,
+          lastAt: s.nextAt,
+          remaining: s.remaining === null ? null : s.remaining - 1,
+          ...(nextAt ? { nextAt } : { enabled: false }),
+        },
       });
     });
   }

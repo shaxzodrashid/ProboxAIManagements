@@ -1,0 +1,20 @@
+{
+  "name": "proboxai-local",
+  "interface": {
+    "displayName": "ProboxAI"
+  },
+  "plugins": [
+    {
+      "name": "proboxai",
+      "source": {
+        "source": "local",
+        "path": "."
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

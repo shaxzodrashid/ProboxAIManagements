@@ -3,6 +3,14 @@ import { createHash } from "node:crypto";
 import { sessionTarget, type SessionTarget } from "./employee-session-policy";
 import { designTarget, type DesignTarget } from "./employee-design-review";
 import { browserTarget, type BrowserTarget } from "./employee-browser";
+import {
+  documentTarget,
+  readTarget,
+  type DocumentTarget,
+  type ReadTarget,
+} from "./employee-documents";
+import { questionTarget, type QuestionTarget } from "./employee-questions";
+import { scheduleRule, type ScheduleRule } from "./employee-calendar";
 
 export const capabilities = [
   "search",
@@ -14,14 +22,35 @@ export const capabilities = [
   "browser",
 ] as const;
 export type Capability = (typeof capabilities)[number];
-export type StepKind = Capability | "question";
+export type StepKind =
+  Capability | "question" | "document" | "read_file" | "schedule";
+export function delegatedStep(kind: string, grants: string[]) {
+  return (
+    [
+      "plan",
+      "question",
+      "summary",
+      "chat",
+      "route",
+      "read_file",
+      "schedule",
+    ].includes(kind) || grants.includes(kind === "document" ? "analysis" : kind)
+  );
+}
 export interface PlanStep {
   key: string;
   kind: StepKind;
   title: string;
   instruction: string;
   dependencies: string[];
-  target?: SessionTarget | DesignTarget | BrowserTarget;
+  target?:
+    | SessionTarget
+    | DesignTarget
+    | BrowserTarget
+    | QuestionTarget
+    | DocumentTarget
+    | ScheduleRule
+    | ReadTarget;
 }
 export type Plan = { answer: string } | { steps: PlanStep[]; resume?: true };
 export const fingerprint = (parts: unknown[]) =>
@@ -63,12 +92,27 @@ export function validatePlan(value: unknown): Plan {
             "target",
           ].includes(k),
       ) ||
-      (!["session", "design_review", "browser"].includes(s.kind) &&
+      (![
+        "session",
+        "design_review",
+        "browser",
+        "document",
+        "read_file",
+        "schedule",
+        "question",
+      ].includes(s.kind) &&
         s.target !== undefined) ||
       typeof s.key !== "string" ||
       !/^[a-z][a-z0-9_-]{0,39}$/.test(s.key) ||
       known.has(s.key) ||
-      ![...capabilities, "question"].includes(s.kind) ||
+      (s.kind === "schedule" && p.steps.length !== 1) ||
+      ![
+        ...capabilities,
+        "question",
+        "document",
+        "read_file",
+        "schedule",
+      ].includes(s.kind) ||
       !plain(s.title, 160) ||
       !plain(s.instruction, 6000) ||
       !Array.isArray(s.dependencies) ||
@@ -92,11 +136,19 @@ export function validatePlan(value: unknown): Plan {
         : {}),
       ...(s.kind === "design_review" ? { target: designTarget(s.target) } : {}),
       ...(s.kind === "browser" ? { target: browserTarget(s.target) } : {}),
+      ...(s.kind === "document" ? { target: documentTarget(s.target) } : {}),
+      ...(s.kind === "read_file" ? { target: readTarget(s.target) } : {}),
+      ...(s.kind === "schedule" ? { target: scheduleRule(s.target) } : {}),
+      ...(s.kind === "question" && s.target !== undefined
+        ? { target: questionTarget(s.target) }
+        : {}),
     });
   }
   if (
     p.resume === true &&
-    steps.some((s) => !["question", "search", "browser"].includes(s.kind))
+    steps.some(
+      (s) => !["question", "search", "browser", "read_file"].includes(s.kind),
+    )
   )
     throw invalid();
   return { steps, ...(p.resume === true ? { resume: true as const } : {}) };

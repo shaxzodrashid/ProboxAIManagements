@@ -37,6 +37,19 @@ const message = object({
   replyToId: nullable(id),
   createdAt: date,
   sources: array(source),
+  attachments: array(
+    object({
+      id,
+      messageId: id,
+      name: string,
+      mime: string,
+      size: integer,
+      sha256: string,
+      libraryRevisionId: nullable(id),
+      truncated: bool,
+      href: string,
+    }),
+  ),
 });
 export const settingsResponse = object({
   id,
@@ -74,6 +87,7 @@ const target = object(
     taskId: string,
     jobId: string,
     inputRevisionIds: array(id),
+    attachmentIds: array(id),
     plugin: { type: "string", enum: ["image-editor", "video"] },
   },
   ["taskId", "jobId", "inputRevisionIds"],
@@ -88,6 +102,25 @@ const work = object({
   dependencies: array(string),
   model: nullable(string),
   result: nullable(string),
+  question: nullable(question),
+  schedule: nullable(
+    object({
+      rule: object(
+        {
+          brief: string,
+          timezone: string,
+          nextAt: date,
+          weekdays: array(integer),
+          localTime: string,
+          intervalMinutes: integer,
+          remaining: integer,
+          until: date,
+        },
+        ["brief", "timezone"],
+      ),
+      first: date,
+    }),
+  ),
   attempts: integer,
   retryAt: nullable(date),
   target: nullable(target),
@@ -131,6 +164,12 @@ const schedule = object({
   brief: string,
   nextAt: date,
   intervalMinutes: nullable(integer),
+  localTime: nullable(string),
+  weekdays: array(integer),
+  remaining: nullable(integer),
+  until: nullable(date),
+  lastAt: nullable(date),
+  lastRunId: nullable(id),
   timezone: string,
 });
 export const inboxResponse = object({
@@ -147,6 +186,7 @@ export const inboxResponse = object({
     autoReview: bool,
     avatars: bool,
     memory: bool,
+    attachments: object({ count: integer, perFile: integer, total: integer }),
     sessionTools: array(string),
     plannerModel: nullable(string),
     workerModel: nullable(string),

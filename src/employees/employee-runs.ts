@@ -7,7 +7,8 @@ import {
   Prisma,
 } from "@prisma/client";
 import { randomUUID } from "node:crypto";
-import { Tx, unavailable } from "./employee-access";
+import { Tx, unavailable, employeeAccess, ownerOf } from "./employee-access";
+import { ownerAnswer, questionOptions } from "./employee-questions";
 import { fingerprint, validTimezone } from "./employee-contract";
 import { EmployeeMessageDto } from "./employee.dto";
 import {
@@ -18,7 +19,11 @@ import {
 } from "./employee-search";
 import { authorizedAssignment, sessionTarget } from "./employee-session-policy";
 import { mediaVersion } from "./employee-revisions";
-import { noteCommand, saveMemory, memoryVersion } from "./employee-memory";
+import {
+  memoryIntent,
+  applyMemoryIntent,
+  memoryVersion,
+} from "./employee-memory";
 import {
   focusForChat,
   messageMode,
@@ -27,6 +32,8 @@ import {
 } from "./employee-chat";
 import { understood } from "./employee-conversation";
 import type { Output } from "./employee-routing";
+import { scheduleList } from "./employee-calendar";
+import { attach, fileRef, type PreparedFile } from "./employee-attachments";
 
 export const stoppedRuns = [
   "completed",
@@ -178,16 +185,32 @@ export async function admit(
   dto: EmployeeMessageDto,
   origin = "owner",
   occurrenceKey?: string,
+  files: PreparedFile[] = [],
 ) {
-  const text = dto.text.trim();
+  const supplied = dto.text?.trim();
+  if (!supplied && !files.length)
+    throw new BadRequestException("Include a message or file");
+  const text =
+    supplied ||
+    {
+      en: "Inspect the attached files and briefly explain what they contain.",
+      uz: "Biriktirilgan fayllarni ko‘rib chiqing va mazmunini qisqacha tushuntiring.",
+      ru: "Просмотрите вложения и кратко опишите их содержимое.",
+    }[dto.language ?? "en"];
   dto = {
     ...dto,
+    text,
+    ...(!supplied && !dto.mode && !dto.replyToId && !dto.reviseRunId
+      ? { mode: "chat" as const }
+      : {}),
     replyToId: dto.replyToId?.toLowerCase(),
     reviseRunId: dto.reviseRunId?.toLowerCase(),
   };
   const timezone = dto.timezone ?? "UTC";
   validTimezone(timezone);
   const { mode, language } = messageMode(dto, origin);
+  if (files.length && mode === "status")
+    throw new BadRequestException("Status does not take attachments");
   const requestKey =
     e.id + ":" + (occurrenceKey ?? dto.requestId.toLowerCase());
   const inputHash = fingerprint([
@@ -197,6 +220,15 @@ export async function admit(
     dto.reviseRunId ?? null,
     dto.expectedRevision ?? null,
     dto.impactKeys?.slice().sort() ?? null,
+    ...(files.length
+      ? [
+          files.map((f) => [
+            f.name,
+            f.sha256,
+            ...(f.libraryRevisionId ? [f.libraryRevisionId] : []),
+          ]),
+        ]
+      : []),
     ...(dto.mode || dto.focusRunId || dto.language
       ? [
           dto.mode ?? null,
@@ -232,21 +264,28 @@ export async function admit(
     throw new ConflictException("Employee is paused");
   const note =
     origin === "owner" &&
+    !files.length &&
     (mode === "work" || mode === "route") &&
-    !dto.replyToId &&
     !dto.reviseRunId &&
     !dto.focusRunId
-      ? noteCommand(text)
+      ? await memoryIntent(tx, e, text, dto.replyToId)
       : null;
   // Retain the receipt and the input digest, never a second searchable copy of
   // the note. Corrections and forgetting can invalidate the original citation.
-  const commandText = note
-    ? {
-        en: "Save to project memory",
-        uz: "Loyiha xotirasiga saqlash",
-        ru: "Сохранить в памяти проекта",
-      }[language]
-    : text;
+  const commandText =
+    note?.action === "forget"
+      ? {
+          en: "Forget this memory",
+          uz: "Bu eslatmani unutish",
+          ru: "Забыть эту заметку",
+        }[language]
+      : note
+        ? {
+            en: "Save to project memory",
+            uz: "Loyiha xotirasiga saqlash",
+            ru: "Сохранить в памяти проекта",
+          }[language]
+        : text;
   const focus = mode === "work" ? null : await focusForChat(tx, e, dto);
   const prior = dto.reviseRunId
     ? await tx.employeeRun.findFirst({
@@ -279,19 +318,67 @@ export async function admit(
   )
     throw new BadRequestException("A revision target is required");
   let topicId = prior?.topicId ?? focus?.topicId;
+  let direct:
+    { work: EmployeeWork & { run: EmployeeRun }; answer: string } | undefined;
   let quotedRefs: ReturnType<typeof sourceRefs> = [];
   if (dto.replyToId) {
     const anchor = await tx.employeeMessage.findFirst({
       where: { id: dto.replyToId, topic: { employeeId: e.id } },
-      select: { topicId: true, resultWork: { select: { sourceRefs: true } } },
+      select: {
+        topicId: true,
+        replyToId: true,
+        resultWork: { include: { run: true } },
+        attachments: {
+          select: { id: true, sha256: true },
+          orderBy: { position: "asc" },
+        },
+      },
     });
     if (!anchor) throw unavailable();
-    quotedRefs = sourceRefs(anchor.resultWork?.sourceRefs);
+    quotedRefs = [
+      ...anchor.attachments.map(fileRef),
+      ...sourceRefs(anchor.resultWork?.sourceRefs),
+    ];
     if (topicId && topicId !== anchor.topicId)
       throw new ConflictException(
         "Reply and revision belong to different topics",
       );
     topicId = anchor.topicId;
+    const q = anchor.resultWork;
+    if (mode === "route" && q?.kind === "question" && !dto.focusRunId) {
+      const number = supplied && /^([0-9]{1,3})[.)]?$/.exec(supplied);
+      const custom = supplied && /^\/answer\s+([\s\S]+)$/iu.exec(supplied);
+      if ((number && questionOptions(q).length) || custom || !supplied) {
+        if (
+          q.state !== "review" ||
+          q.run.policyRevision !== e.revision ||
+          q.run.topicId !== topicId ||
+          q.run.messageId !== anchor.replyToId ||
+          stoppedRuns.includes(q.run.status)
+        )
+          throw new ConflictException("Question is no longer current");
+        if (quotedRefs.length) {
+          const grants = await employeeAccess(tx, ownerOf(e), e.projectId);
+          if (
+            (await searchSources(tx, e, grants, { q: "" }, quotedRefs))
+              .length !== quotedRefs.length
+          )
+            throw new ConflictException("SOURCE_CHANGED");
+        }
+        const answer = custom
+          ? ownerAnswer(q, custom[1])
+          : number
+            ? ownerAnswer(q, undefined, Number(number[1]))
+            : {
+                en: "I attached the requested files.",
+                uz: "So‘ralgan fayllarni biriktirdim.",
+                ru: "Прикрепляю запрошенные файлы.",
+              }[language];
+        if (answer.length > 3000)
+          throw new BadRequestException("Answer is too long");
+        direct = { work: q, answer };
+      }
+    }
   }
   const subjectTopic = dto.replyToId ? topicId : undefined;
   if (!topicId)
@@ -303,9 +390,9 @@ export async function admit(
   const message = await tx.employeeMessage.create({
     data: {
       topicId,
-      text: commandText,
+      text: direct?.answer ?? commandText,
       timezone,
-      role: origin,
+      role: direct ? "decision" : origin,
       authorName: origin === "owner" ? "Owner" : e.name,
       replyToId: dto.replyToId ?? prior?.messageId ?? focus?.messageId,
       requestKey,
@@ -316,7 +403,7 @@ export async function admit(
     data: {
       messageId: message.id,
       lane: mode === "work" && !note ? "work" : "chat",
-      ...(mode === "status" || note ? { status: "completed" } : {}),
+      ...(mode === "status" || note || direct ? { status: "completed" } : {}),
       topicId,
       initiativeId: prior?.initiativeId ?? randomUUID(),
       revision: (prior?.revision ?? 0) + 1,
@@ -325,6 +412,42 @@ export async function admit(
       limit: 0,
     },
   });
+  if (files.length)
+    quotedRefs.unshift(...(await attach(tx, e, message.id, files)));
+  quotedRefs = [
+    ...new Map(
+      quotedRefs.map((ref) => [ref.type + ":" + ref.id, ref]),
+    ).values(),
+  ];
+  if (direct) {
+    const { work, answer } = direct;
+    const updated = await tx.employeeWork.updateMany({
+      where: {
+        id: work.id,
+        runId: work.runId,
+        state: "review",
+        fence: work.fence,
+      },
+      data: {
+        state: "done",
+        result: answer,
+        decision: "answer",
+        reviewerId: e.ownerId,
+        reviewedAt: new Date(),
+        fence: { increment: 1 },
+        sourceRefs: refsJson(quotedRefs),
+      },
+    });
+    if (!updated.count)
+      throw new ConflictException("Question is no longer current");
+    await refreshRun(tx, e, work.run);
+    return {
+      messageId: message.id,
+      topicId,
+      runId: run.id,
+      revision: run.revision,
+    };
+  }
   if (mode === "route" && !note) {
     await tx.employeeWork.create({
       data: {
@@ -346,15 +469,24 @@ export async function admit(
     return { messageId: message.id, topicId, runId: run.id, revision: 1 };
   }
   if (note) {
-    const saved = await saveMemory(tx, e, randomUUID(), {
-      ...note,
-      sourceMessageId: message.id,
-    });
-    const result = {
-      en: "I saved this in your private project memory.",
-      uz: "Buni loyihadagi shaxsiy xotirangizga saqladim.",
-      ru: "Я сохранил эту заметку в вашей личной памяти проекта.",
-    }[language];
+    const saved = await applyMemoryIntent(tx, e, note, message.id);
+    const result = !saved
+      ? {
+          en: "I removed that private memory.",
+          uz: "Shaxsiy eslatmani o‘chirdim.",
+          ru: "Я удалил эту личную заметку.",
+        }[language]
+      : note.action === "correct"
+        ? {
+            en: "I updated that private memory.",
+            uz: "Shaxsiy eslatmani yangiladim.",
+            ru: "Я обновил эту личную заметку.",
+          }[language]
+        : {
+            en: "I saved this in your private project memory.",
+            uz: "Buni loyihadagi shaxsiy xotirangizga saqladim.",
+            ru: "Я сохранил эту заметку в вашей личной памяти проекта.",
+          }[language];
     const receipt = await tx.employeeWork.create({
       data: {
         runId: run.id,
@@ -364,9 +496,11 @@ export async function admit(
         instruction: commandText,
         state: "done",
         result,
-        sourceRefs: refsJson([
-          { type: "memory", id: saved.id, version: memoryVersion(saved) },
-        ]),
+        sourceRefs: refsJson(
+          saved
+            ? [{ type: "memory", id: saved.id, version: memoryVersion(saved) }]
+            : [],
+        ),
       },
     });
     await notice(tx, e, run, "memory", result, "employee", receipt.id);
@@ -378,14 +512,15 @@ export async function admit(
     };
   }
   if (mode === "status") {
-    const current = await workProgress(tx, e, focus, subjectTopic);
-    await notice(
-      tx,
-      e,
-      run,
-      "status",
-      progressText(current, language, timezone),
-    );
+    const response =
+      text.toLowerCase() === "/schedules"
+        ? await scheduleList(tx, e, language)
+        : progressText(
+            await workProgress(tx, e, focus, subjectTopic),
+            language,
+            timezone,
+          );
+    await notice(tx, e, run, "status", response);
     return {
       messageId: message.id,
       topicId,
@@ -449,6 +584,30 @@ export async function queueBrief(
     : (prior?.work.filter((s) => s.kind !== "plan" && s.kind !== "route") ??
       []);
   if (prior) {
+    // A revision may arrive before the first plan, or after the initial
+    // upload has fallen outside the transcript. Keep its live inputs.
+    const files = await tx.employeeAttachment.findMany({
+      where: {
+        message: {
+          role: "owner",
+          topic: { employeeId: e.id },
+          run: {
+            initiativeId: prior.initiativeId,
+            revision: { lte: prior.revision },
+          },
+        },
+      },
+      orderBy: [{ message: { sequence: "desc" } }, { position: "asc" }],
+      take: 12,
+      select: { id: true, sha256: true },
+    });
+    const present = new Set(
+      quotedRefs.filter((r) => r.type === "attachment").map((r) => r.id),
+    );
+    quotedRefs = [
+      ...quotedRefs,
+      ...files.filter((f) => !present.has(f.id)).map(fileRef),
+    ];
     await tx.employeeRun.update({
       where: { id: prior.id },
       data: { status: "superseded" },
@@ -464,6 +623,31 @@ export async function queueBrief(
       for (const s of steps)
         if (s.dependencies.some((k) => impacted.has(k))) impacted.add(s.key);
     for (const s of steps) {
+      if (
+        impacted.has(s.key) &&
+        s.kind === "document" &&
+        s.state === "done" &&
+        s.artifactId
+      ) {
+        if (!e.capabilities.includes("analysis"))
+          throw new ConflictException("CAPABILITY_NOT_DELEGATED");
+        await tx.employeeWork.create({
+          data: {
+            runId: run.id,
+            key: s.key,
+            kind: s.kind,
+            title: s.title,
+            instruction:
+              "Return a complete new file incorporating the owner's correction. Preserve other details. Original request: " +
+              s.instruction,
+            dependencies: s.dependencies,
+            target: s.target ?? Prisma.DbNull,
+            replacesWorkId: s.id,
+            sourceRefs: refsJson([...sourceRefs(s.sourceRefs), ...quotedRefs]),
+          },
+        });
+        continue;
+      }
       // Revisions always have a new work key for the effect. Only a previous
       // verified private draft or this employee's own delivered media can be
       // updated in place. Shared Tasks and uncertain writes stay reconciled.

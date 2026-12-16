@@ -2,6 +2,9 @@ import { Injectable, OnModuleDestroy, Optional } from "@nestjs/common";
 import { startVideoBroker, videoSelector } from "../plugins/video-broker";
 import { managedGoogleFonts } from "../plugins/plugin-settings";
 import { ProjectPlugins } from "../plugins/project-plugins.service";
+import { ContextBroker } from "../plugins/context/broker";
+import { contextPolicy } from "../plugins/context/contract";
+import { contextSelector } from "../plugins/plugin-types";
 import {
   employeeToolConfig,
   type Delegation,
@@ -70,6 +73,8 @@ export interface RunnerOptions {
   archiveToDatabase?: boolean;
   sessionId: string;
   turnId?: string;
+  runOwner?: string;
+  contextInstalled?: boolean;
   beforeSpawn?: () => Promise<boolean>;
   cwd: string;
   sandbox: SessionSandbox;
@@ -123,6 +128,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
   constructor(
     private readonly paths: WorkspacePathPolicy,
     @Optional() private readonly plugins?: ProjectPlugins,
+    @Optional() private readonly context?: ContextBroker,
   ) {}
 
   async start(
@@ -278,6 +284,9 @@ export class ProboxAiRunner implements OnModuleDestroy {
     );
     const projectEditor = !!editorInstall;
     const video = profile?.installs.find((p) => p.selector === videoSelector);
+    const contextInstall = profile?.installs.find(
+      (p) => p.selector === contextSelector && contextPolicy(p) !== "deny",
+    );
     const mediaWorkspace = projectEditor || !!video || !!delegation;
     if (managed && !employee && (!profile || !mediaWorkspace))
       throw new Error(
@@ -302,6 +311,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
     let command: ProcessCommand | undefined;
     let child: ChildProcessWithoutNullStreams | undefined;
     let videoBroker: Awaited<ReturnType<typeof startVideoBroker>> | undefined;
+    let contextBroker: Awaited<ReturnType<ContextBroker["open"]>> | undefined;
     try {
       if (
         (profile || pilotEditor) &&
@@ -346,6 +356,21 @@ export class ProboxAiRunner implements OnModuleDestroy {
             sandbox !== "read-only",
             managed?.inputs,
           );
+        if (contextInstall) {
+          if (!this.context || !options.turnId || !options.runOwner)
+            throw new Error("Project context requires a leased Session turn");
+          contextBroker = await this.context.open(
+            {
+              ...actor,
+              sessionId: options.sessionId,
+              turnId: options.turnId,
+              runOwner: options.runOwner,
+              installationId: contextInstall.id,
+            },
+            contextInstall,
+          );
+          if (options.beforeSpawn && !(await options.beforeSpawn())) return -1;
+        }
         // Profile flags come last. Preserve MCP OAuth and personal logins,
         // but never let the profile persist an installation API key.
         const pluginConfig = openaiApiKey
@@ -362,6 +387,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
             imageEditorWorkspace: mediaWorkspace,
             imageEditorFonts: managedGoogleFonts(editorInstall),
             videoSocket: videoBroker?.volume,
+            contextSocket: contextBroker?.path,
             ...(managed ? { managedInputs: managed.inputs } : {}),
             mounts: [
               catalog.path,
@@ -463,12 +489,13 @@ export class ProboxAiRunner implements OnModuleDestroy {
       });
     } finally {
       if (!child) {
+        await contextBroker?.stop();
         await videoBroker?.stop();
         await catalog?.dispose();
-      } else if (videoBroker) {
-        const broker = videoBroker;
+      } else if (videoBroker || contextBroker) {
         child.once("close", () => {
-          void broker.stop();
+          void contextBroker?.stop();
+          void videoBroker?.stop();
         });
       }
     }
@@ -509,6 +536,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
         prompt,
         attachments,
         videoInstalled: !!video,
+        contextInstalled: !!contextBroker,
         imageEditor:
           projectEditor || pilotEditor || employeeEditor
             ? {
@@ -547,6 +575,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
       },
       {
         isolatedRunner: isolated,
+        approveContext: contextBroker?.approve,
         workspaceMcpServer: pilotEditor ? "image-editor" : undefined,
         pluginServers: delegation
           ? [delegation.tool]

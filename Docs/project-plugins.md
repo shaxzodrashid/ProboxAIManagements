@@ -2,6 +2,44 @@
 
 A project installs a complete Codex marketplace package. Membership and `projects.read` permit browsing and connecting. Installing, removing and editing tool policies also require `projects.update`. The existing `projects.manage-all` permission grants project scope inside the user's workspace. An installation pins the selected package version and content digest. Each user's Codex login, MCP OAuth store and native thread history live in a private runtime volume for that user and project. Fixed credentials are encrypted in PostgreSQL with the project, user, installation and dependency bound to the ciphertext.
 
+## ProboxAI Context
+
+In the selected project, open **Settings → Installation → Plugins → Marketplace → ProboxAI Context**. Install `proboxai@proboxai-local` and use **Check capabilities**. A project manager installs it once. Each member's next AI Session turn uses that member's access with no separate login. The four tools are read-only. Project approvals apply to this package just as they do to other project plugins.
+
+Try “Find the latest decision about shipping in Spaces and our chats. Check the related tasks and cite the sources.” Select `$proboxai` to mention the package explicitly. The plugin skill explains how to find, open and cite evidence. The Session can use the tools on demand without loading entire conversations into a prompt.
+
+| Tool       | Useful input                                                | Result                                                                                    |
+| ---------- | ----------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `overview` | `{}`                                                        | Project, current board task and Session when visible, accessible sources and chat scope   |
+| `search`   | `{"query":"shipping","sources":["article","draft","task"]}` | Ranked excerpts with dates, references, links where available, match reasons and versions |
+| `search`   | `{"assignee":"me","taskState":"active"}`                    | Tasks including board-local column, priority, human completion and deadline               |
+| `read`     | `{"ref":"article:<uuid>","version":"<returned version>"}`   | Original text and related references, up to 8,000 Unicode characters per page             |
+| `timeline` | `{"parent":"thread:<uuid>","anchor":"response:<uuid>"}`     | Chronological context around one message, with earlier and later page anchors             |
+
+Use `nextOffset` with unchanged inputs to continue a search or read. Search pages show current data, so a change can reorder results. A changed version during a read requires restarting from offset zero. For conversations, pass the returned `before` or `after` value as `anchor` with that direction. A timeline defaults to the most recent exchange. Search within a task to find its comments, checklist and threads. Use a full reference to disambiguate short keys.
+
+### Search and visibility
+
+- Exact references, project links, UUIDs, `TASK-42` and `#S-042` bypass approximate matching. Double quotes select literal text after normalization. Other queries combine phrases, keyword coverage, multilingual aliases and near title spellings. Omit the query to browse. Use ISO timestamps with an explicit offset for inclusive `since` and exclusive `until`.
+- Text search works without an employee, embeddings or a model key. The optional [E5 search service](project-employee.md) supplements matches for a project in calibrated canary mode and the requester's enabled employee index. It verifies current source revisions and hashes. The plugin never creates a new index or changes rollout settings. Missing coverage and encoder failures fall back to live text. A shadow index does not affect answers.
+- Spaces includes approved, current publications and the requester's private drafts. Shared tasks retain the selected board's column. A shared link grants no Session transcript access. Transcripts include the user's prompt and completed assistant snapshots for Sessions the requester manages on the original board. The tool reports incomplete snapshots. It excludes model reasoning, command output, private tool results and encrypted input. Project people expose public names and usernames. Library results describe visible files and jobs, including job briefs. They do not download file contents.
+- Project employee topics, messages and memories are private to their owner. A human group is independent of any project. To include one group for one turn, the **requester** enters `group:<group UUID>` on its own line, or `group:<group UUID>/<topic UUID>` for a specific topic. Only that partition and the requester's admitted history are available. Group lookup cannot enumerate memberships or direct messages.
+- A call rechecks the installation and tool policy, running turn, runner lease, requesting account, membership and source grants. A prompt rule requires a one-time approval for the same arguments. Use a Session that supports interactive approvals for prompted tools. Removing access blocks subsequent calls. Already delivered evidence can remain in the native thread and in the assistant's answer. ProboxAI's tool events omit the lookup arguments and response bodies.
+
+### Worker and verification
+
+The [marketplace bundle](../deploy/proboxai-context) ships with the backend. Use the existing Linux plugin worker with Node and a Codex CLI that supports portable Agent Plugins. The API and local Docker daemon must share the release path and the service account's home directory. The worker receives the public package read-only. A running project turn also receives one Unix socket mounted at `/run/proboxai-context.sock`. The API owns the socket and closes it with the worker. Management commands and autonomous employee workers receive no context socket. The worker needs no database, search or API credentials for this plugin.
+
+Deploy the backend through its normal release workflow, including the `deploy` directory. There is no new migration or worker image build. Custom release tooling must make the static bundle readable to the worker UID while keeping the parent release directory private. Use a current migrated database with the existing `pg_trgm` and `employee_lexical_key` migrations. Standalone marketplace installation outside a ProboxAI Session supports discovery only.
+
+For local acceptance, set `PROBOXAI_CONTEXT_TEST_DATABASE` to a **disposable migrated** PostgreSQL database named `context_test` on `127.0.0.1`. Set `PROBOXAI_PLUGIN_TEST_BIN` to the Codex executable. The native test uses a disposable profile and a local Responses fixture. For the optional offline semantic check, set `EMPLOYEE_TEST_E5_PYTHON` and `EMPLOYEE_TEST_E5_MODEL` to the verified interpreter and weights directory. The test threshold exercises routing only.
+
+```sh
+pnpm exec jest --runInBand --runTestsByPath test/context.spec.ts test/context.integration.spec.ts test/context.codex.spec.ts
+```
+
+On a deployed worker, verify with an authorized test project. Open a Session, search for a known Space article, follow its reference and request a task timeline. Check that another member's private draft cannot be found and that a removed installation stops serving reads.
+
 ## Install Image Editor in a project
 
 For managed Google Fonts, see the [worker and font service rollout](../deploy/google-fonts/README.md).
@@ -73,7 +111,7 @@ scheduled tasks in the inventory are package declarations.
 }
 ```
 
-An empty rule set restores the package default. The bundled local Image Editor server uses `approve`. Other dependencies use `prompt`. A server-wide deny disables that server. Individual denies remove tools from discovery. A native server may still impose its own authorization requirements. MCP prompts use the existing live-session interaction endpoints. Project policy and connection changes apply when the next Codex process starts. A running turn keeps its policy snapshot. Use session interruption when an in-flight operation must stop.
+An empty rule set restores the package default. The bundled local Image Editor, Video and ProboxAI Context servers use `approve`. Other dependencies use `prompt`. A server-wide deny disables that server. Individual denies remove tools from discovery. A native server may still impose its own authorization requirements. MCP prompts use the existing live-session interaction endpoints. Project policy and connection changes apply when the next Codex process starts. A running turn keeps its native policy snapshot. The Context broker also checks current restrictions on every call. Use session interruption when an in-flight operation must stop.
 
 Interactive editors submit the rules they originally read as `expectedRules` alongside the replacement `rules`. The API compares them under the project lock and returns HTTP 409 with `PLUGIN_POLICY_CHANGED` if another manager saved first. Install confirmation can similarly send `expectedVersion` with its selector. A changed package returns HTTP 409 with `PLUGIN_PACKAGE_CHANGED`.
 

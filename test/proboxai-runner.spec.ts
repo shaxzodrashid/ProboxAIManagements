@@ -6,7 +6,12 @@ import os = require("node:os");
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { settingsFor } from "../src/plugins/plugin-settings";
-import { type Install, imageEditorSelector } from "../src/plugins/plugin-types";
+import {
+  type Install,
+  imageEditorSelector,
+  contextSelector,
+} from "../src/plugins/plugin-types";
+import { version as contextVersion } from "../src/plugins/context/contract";
 import { videoSelector } from "../src/plugins/video-broker";
 import {
   type LaunchOptions,
@@ -213,6 +218,87 @@ describe("ProboxAiRunner start", () => {
     await Promise.all(
       archiveDirectories.map((directory) => rm(directory, { recursive: true })),
     );
+  });
+
+  it("binds the Context socket only to the leased project turn and cleans up before a failed spawn", async () => {
+    const home = process.env.PROBOXAI_ARCHIVE_DIR!;
+    jest.spyOn(os, "homedir").mockReturnValue(home);
+    const catalog = join(home, "models.json");
+    await writeFile(catalog, '{"models":[]}');
+    jest.replaceProperty(process, "env", {
+      ...process.env,
+      CODEX_PROVIDER_CATALOG: catalog,
+    });
+    const cwd = join(home, "project"),
+      actor = { projectId: "delivery", userId: "owner" };
+    const install: Install = {
+      id: "context",
+      selector: contextSelector,
+      version: contextVersion,
+      approvals: [],
+      inventory: {
+        digest: "",
+        description: null,
+        skills: [],
+        hooks: [],
+        apps: [],
+        appTemplates: [],
+        scheduledTasks: [],
+        onboardingSkill: null,
+        dependencies: [{ name: "proboxai", kind: "none" }],
+      },
+    };
+    const stop = jest.fn();
+    const open = jest.fn(async () => ({ path: "test-socket", stop }));
+    const command = jest.fn(
+      (_actor: unknown, _args: string[], _options: LaunchOptions) => {
+        throw new Error("Stop before spawn");
+      },
+    );
+    const runner = new ProboxAiRunner(
+      {
+        assertAllowedPath: jest.fn(),
+        executionDirectory: async () => ({ valid: true, normalizedPath: cwd }),
+      } as never,
+      {
+        session: async () => ({
+          installs: [install],
+          settings: settingsFor(actor, [install], [], []),
+        }),
+        worker: { command },
+      } as never,
+      { open } as never,
+    );
+    const input = {
+      sessionId: "session",
+      turnId: "turn",
+      runOwner: "lease",
+      cwd,
+      sandbox: "read-only" as const,
+      archiveToDatabase: true,
+      prompt: "Search Spaces",
+      providerId: "fixture",
+      pluginActor: actor,
+    };
+    await expect(runner.start(input, jest.fn())).rejects.toThrow(
+      "Stop before spawn",
+    );
+    expect(open).toHaveBeenCalledWith(
+      {
+        ...actor,
+        sessionId: "session",
+        turnId: "turn",
+        runOwner: "lease",
+        installationId: "context",
+      },
+      install,
+    );
+    expect(command.mock.calls[0]![2]).toMatchObject({
+      contextSocket: "test-socket",
+      writable: false,
+    });
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(spawnMock).not.toHaveBeenCalled();
   });
 
   it.each([

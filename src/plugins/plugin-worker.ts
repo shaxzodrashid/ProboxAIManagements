@@ -45,6 +45,7 @@ export interface LaunchOptions {
   imageEditorWorkspace?: boolean;
   imageEditorFonts?: boolean;
   videoSocket?: string;
+  contextSocket?: string;
   env?: NodeJS.ProcessEnv;
   entrypoint?: string;
   mounts?: string[];
@@ -90,6 +91,16 @@ export class PluginWorker {
     )
       throw workerUnavailable();
     const profile = "probox-plugin-" + profileId(actor);
+    if (
+      options.contextSocket &&
+      (options.employee ||
+        !options.cwd ||
+        options.entrypoint ||
+        args[0] !== "app-server" ||
+        !isAbsolute(options.contextSocket) ||
+        options.contextSocket.includes(","))
+    )
+      throw workerUnavailable();
     const flags = [
       "run",
       "--rm",
@@ -179,6 +190,29 @@ export class PluginWorker {
           options.videoSocket +
           ",target=/run/video,readonly",
       );
+    }
+    // Ship the catalog with the API release. The marketplace itself has no
+    // authority. Only the executing project's turn gets a broker socket.
+    if (
+      !options.employee &&
+      !options.entrypoint &&
+      ["app-server", "plugin"].includes(args[0] ?? "")
+    ) {
+      const source = resolve(__dirname, "../../deploy/proboxai-context");
+      if (source.includes(",")) throw workerUnavailable();
+      const target = "/opt/probox/marketplaces/proboxai";
+      flags.push(
+        "--mount",
+        "type=bind,source=" + source + ",target=" + target + ",readonly",
+      );
+      args = [...args, ...configArgs(contextMarketplace(target))];
+      if (options.contextSocket)
+        flags.push(
+          "--mount",
+          "type=bind,source=" +
+            options.contextSocket +
+            ",target=/run/proboxai-context.sock,readonly",
+        );
     }
     const env = this.dockerEnvironment();
     if (offline) {
@@ -351,6 +385,12 @@ export class PluginWorker {
 }
 export function configArgs(entries: string[]) {
   return entries.flatMap((v) => ["-c", v]);
+}
+export function contextMarketplace(path: string) {
+  return [
+    'marketplaces.proboxai-local.source_type="local"',
+    "marketplaces.proboxai-local.source=" + JSON.stringify(path),
+  ];
 }
 export class PluginRpc {
   private nextId = 0;

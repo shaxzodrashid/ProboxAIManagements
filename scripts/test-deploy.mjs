@@ -103,6 +103,18 @@ function scenario(name, command, expected, check, overrides = {}) {
     );
     if (name === "plugin-launcher-mode") {
       mkdirSync(join(template, "deploy"));
+      const market = join(
+        template,
+        "deploy",
+        "proboxai-context",
+        ".agents",
+        "plugins",
+      );
+      mkdirSync(market, { recursive: true, mode: 0o700 });
+      writeFileSync(join(market, "marketplace.json"), "{}", { mode: 0o600 });
+      writeFileSync(join(template, "deploy", "private"), "private", {
+        mode: 0o600,
+      });
       writeFileSync(
         join(template, "deploy", "plugin-session-bwrap"),
         "fixture",
@@ -378,8 +390,24 @@ scenario("fetch-fail", "restart", 1, unchanged);
 scenario("build-fail", "restart", 1, unchanged);
 scenario("plugin-launcher-mode", "restart", 0, ({ current }) => {
   const launcher = join(current, "deploy", "plugin-session-bwrap");
+  const market = join(
+    current,
+    "deploy",
+    "proboxai-context",
+    ".agents",
+    "plugins",
+  );
   assert.equal(readFileSync(launcher, "utf8"), "fixture");
-  if (!windows) assert.equal(statSync(launcher).mode & 0o777, 0o555);
+  assert.equal(readFileSync(join(market, "marketplace.json"), "utf8"), "{}");
+  if (!windows) {
+    assert.equal(statSync(launcher).mode & 0o777, 0o555);
+    assert.equal(statSync(market).mode & 0o055, 0o055);
+    assert.equal(
+      statSync(join(market, "marketplace.json")).mode & 0o077,
+      0o044,
+    );
+    assert.equal(statSync(join(current, "deploy", "private")).mode & 0o077, 0);
+  }
 });
 scenario("healthy", "stop", 0, ({ root, calls }) => {
   assert.equal(readFileSync(join(root, "active"), "utf8").trim(), "0");

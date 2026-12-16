@@ -102,13 +102,13 @@ const projectTask = `projects/${id}/tasks/${id}`;
 const employee = `projects/${id}/employee`;
 const employeeRoutes: Record<string, RegExp> = {
   GET: new RegExp(
-    `^${employee}(?:/search|/messages/${id}|/memories|/avatar/[a-f0-9]{64})?$`,
+    `^${employee}(?:/search|/messages/${id}|/attachments/${id}|/memories|/avatar/[a-f0-9]{64})?$`,
   ),
   PUT: new RegExp(`^${employee}(?:/memories/${id})?$`),
   POST: new RegExp(
     `^${employee}/(?:messages|schedules|work/${id}/decisions|runs/${id}/control|interactions/${id}/answer)$`,
   ),
-  DELETE: new RegExp(`^${employee}/(?:schedules|memories)/${id}$`),
+  DELETE: new RegExp(`^${employee}/(?:schedules|memories|attachments)/${id}$`),
 };
 const board = `projects/${id}/task-board`;
 const taskDeadline = `tasks/${id}/deadline`;

@@ -193,6 +193,10 @@ case "$command_name" in
     if [[ -f "$candidate/deploy/plugin-session-bwrap" ]]; then
       chmod 0555 -- "$candidate/deploy/plugin-session-bwrap"
     fi
+    if [[ -d "$candidate/deploy/proboxai-context" ]]; then
+      # Only public, static marketplace files are mounted into the worker.
+      chmod -R a+rX -- "$candidate/deploy/proboxai-context"
+    fi
     release_version=$(version "$candidate")
     [[ "$release_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || die 'Production rejects dev/prerelease versions; select a stable main release first' 2
     printf '%s\n' "$revision" >"$candidate/.deployment-commit"

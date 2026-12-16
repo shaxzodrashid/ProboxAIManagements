@@ -8,6 +8,8 @@ import {
   RuntimeSettings,
   imageEditorSelector,
   imageEditorServer,
+  contextSelector,
+  contextServer,
 } from "./plugin-types";
 import { secretVariable } from "./plugin-packages";
 type Table = { [key: string]: string | boolean | string[] | Table };
@@ -70,7 +72,9 @@ export function dependencyPolicy(
     const defaultMode: ToolPolicy["mode"] =
       ((p.selector === imageEditorSelector &&
         dependency.name === imageEditorServer) ||
-        (p.selector === "video@video-local" && dependency.name === "video")) &&
+        (p.selector === "video@video-local" && dependency.name === "video") ||
+        (p.selector === contextSelector &&
+          dependency.name === contextServer)) &&
       dependency.kind === "none" &&
       !dependency.url
         ? "approve"

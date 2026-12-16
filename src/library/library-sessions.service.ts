@@ -62,8 +62,12 @@ export class LibrarySessions {
       );
     await this.inputBudget(tx, p, ids);
   }
-  private async inputBudget(tx: Tx, p: string, ids: readonly string[]) {
-    let size = 0;
+  private async inputBudget(
+    tx: Tx,
+    p: string,
+    ids: readonly string[],
+    size = 0,
+  ) {
     for (const id of ids) {
       const bundle = await inspectionSummary(tx, p, id);
       if (bundle)
@@ -150,10 +154,33 @@ export class LibrarySessions {
     s: string,
     key: string,
     generation: number,
+    attachments: {
+      id: string;
+      sha256: string;
+      size: number;
+      name: string;
+      load: () => Promise<Buffer>;
+    }[] = [],
   ) {
     const { b, revs } = await this.catalog.scope(a, p, async (tx) => {
       const b = await this.check(tx, a, p, s, true);
       if (b.generation !== generation) throw conflict("Worker lease replaced");
+      if (attachments.length) {
+        const ids = b.inputs.map((i) => i.revisionId);
+        if (
+          ids.length + attachments.length > 10 ||
+          attachments.some(
+            (f) => ids.includes(f.id) || !/^[0-9a-f-]{36}$/.test(f.id),
+          )
+        )
+          throw conflict("Invalid pinned inputs");
+        await this.inputBudget(
+          tx,
+          p,
+          ids,
+          attachments.reduce((n, f) => n + f.size, 0),
+        );
+      }
       const revs = await Promise.all(
         b.inputs.map(async (i) => {
           const r = await availableRevision(tx, p, i.revisionId);
@@ -179,11 +206,8 @@ export class LibrarySessions {
       );
       return { b, revs };
     });
-    await prepareWorkspace(
-      key,
-      b.checkpoint,
-      generation,
-      revs.map((r) => ({
+    await prepareWorkspace(key, b.checkpoint, generation, [
+      ...revs.map((r) => ({
         id: r.id,
         inspection: r.inspection,
         name: r.requestedName,
@@ -193,7 +217,8 @@ export class LibrarySessions {
           ? { stream: () => this.storage.openStream(r.objectKey) }
           : {}),
       })),
-    );
+      ...attachments,
+    ]);
     return revs.map((r) => ({
       path: "inputs/" + r.id + "/" + r.requestedName,
       revisionId: r.id,

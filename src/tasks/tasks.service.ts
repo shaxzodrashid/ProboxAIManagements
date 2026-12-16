@@ -11,6 +11,30 @@ import { PrismaService } from "../prisma/prisma.service";
 import { readDependency } from "../prisma/read-dependency";
 import { CreateTaskDto } from "./tasks.dto";
 import { createTask, taskCreation } from "./task-creation";
+
+// Keep the execution task list and detail on the same public contract.
+// Employee attribution belongs to the project board's human task projection.
+const taskReadSelection = (workspaceId: string) =>
+  ({
+    id: true,
+    workspaceId: true,
+    title: true,
+    description: true,
+    criteria: true,
+    status: true,
+    creatorId: true,
+    managerId: true,
+    createdAt: true,
+    updatedAt: true,
+    manager: { select: { fullName: true } },
+    sessions: {
+      where: { workspaceId },
+      select: { id: true, status: true, createdAt: true },
+      orderBy: { createdAt: "desc" },
+      take: 1,
+    },
+  }) satisfies Prisma.TaskSelect;
+
 @Injectable()
 export class TasksService {
   constructor(private readonly prisma: PrismaService) {}
@@ -54,25 +78,7 @@ export class TasksService {
                 ? {}
                 : { managerId: actor.id }),
             },
-            select: {
-              id: true,
-              workspaceId: true,
-              title: true,
-              description: true,
-              criteria: true,
-              status: true,
-              creatorId: true,
-              managerId: true,
-              createdAt: true,
-              updatedAt: true,
-              manager: { select: { fullName: true } },
-              sessions: {
-                where: { workspaceId: actor.workspaceId },
-                select: { id: true, status: true, createdAt: true },
-                orderBy: { createdAt: "desc" },
-                take: 1,
-              },
-            },
+            select: taskReadSelection(actor.workspaceId),
           });
           if (!task) throw new NotFoundException("Task not found");
           return task;
@@ -101,15 +107,7 @@ export class TasksService {
     return readDependency("listTasks", () =>
       this.prisma.task.findMany({
         where: { workspaceId, ...(admin ? {} : { managerId: actorId }) },
-        include: {
-          manager: { select: { fullName: true } },
-          sessions: {
-            where: { workspaceId },
-            select: { id: true, status: true, createdAt: true },
-            orderBy: { createdAt: "desc" },
-            take: 1,
-          },
-        },
+        select: taskReadSelection(workspaceId),
         orderBy: { updatedAt: "desc" },
       }),
     );

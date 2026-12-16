@@ -14,6 +14,7 @@ import { ProjectsController } from "../src/projects/projects.controller";
 import { ProjectsService } from "../src/projects/projects.service";
 import { SessionsController } from "../src/sessions/sessions.controller";
 import { SessionsService } from "../src/sessions/sessions.service";
+import { LibrarySessions } from "../src/library/library-sessions.service";
 import { SessionEventsService } from "../src/sessions/session-events.service";
 import { PrismaService } from "../src/prisma/prisma.service";
 import { DepartmentsService } from "../src/departments/departments.service";
@@ -200,6 +201,7 @@ if (databaseUrl) {
           { provide: WorkspacePathPolicy, useValue: {} },
           { provide: ProjectInitializationService, useValue: {} },
           { provide: ProboxAiRunner, useValue: {} },
+          { provide: LibrarySessions, useValue: {} },
           { provide: ModelCatalogService, useValue: {} },
           { provide: TelegramService, useValue: {} },
         ],

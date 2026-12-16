@@ -106,6 +106,54 @@ const routing: RoutingInput = {
   assignments: [],
   moreAssignments: false,
 };
+it.each(["openai", "anthropic", "deepmind"] as const)(
+  "passes native image and scanned PDF parts to %s without mixing them into JSON",
+  async (provider) => {
+    jest.mocked(fetch).mockResolvedValueOnce(Response.json(response[provider]));
+    const files = [
+      { name: "a.jpg", mime: "image/jpeg", data: "aGVsbG8=" },
+      { name: "b.pdf", mime: "application/pdf", data: "cGRm" },
+    ] as const;
+    await model.generate(
+      "plan",
+      await route(provider),
+      context,
+      signal,
+      undefined,
+      [...files],
+    );
+    const body = JSON.parse(String(jest.mocked(fetch).mock.calls[0]![1]!.body));
+    const parts =
+      body.input?.[0].content ??
+      body.messages?.[0].content ??
+      body.contents?.[0].parts;
+    expect(JSON.parse(parts[0].text)).toEqual(context);
+    if (provider === "openai")
+      expect(parts.slice(1)).toEqual([
+        { type: "input_image", image_url: "data:image/jpeg;base64,aGVsbG8=" },
+        {
+          type: "input_file",
+          filename: "b.pdf",
+          file_data: "data:application/pdf;base64,cGRm",
+        },
+      ]);
+    if (provider === "anthropic")
+      expect(parts.slice(1)).toMatchObject([
+        {
+          type: "image",
+          source: { media_type: "image/jpeg", data: "aGVsbG8=" },
+        },
+        {
+          type: "document",
+          source: { media_type: "application/pdf", data: "cGRm" },
+        },
+      ]);
+    if (provider === "deepmind")
+      expect(parts.slice(1)).toEqual(
+        files.map((f) => ({ inlineData: { mimeType: f.mime, data: f.data } })),
+      );
+  },
+);
 it("uses the selected provider for routing and never treats an answer or actions as a decision", async () => {
   jest.mocked(fetch).mockResolvedValueOnce(Response.json(response.anthropic));
   await expect(

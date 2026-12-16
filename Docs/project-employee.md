@@ -50,6 +50,8 @@ All routes use the normal authenticated API under `projects/:projectId/employee`
 | PUT /                         | Create with expectedRevision 0 or update the current mandate by revision                                     |
 | POST /messages                | Send a keyed brief, explicit reply, revision, read-only chat question or live progress request               |
 | GET /messages/:id             | Read the anchored conversation around an authorized message                                                  |
+| GET /attachments/:id          | Download the exact private upload or generated file after a fresh access check                               |
+| DELETE /attachments/:id       | Remove a private file or detach a library revision from this message                                         |
 | GET /search                   | Search native sources by q, optional type, sessionId, limit (1–20), since and until                          |
 | GET /memories                 | List private notes, optionally with q and after, in pages of 50                                              |
 | PUT /memories/:id             | Save a private note using a client UUIDv4 and expectedRevision (0 for creation)                              |
@@ -57,10 +59,57 @@ All routes use the normal authenticated API under `projects/:projectId/employee`
 | POST /work/:id/decisions      | Answer, deny or approve the exact displayed action at its current fence and brief revision                   |
 | POST /interactions/:id/answer | Answer the current managed worker question with its expected version, brief revision and per-question values |
 | POST /runs/:id/control        | Cancel pending work or retry a reconciled blocked step                                                       |
-| POST /schedules               | Save a keyed, timezone-labelled wake with an absolute instant and optional fixed interval                    |
+| POST /schedules               | Schedule one run, a fixed interval, or a local time on selected weekdays                                     |
 | DELETE /schedules/:id         | Disable future occurrences                                                                                   |
 
 Message and schedule keys are UUIDv4. Reusing a key with different input returns 409. A reply alone grants no action. Approved public task content and the exact destination are bound to the review. Private draft creation uses the sponsor's existing draft forest. The work receipt records the employee, sponsor, action, resource identity, revision and content digest.
+
+## File attachments
+
+Send the usual JSON to `POST /messages`. To upload files, send multipart form data to the same route with one `input` field containing the JSON and a repeated `files` part. To reuse existing Project Files, include `inputRevisionIds` in the JSON. These are immutable revision IDs. The server checks file access and the content digest. It keeps the original in the library and links a bounded extract or preview to the message.
+
+```sh
+curl --fail-with-body "$API/projects/$PROJECT_ID/employee/messages" \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  --form-string "input={\"requestId\":\"$REQUEST_ID\",\"text\":\"Compare both reports. Attach a CSV of the differences.\"}" \
+  -F "files=@previous.csv" -F "files=@current.csv"
+```
+
+Use a fresh UUIDv4 for each intent. Retry with the same ID, text, file order, names and bytes. A standalone file without text requests a read-only explanation. A file-only reply to a pending question supplies its answer. A reply to a previous file or result carries its source references forward.
+
+- `runtime.attachments` reports the limits. Uploads and library revisions together may total 6 files, 12 MiB per file, 24 MiB per message. The private quota counts up to 512 MiB of attached sizes per employee, including generated files and linked revisions.
+- `messages[].attachments` supplies the original name, size, MIME type, SHA-256, truncation indicator and authenticated `href` relative to the API root. Follow the returned link for downloads. For a library attachment, delete the **attachment ID** at the employee route to detach it. The library revision remains intact.
+- UTF-8 text, source code, Markdown, CSV, TSV, JSON, PDF, DOCX, XLSX and PPTX are readable. The offline Office reader extracts body text, worksheet cells and cached values, and numbered slides. It does not execute macros or recompute formulas. A separate process reads at most 80 PDF pages. Text extraction stops at 240,000 characters. Large extracts use matching passages, with additional reads by offset during planning.
+- For well-formed CSV and TSV, chat receives row counts and exact decimal summaries for up to ten numeric columns among the first 32. A work request can group by a header and calculate counts, missing values, sums and extrema for up to 50 groups. Truncated extracts, inconsistent row widths, duplicate headers and non-decimal values cannot establish exact totals. Use plain decimal numbers with up to nine fractional digits.
+- PNG, JPEG, WebP and GIF inputs use a metadata-free JPEG preview, up to 1600 px on either side. Only the first frame is used. Uploaded PDFs missing a text layer can use native PDF input on the selected OpenAI, Anthropic or Google model. Availability depends on the model. The chat-completions gateway and linked library PDFs use extracted text. Do not include secrets. Files can be sent to the configured model provider.
+- Uploaded MP3, WAV, OGG, FLAC, MP4, MOV and WebM files can be sent as inline media to the selected Google model. Other routes receive metadata and can use approved specialist inputs. A rejected binary request gets one text-only attempt on the same provider with unavailable inputs marked. A refusal is final.
+- Delegated analysis can return private Markdown, TXT, JSON, CSV and TSV downloads. Revisions create new downloads. Shared tasks and specialist assignments based on attachments need sponsor review, including in unattended mode. The review names any selected private files. The specialist receives just those approved originals as read-only inputs. Library inputs still use `inputRevisionIds`.
+- Removing a source invalidates dependent reads, approvals and late results. This cannot recall bytes already sent to a provider, downloaded or staged in an approved workspace, or undo a completed action. The managed workspace keeps its existing expiry policy.
+
+## Answering questions
+
+Each pending question has its own work ID, revision and fence. A client can display `work.question.options` as buttons and keep a free-text input available. The first option is a suggestion. Nothing is submitted automatically. Send `{"decision":"answer","expectedRevision":1,"expectedFence":1,"option":2}` using the displayed values at `POST /work/:id/decisions`. The option index starts at one. For custom text, replace `option` with `answer`.
+
+In the conversation, reply to the question with its number, a file, or `/answer your text` to resume it without a routing call. Natural replies still work through the router. Questions never approve an action. Independent work can continue while a question waits.
+
+## Scheduled work
+
+Ask the employee to run a task at a future time. The employee presents a single proposal with the exact brief, first occurrence and rule. Only the sponsor can approve this proposal through the existing decision route. A scheduled occurrence or file cannot schedule more work. For direct API creation send a keyed request to `POST /schedules`.
+
+```json
+{
+  "requestId": "7b24769d-bdf0-4c59-a2b8-1b0714587d04",
+  "brief": "Check open launch tasks and summarize blockers.",
+  "timezone": "Asia/Tashkent",
+  "weekdays": [1, 2, 3, 4, 5],
+  "localTime": "09:00",
+  "remaining": 10
+}
+```
+
+ISO weekdays run from Monday (1) through Sunday (7). Local-clock rules skip a nonexistent minute and use only the first instance of a repeated minute. For a single run or fixed interval, replace both calendar fields with an absolute `nextAt` and optional `intervalMinutes`. Use `until` for an inclusive absolute cutoff and `remaining` to limit actual starts. Missed occurrences coalesce. An unresolved run prevents overlapping copies of that schedule.
+
+Ask what is scheduled or send `/schedules` for the next ten entries without a provider call. The authorized snapshot lists active schedules with `lastRunId` and `lastAt`. Disabling a schedule stops future starts. Use run control separately to cancel work already admitted.
 
 ## Chat and execution
 
@@ -116,6 +165,14 @@ Open **Project memory → New note** to save a preference, procedure, fact or de
 
 Notes belong to the current employee, project and sponsor. Up to eight pinned notes and four matching recent notes accompany a brief. A note has a title, up to 2,000 characters of text, a revision and an optional owner message. The current human request wins. Memory cannot confer permission. Obvious credentials are rejected, but owners must keep secrets out of notes. Changes invalidate derived citations. Forgetting deletes the note and its indexed chunks. This does not undo committed tasks, erase original conversations, or revoke a model request already sent.
 
+Typed commands such as `/remember preference: Use short summaries` also accept `procedure`, `decision` and `fact`. Repeating the same note reuses it. Reply to the current memory receipt with `/correct replacement text` or `/forget`. These commands check the exact version and need no provider. Explicit preferences can be used across topics. Related English, Russian and Uzbek terms can recall the same note.
+
+With delegated search, up to three relevant answers from completed work can accompany a new request as dated examples. These are retrieved from the original decision, never granted as new permissions. Superseded assignments and answers based on other private evidence are excluded.
+
+## Deploying attachment and calendar support
+
+Apply `20261215090000_employee_attachments_and_calendar` after the earlier employee migrations. Include `scripts/employee-document.mjs` with the release. Use the locked packages and regenerate Prisma. Upgrade the API and all consumers together before accepting new work kinds. Verify `runtime.attachments`, upload a small synthetic CSV, inspect the download and confirm that another member cannot retrieve it. Run `pnpm test:employee` for the disposable database and simulated provider exercises. The examples here do not enable any production schedules.
+
 ## Verifying the minor release
 
 The change from 0.4.19 to 0.5.0 adds persistent conversation, review and memory operations to the employee API. A sponsor can answer a question and get a finished article, request a correction to that article, and ask for status while the work slot is occupied. The new review policy can pass, escalate and decline different proposals under the same mandate. These are new capabilities. Reduced round trips and avoiding a redundant summary are separate performance improvements.
@@ -158,7 +215,7 @@ Do not point pre-0.5 workers at a database with new chat, review or continuation
 
 The queue survives restarts in PostgreSQL. Workers listen on `probox_employee_ready` with one session-bound database connection each. Transaction commits send a payload-free wakeup. A two-second sweep covers missed notifications, delayed retries, schedules and abandoned leases. Use a direct or session-pooled database connection for low latency. The dispatch pool claims independent ready items in one statement and replenishes a free slot immediately. `PROBOXAI_EMPLOYEE_CONCURRENCY` sets simultaneous dispatches per process and defaults to four. Additional requests stay queued.
 
-There is no daily, per-request or workspace call quota. The old `maxCalls` and `dailyCalls` inputs are ignored. Zero on the corresponding settings and run limit means unmetered. Usage and attempts remain visible. Provider pricing, rate limits, installation availability, connector permissions and any project video spend policy continue to apply. Recurring work accepts positive whole-minute periods. There is no fixed number of schedules or open requests. A recurring schedule coalesces missed intervals while an occurrence is running. A decision on an earlier occurrence does not prevent future checks.
+There is no daily, per-request or workspace call quota. The old `maxCalls` and `dailyCalls` inputs are ignored. Zero on the corresponding settings and run limit means unmetered. Usage and attempts remain visible. Provider pricing, rate limits, installation availability, connector permissions and any project video spend policy continue to apply. There is no fixed number of schedules or open requests. See [Scheduled work](#scheduled-work) for recurrence and overlap behavior.
 
 An authorized inbox or anchored message GET returns a `version`. Pass it as `sinceVersion` on a subsequent read of that same view. The server rechecks access and evidence, then returns only `{version, unchanged: true}` for an exact match. Discard the previous snapshot on identity, project or anchor changes.
 

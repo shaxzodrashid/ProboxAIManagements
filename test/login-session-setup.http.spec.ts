@@ -20,6 +20,7 @@ import { TasksController } from "../src/tasks/tasks.controller";
 import { TasksService } from "../src/tasks/tasks.service";
 import { SessionsController } from "../src/sessions/sessions.controller";
 import { SessionsService } from "../src/sessions/sessions.service";
+import { LibrarySessions } from "../src/library/library-sessions.service";
 import { SessionEventsService } from "../src/sessions/session-events.service";
 import { ModelCatalogService } from "../src/sessions/model-catalog.service";
 import { ProboxAiRunner } from "../src/sessions/proboxai-runner.service";
@@ -246,6 +247,7 @@ if (databaseUrl) {
           { provide: DepartmentsService, useValue: {} },
           { provide: ProjectInitializationService, useValue: {} },
           { provide: ProboxAiRunner, useValue: runner },
+          { provide: LibrarySessions, useValue: {} },
           { provide: TelegramService, useValue: telegram },
           { provide: TelegramBotService, useValue: {} },
         ],

@@ -1890,22 +1890,23 @@ model LibraryEntry {
 }
 
 model LibraryRevision {
-  id            String            @id
-  projectId     String
-  entryId       String
-  file          LibraryEntry      @relation("LibraryFile", fields: [projectId, entryId], references: [projectId, id], onDelete: Cascade)
-  jobId         String?
-  job           LibraryEntry?     @relation("LibraryJobDraft", fields: [projectId, jobId], references: [projectId, id], onDelete: NoAction)
-  sessionId     String?
-  requestedName String
-  sha256        String            @db.Char(64)
-  size          Int
-  objectKey     String            @unique
-  authorId      String
-  createdAt     DateTime          @default(now())
-  inputs        LibraryInput[]
-  slots         LibrarySlot[]
-  approvals     LibraryApproval[]
+  id                  String               @id
+  projectId           String
+  entryId             String
+  file                LibraryEntry         @relation("LibraryFile", fields: [projectId, entryId], references: [projectId, id], onDelete: Cascade)
+  jobId               String?
+  job                 LibraryEntry?        @relation("LibraryJobDraft", fields: [projectId, jobId], references: [projectId, id], onDelete: NoAction)
+  sessionId           String?
+  requestedName       String
+  sha256              String               @db.Char(64)
+  size                Int
+  objectKey           String               @unique
+  authorId            String
+  createdAt           DateTime             @default(now())
+  inputs              LibraryInput[]
+  slots               LibrarySlot[]
+  approvals           LibraryApproval[]
+  employeeAttachments EmployeeAttachment[]
 
   @@unique([projectId, id])
   @@unique([projectId, jobId, id])
@@ -2140,22 +2141,45 @@ model EmployeeTopic {
 
 model EmployeeMessage {
   resultWorkId String?
-  resultWork   EmployeeWork? @relation(fields: [resultWorkId], references: [id], onDelete: SetNull)
-  timezone     String        @default("UTC")
-  id           String        @id @default(uuid())
+  resultWork   EmployeeWork?        @relation(fields: [resultWorkId], references: [id], onDelete: SetNull)
+  timezone     String               @default("UTC")
+  id           String               @id @default(uuid())
   topicId      String
-  sequence     Int           @unique @default(autoincrement())
+  sequence     Int                  @unique @default(autoincrement())
   role         String
   authorName   String
   text         String
   replyToId    String?
-  requestKey   String        @unique
+  requestKey   String               @unique
   inputHash    String?
-  createdAt    DateTime      @default(now()) @db.Timestamptz(3)
-  topic        EmployeeTopic @relation(fields: [topicId], references: [id], onDelete: Cascade)
+  createdAt    DateTime             @default(now()) @db.Timestamptz(3)
+  topic        EmployeeTopic        @relation(fields: [topicId], references: [id], onDelete: Cascade)
   run          EmployeeRun?
+  attachments  EmployeeAttachment[]
 
   @@index([topicId, sequence])
+}
+
+// Originals stay out of the inbox and worker projections. An attachment
+// belongs to exactly one private message, including generated deliveries.
+model EmployeeAttachment {
+  id                String           @id @default(uuid())
+  messageId         String
+  position          Int
+  name              String
+  mime              String
+  size              Int
+  sha256            String           @db.Char(64)
+  bytes             Bytes?
+  libraryRevisionId String?
+  libraryRevision   LibraryRevision? @relation(fields: [libraryRevisionId], references: [id], onDelete: Cascade)
+  excerpt           String?
+  preview           Bytes?
+  truncated         Boolean          @default(false)
+  message           EmployeeMessage  @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@unique([messageId, position])
+  @@index([libraryRevisionId])
 }
 
 model EmployeeRun {
@@ -2245,6 +2269,12 @@ model EmployeeSchedule {
   nextAt          DateTime        @db.Timestamptz(3)
   intervalMinutes Int?
   timezone        String
+  weekdays        Int[]           @default([])
+  localTime       String?
+  until           DateTime?       @db.Timestamptz(3)
+  remaining       Int?
+  lastRunId       String?
+  lastAt          DateTime?       @db.Timestamptz(3)
   enabled         Boolean         @default(true)
   inputHash       String
   employee        ProjectEmployee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
