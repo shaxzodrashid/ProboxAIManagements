@@ -5025,7 +5025,12 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
             !init?.body
           )
             return new Response(null, { status: 400 });
-          const ctx = JSON.parse(JSON.parse(String(init.body)).input);
+          const { input, text } = JSON.parse(String(init.body));
+          const json = text?.format?.type === "json_object";
+          const prefix = "Respond with a JSON object.\n";
+          if (json && !input.startsWith(prefix))
+            return new Response(null, { status: 400 });
+          const ctx = JSON.parse(json ? input.slice(prefix.length) : input);
           captures.push(ctx);
           const hello = "Hello 👋",
             recent = "What have you been doing lately ?",

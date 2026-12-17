@@ -70,7 +70,9 @@ function requestFor(
     "Content-Type": "application/json",
   };
   switch (providerId) {
-    case "openai":
+    case "openai": {
+      // Responses checks the input itself for a JSON instruction in JSON mode.
+      const text = json ? "Respond with a JSON object.\n" + input : input;
       headers.Authorization = "Bearer " + key;
       return {
         url: "https://api.openai.com/v1/responses",
@@ -85,7 +87,7 @@ function requestFor(
                 {
                   role: "user",
                   content: [
-                    { type: "input_text", text: input },
+                    { type: "input_text", text },
                     ...files.map((f) =>
                       f.mime === "application/pdf"
                         ? {
@@ -101,10 +103,11 @@ function requestFor(
                   ],
                 },
               ]
-            : input,
+            : text,
           ...(json ? { text: { format: { type: "json_object" } } } : {}),
         },
       };
+    }
     case "anthropic":
       headers["x-api-key"] = key!;
       headers["anthropic-version"] = "2023-06-01";

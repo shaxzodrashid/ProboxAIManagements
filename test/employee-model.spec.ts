@@ -127,7 +127,8 @@ it.each(["openai", "anthropic", "deepmind"] as const)(
       body.input?.[0].content ??
       body.messages?.[0].content ??
       body.contents?.[0].parts;
-    expect(JSON.parse(parts[0].text)).toEqual(context);
+    const prefix = provider === "openai" ? "Respond with a JSON object.\n" : "";
+    expect(parts[0].text).toEqual(prefix + JSON.stringify(context));
     if (provider === "openai")
       expect(parts.slice(1)).toEqual([
         { type: "input_image", image_url: "data:image/jpeg;base64,aGVsbG8=" },
@@ -154,6 +155,43 @@ it.each(["openai", "anthropic", "deepmind"] as const)(
       );
   },
 );
+it("requests JSON in the OpenAI routing input and preserves plain chat input", async () => {
+  const planner = await route("openai");
+  const greeting = { ...routing, message: "Hello" };
+  const decision = {
+    action: "chat",
+    target: "none",
+    confidence: 1,
+    language: "en",
+    deliverables: [],
+  };
+  const mock = jest.mocked(fetch);
+  mock.mockImplementation(async (_, init) => {
+    const { input, text } = JSON.parse(String(init?.body));
+    const json = text?.format?.type === "json_object";
+    if (json && !/\bjson\b/i.test(input))
+      return new Response(null, { status: 400 });
+    const reply = json ? JSON.stringify(decision) : "Hello!";
+    return Response.json({
+      status: "completed",
+      output: [
+        { type: "message", content: [{ type: "output_text", text: reply }] },
+      ],
+    });
+  });
+  expect((await model.decide(planner, greeting, signal)).value).toEqual(
+    decision,
+  );
+  expect((await model.generate("chat", planner, context, signal)).value).toBe(
+    "Hello!",
+  );
+  expect(
+    mock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).input),
+  ).toEqual([
+    "Respond with a JSON object.\n" + JSON.stringify(greeting),
+    JSON.stringify(context),
+  ]);
+});
 it("uses the selected provider for routing and never treats an answer or actions as a decision", async () => {
   jest.mocked(fetch).mockResolvedValueOnce(Response.json(response.anthropic));
   await expect(
@@ -333,6 +371,7 @@ it.each([
       expect(body).toMatchObject({
         model: "o",
         store: false,
+        input: "Respond with a JSON object.\n" + JSON.stringify(context),
         max_output_tokens: 3500,
         text: { format: { type: "json_object" } },
       });

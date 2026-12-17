@@ -1,5 +1,14 @@
 # Backend changelog
 
+## 0.8.1 — OpenAI message routing for always-on agents
+
+- Include an explicit JSON instruction in the input sent to OpenAI for message
+  routing, planning and automatic reviews. This fixes HTTP 400 errors that
+  could leave even a greeting queued for repeated retries.
+- Preserve plain chat, analysis and attachment data. Pending requests can
+  resume on their next scheduled retry after deployment.
+- Upgrade from 0.8.0 without a database migration or configuration change.
+
 ## 0.8.0 — Task-based AI Session delegation
 
 - Let always-on agents choose a provider, model, thinking effort and permission
