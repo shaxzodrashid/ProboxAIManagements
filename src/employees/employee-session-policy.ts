@@ -1,5 +1,6 @@
 import { ForbiddenException, HttpException } from "@nestjs/common";
 import { EmployeeWork, ProjectEmployee } from "@prisma/client";
+import { createHash } from "node:crypto";
 import {
   libraryAccess,
   availableRevision,
@@ -15,10 +16,16 @@ import {
   delegatedTool,
   type MediaTool,
 } from "./employee-tools";
-export type SessionTarget = {
+import {
+  optionKeys,
+  parseOptions,
+  type SessionOptions,
+} from "./employee-session-options";
+
+export type SessionTarget = Partial<SessionOptions> & {
   plugin?: MediaTool;
   taskId: string;
-  jobId: string;
+  jobId?: string;
   inputRevisionIds: string[];
   attachmentIds?: string[];
 };
@@ -26,8 +33,13 @@ const uuid =
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 export function sessionTarget(v: unknown, proposal = false): SessionTarget {
   const s = v as SessionTarget;
+  const project = s?.jobId === undefined;
+  const revisions =
+    project && s?.inputRevisionIds === undefined ? [] : s?.inputRevisionIds;
   const provision =
-    proposal && s?.plugin && s.taskId === "new" && s.jobId === "new";
+    proposal &&
+    s?.taskId === "new" &&
+    (project || (s.plugin && s.jobId === "new"));
   if (
     !s ||
     typeof s !== "object" ||
@@ -39,15 +51,18 @@ export function sessionTarget(v: unknown, proposal = false): SessionTarget {
           "inputRevisionIds",
           "attachmentIds",
           "plugin",
+          ...optionKeys,
         ].includes(k),
     ) ||
     (s.plugin !== undefined &&
       s.plugin !== "image-editor" &&
       s.plugin !== "video") ||
     typeof s.taskId !== "string" ||
-    typeof s.jobId !== "string" ||
-    (!provision && (!uuid.test(s.taskId) || !uuid.test(s.jobId))) ||
-    !Array.isArray(s.inputRevisionIds) ||
+    (!provision && !uuid.test(s.taskId)) ||
+    (!project &&
+      (typeof s.jobId !== "string" || (!provision && !uuid.test(s.jobId)))) ||
+    !Array.isArray(revisions) ||
+    (project && (s.plugin || revisions.length || s.attachmentIds?.length)) ||
     (s.attachmentIds !== undefined &&
       (!Array.isArray(s.attachmentIds) ||
         s.attachmentIds.length > 6 ||
@@ -55,23 +70,23 @@ export function sessionTarget(v: unknown, proposal = false): SessionTarget {
           (id) => typeof id !== "string" || !uuid.test(id),
         ) ||
         new Set(
-          [...s.inputRevisionIds, ...s.attachmentIds].map((id) =>
+          [...revisions, ...s.attachmentIds].map((id) =>
             String(id).toLowerCase(),
           ),
         ).size !==
-          s.inputRevisionIds.length + s.attachmentIds.length ||
-        s.inputRevisionIds.length + s.attachmentIds.length > 10)) ||
-    s.inputRevisionIds.length > 10 ||
-    s.inputRevisionIds.some((id) => typeof id !== "string" || !uuid.test(id)) ||
-    new Set(s.inputRevisionIds.map((x) => x.toLowerCase())).size !==
-      s.inputRevisionIds.length
+          revisions.length + s.attachmentIds.length ||
+        revisions.length + s.attachmentIds.length > 10)) ||
+    revisions.length > 10 ||
+    revisions.some((id) => typeof id !== "string" || !uuid.test(id)) ||
+    new Set(revisions.map((x) => x.toLowerCase())).size !== revisions.length
   )
-    throw new Error("Invalid managed Session target");
+    throw new Error("Invalid Session target");
   return {
     ...(s.plugin ? { plugin: s.plugin } : {}),
+    ...parseOptions(s),
     taskId: s.taskId.toLowerCase(),
-    jobId: s.jobId.toLowerCase(),
-    inputRevisionIds: s.inputRevisionIds.map((x) => x.toLowerCase()).sort(),
+    ...(s.jobId ? { jobId: s.jobId.toLowerCase() } : {}),
+    inputRevisionIds: revisions.map((x) => x.toLowerCase()).sort(),
     ...(s.attachmentIds?.length
       ? { attachmentIds: s.attachmentIds.map((x) => x.toLowerCase()).sort() }
       : {}),
@@ -146,6 +161,15 @@ export async function employeeInputs(
     return { ...f, name: "attachment." + ext, employeeId: e.id };
   });
 }
+export function canDelegateSession(grants: Set<string>, jobId?: string) {
+  return (
+    grants.has("sessions.create") &&
+    grants.has("sessions.read") &&
+    (!jobId ||
+      (grants.has("projects.files.write") && grants.has("projects.files.read")))
+  );
+}
+
 export function authorizedAssignment(step: EmployeeWork, e: ProjectEmployee) {
   return (
     (step.decision === "approve" && step.reviewerId === e.ownerId) ||
@@ -182,12 +206,6 @@ export async function employeeSessionAuthority(
     step.kind !== "session" ||
     !authorizedAssignment(step, e) ||
     !["queued", "leased"].includes(step.state) ||
-    ![
-      "sessions.create",
-      "sessions.read",
-      "projects.files.write",
-      "projects.files.read",
-    ].every((p) => grants.has(p)) ||
     (sessionId && step.artifactId !== sessionId) ||
     (admissionFence !== undefined &&
       (step.state !== "leased" ||
@@ -197,20 +215,22 @@ export async function employeeSessionAuthority(
   )
     throw new ForbiddenException("Employee Session authority changed");
   const target = sessionTarget(step.target);
+  if (!canDelegateSession(grants, target.jobId))
+    throw new ForbiddenException("Employee Session access changed");
   const tool = await delegatedTool(tx, e.projectId, e.ownerId, target.plugin);
+  if (target.sandbox === "danger-full-access" && step.decision !== "approve")
+    throw new ForbiddenException(
+      "Unrestricted execution requires owner confirmation",
+    );
+  if (step.digest !== assignmentDigest(target, step.instruction, tool))
+    throw new ForbiddenException("Employee Session assignment changed");
   if (
     target.attachmentIds?.length &&
-    (step.decision !== "approve" ||
-      step.reviewerId !== e.ownerId ||
-      step.digest !== assignmentDigest(target, step.instruction, tool))
+    (step.decision !== "approve" || step.reviewerId !== e.ownerId)
   )
     throw new ForbiddenException("Employee file review changed");
   const attachments = await employeeInputs(tx, e, step, target);
-  if (
-    tool &&
-    (!grants.has("sessions.manage") ||
-      step.digest !== assignmentDigest(target, step.instruction, tool))
-  )
+  if (tool && !grants.has("sessions.manage"))
     throw new ForbiddenException("Employee tool delegation changed");
   return { step, e, grants, target, tool, attachments };
 }
@@ -276,7 +296,14 @@ export async function assignmentExecutor(
   tx: Tx,
   employee: ProjectEmployee,
   plugin?: MediaTool,
+  selection?: SessionTarget,
 ) {
+  if (selection?.model && selection.providerId)
+    return {
+      model: selection.model,
+      providerId: selection.providerId,
+      key: selection.providerId + ":" + selection.model,
+    };
   if (plugin === "image-editor" && process.env.PROBOXAI_EMPLOYEE_IMAGE_WORKER) {
     const catalog = await EmployeeModelCatalog.load(tx);
     return imageExecutor(catalog.resolve(employee).worker);
@@ -300,7 +327,17 @@ export async function sessionEvidence(tx: Tx, e: ProjectEmployee, id: string) {
     },
     include: { libraryBinding: { include: { inputs: true } } },
   });
-  if (!s?.libraryBinding) return null;
+  if (!s) return null;
+  if (!s.managedWorkspaceId) {
+    if (
+      !s.employeeWorkId ||
+      s.libraryBinding ||
+      !(await employeeAccess(tx, ownerOf(e), e.projectId)).has("sessions.read")
+    )
+      return null;
+    return s;
+  }
+  if (!s.libraryBinding) return null;
   try {
     const rights = await libraryAccess(tx, e.ownerId, e.projectId);
     if (!rights.canReadSessions) return null;
@@ -316,4 +353,35 @@ export async function sessionEvidence(tx: Tx, e: ProjectEmployee, id: string) {
       return null;
     throw err;
   }
+}
+
+// Project Sessions write directly to the owner's directory. Their evidence is
+// the stopped native turn, never a fabricated Project Files checkpoint.
+export function sessionReceipt(
+  s: NonNullable<Awaited<ReturnType<typeof sessionEvidence>>>,
+) {
+  const checkpoint = s.libraryBinding?.checkpoint;
+  if (
+    s.status !== "COMPLETED" ||
+    s.stopConfirmation !== "LOCAL_EXIT_OBSERVED" ||
+    (s.managedWorkspaceId
+      ? !checkpoint
+      : !s.employeeWorkId || !s.creationInitialTurnId || !s.runnerExitedAt)
+  )
+    return null;
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        s.id,
+        checkpoint ?? [
+          s.employeeWorkId,
+          s.taskId,
+          s.creationInitialTurnId,
+          s.creationInputHash,
+          s.runnerExitedAt,
+          s.lastSequence,
+        ],
+      ]),
+    )
+    .digest("hex");
 }

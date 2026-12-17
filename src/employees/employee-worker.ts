@@ -12,6 +12,8 @@ import {
 import { Prisma, ProjectEmployee } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import { lockWorkspace } from "../prisma/workspace-lock";
+import { ModelCatalogService } from "../sessions/model-catalog.service";
+import { sessionOptions, validateSelection } from "./employee-session-options";
 import { SessionsService } from "../sessions/sessions.service";
 import { employeeAccess, ownerOf, Tx } from "./employee-access";
 import { EmployeeQueue, type Claim } from "./employee-queue";
@@ -61,8 +63,8 @@ import {
 import {
   authorizedAssignment,
   assignmentExecutor,
-  employeeExecutor,
-  imageExecutor,
+  canDelegateSession,
+  sessionReceipt,
   sessionEvidence,
   sessionTarget,
 } from "./employee-session-policy";
@@ -181,6 +183,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     private readonly db: PrismaService,
     private readonly models: EmployeeModel,
     private readonly sessions: SessionsService,
+    private readonly sessionCatalog: ModelCatalogService,
     @Optional() private readonly assets?: LibraryAssets,
   ) {
     this.queue = new EmployeeQueue(db, (claim) => this.execute(claim));
@@ -426,6 +429,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       e,
       { ...s, ...approval },
       grants,
+      this.sessionCatalog,
     );
     await this.settle(tx, s, e, {
       ...approval,
@@ -625,26 +629,13 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     }
     if (s.kind === "session") {
       const revisionOfFile = await replacementFile(tx, e, s);
-      if (
-        ![
-          "sessions.create",
-          "sessions.read",
-          "projects.files.read",
-          "projects.files.write",
-        ].every((k) => grants.has(k))
-      )
+      const target = sessionTarget(s.target, !s.artifactId);
+      if (!canDelegateSession(grants, target.jobId))
         throw new ForbiddenException();
       if (s.artifactId) {
-        const session = await tx.proboxAiSession.findFirst({
-          where: {
-            id: s.artifactId,
-            employeeWorkId: s.id,
-            creatorId: e.ownerId,
-            selectedProjectId: e.projectId,
-          },
-          include: { libraryBinding: true },
-        });
-        if (!session) throw new ConflictException("SESSION_NEEDS_VERIFICATION");
+        const session = await sessionEvidence(tx, e, s.artifactId);
+        if (!session || session.employeeWorkId !== s.id)
+          throw new ConflictException("SESSION_NEEDS_VERIFICATION");
         const steer = await tx.employeeInteraction.findFirst({
           where: { workId: s.id, kind: "steer", revision: s.run.revision },
           orderBy: { expiresAt: "desc" },
@@ -666,22 +657,18 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         }
         if (session.recoveryReason === "SESSION_OUTPUT_MISSING")
           throw new ConflictException("SESSION_OUTPUT_MISSING");
-        if (
-          session.status !== "COMPLETED" ||
-          !session.libraryBinding?.checkpoint
-        )
-          throw new ConflictException("SESSION_NEEDS_VERIFICATION");
-        const plugin = sessionTarget(s.target).plugin;
+        const digest = sessionReceipt(session);
+        if (!digest) throw new ConflictException("SESSION_NEEDS_VERIFICATION");
+        const plugin = target.plugin;
         if (plugin) {
           const file = checkedMedia(
-            session.libraryBinding.checkpoint,
+            session.libraryBinding!.checkpoint,
             s.id,
             plugin,
           );
           if (
             authorizedAssignment(s, e) &&
-            s.digest ===
-              fingerprint([s.artifactId, session.libraryBinding.checkpoint]) &&
+            s.digest === digest &&
             refs.some(
               (r) =>
                 r.type === "session" &&
@@ -694,7 +681,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
               export: true,
               revisionOfFile,
               sessionId: s.artifactId,
-              generation: session.libraryBinding.generation,
+              generation: session.libraryBinding!.generation,
               file,
               employee: e,
               refs,
@@ -704,17 +691,8 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         if (e.autoReview)
           return this.prepareReview(tx, s, e, grants, "checkpoint", refs);
         if (e.autonomous) {
-          const native = await sessionEvidence(tx, e, s.artifactId);
-          if (
-            !native ||
-            native.stopConfirmation !== "LOCAL_EXIT_OBSERVED" ||
-            (plugin && !grants.has("sessions.manage"))
-          )
+          if (plugin && !grants.has("sessions.manage"))
             throw new ForbiddenException();
-          const digest = fingerprint([
-            s.artifactId,
-            session.libraryBinding.checkpoint,
-          ]);
           await this.settle(tx, s, e, {
             state: plugin ? "queued" : "done",
             dueAt: new Date(),
@@ -735,15 +713,13 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           decision: null,
           reviewerId: null,
           result: "VERIFY_SESSION_CHECKPOINT",
-          digest: fingerprint([
-            s.artifactId,
-            session.libraryBinding.checkpoint,
-          ]),
+          digest,
         });
         return;
       }
       const proposal = await sessionProposal(tx, e, s, grants);
-      const executor = await assignmentExecutor(tx, e, proposal.tool?.tool);
+      validateSelection(this.sessionCatalog, target);
+      const executor = await assignmentExecutor(tx, e, target.plugin, target);
       if (
         !executor ||
         (proposal.tool?.tool === "video" &&
@@ -757,10 +733,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         });
         return;
       }
-      if (
-        !authorizedAssignment(s, e) ||
-        (proposal.tool && s.digest !== proposal.digest)
-      ) {
+      if (!authorizedAssignment(s, e) || s.digest !== proposal.digest) {
         // A model cannot silently choose unrelated tasks, files or folders
         // from search results. New destinations belong to this assignment.
         const ownerText = (e.mandate + "\n" + s.run.message.text).toLowerCase();
@@ -773,11 +746,12 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           return this.prepareReview(tx, s, e, grants, "assignment", refs);
         if (
           e.autonomous &&
+          target.sandbox !== "danger-full-access" &&
           !refs.some((r) => r.type === "attachment") &&
           !s.decision &&
           (revisionOfFile ||
             [taskId, jobId, ...inputRevisionIds].every(
-              (id) => id === "new" || ownerText.includes(id),
+              (id) => !id || id === "new" || ownerText.includes(id),
             ))
         ) {
           const delegated = {
@@ -791,6 +765,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             e,
             { ...s, ...delegated },
             grants,
+            this.sessionCatalog,
           );
           await tx.employeeWork.update({
             where: { id: s.id },
@@ -887,12 +862,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     }
     const capabilities = e.capabilities.filter((c) =>
       c === "session"
-        ? [
-            "sessions.create",
-            "sessions.read",
-            "projects.files.read",
-            "projects.files.write",
-          ].every((p) => grants.has(p))
+        ? canDelegateSession(grants)
         : c === "task"
           ? grants.has("tasks.create")
           : c === "browser"
@@ -904,6 +874,8 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     const tools =
       kind === "plan" &&
       capabilities.includes("session") &&
+      grants.has("projects.files.read") &&
+      grants.has("projects.files.write") &&
       grants.has("sessions.manage")
         ? await employeeTools(tx, e.projectId, e.ownerId)
         : [];
@@ -987,30 +959,12 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
                 tool,
                 disabled,
               })),
-              sessionExecutorReady: !!employeeExecutor(),
-              imageExecutorReady:
-                !!imageExecutor(worker) &&
-                tools.some((t) => t.tool === "image-editor"),
-              sessionTargetSchema: {
-                taskId: "owner-managed task UUID",
-                jobId: "managed job UUID",
-                inputRevisionIds: [
-                  "owner-approved immutable file revision UUID",
-                ],
-                ...(files.length
-                  ? {
-                      attachmentIds: [
-                        "Optional subset of current owner upload IDs the specialist needs. Select only relevant files, raster images only for image-editor. Owner review required.",
-                      ],
-                    }
-                  : {}),
-                plugin: "optional exact sessionTools tool name",
-              },
-              sessionInstructions:
-                "Use a session step with target for actual files. Use image-editor to compose, inspect and export a PNG, video to export an MP4. Include the full brief in the instruction. Use only listed tools. The managed image editor supports local composition without provider credentials. Sessions queue during executor outages. Use [] without inputs. Use only IDs supplied by the owner. " +
-                (capabilities.includes("task")
-                  ? 'For media without existing IDs use taskId:"new", jobId:"new". The owner can authorize a dedicated task and output folder together.'
-                  : "Ask for missing task or job IDs."),
+              ...(await sessionOptions(
+                tx,
+                e.ownerId,
+                this.sessionCatalog,
+                capabilities.includes("task"),
+              )),
             }
           : {}),
         ...(kind === "plan" && capabilities.includes("design_review")
@@ -1488,6 +1442,19 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
                     },
                   })
                 : [];
+              for (const step of plan.steps) {
+                if (step.kind !== "session") continue;
+                try {
+                  validateSelection(
+                    this.sessionCatalog,
+                    sessionTarget(step.target, true),
+                  );
+                } catch (err) {
+                  if (err instanceof ConflictException)
+                    throw new EmployeeModelError("MODEL_PLAN_INVALID", true);
+                  throw err;
+                }
+              }
               const rows = planningRows(s, e, plan, job.refs, earlier);
               if (!rows) {
                 await this.settle(tx, s, e, {

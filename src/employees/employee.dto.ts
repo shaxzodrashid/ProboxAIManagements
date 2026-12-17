@@ -99,7 +99,7 @@ export class EmployeeSettingsDto {
   @ApiPropertyOptional({
     type: Boolean,
     description:
-      "Allow delegated Tasks and managed Sessions to run and save checked outputs without per-action review",
+      "Allow delegated Tasks and AI Sessions to run and save checked outputs without per-action review",
   })
   autonomous?: boolean;
   @ValidateIf((_o, v) => v !== undefined)
@@ -379,7 +379,19 @@ export class EmployeeScheduleDto {
 export class EmployeeInteractionDto {
   @IsInt() @Min(1) @ApiProperty({ minimum: 1 }) expectedVersion!: number;
   @IsInt() @Min(1) @ApiProperty({ minimum: 1 }) expectedRevision!: number;
+  @ValidateIf((_o, v) => v !== undefined)
   @IsObject()
-  @ApiProperty({ type: "object", additionalProperties: { type: "string" } })
-  answers!: Record<string, string>;
+  @ApiPropertyOptional({
+    type: "object",
+    additionalProperties: { type: "string" },
+    description: "Required for a Session question.",
+  })
+  answers?: Record<string, string>;
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsIn(["accept", "decline"])
+  @ApiPropertyOptional({
+    enum: ["accept", "decline"],
+    description: "Required for a Session permission request.",
+  })
+  decision?: "accept" | "decline";
 }

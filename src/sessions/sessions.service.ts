@@ -14,8 +14,8 @@ import {
 import {
   assignmentExecutor,
   employeeSessionAuthority,
-  sessionTarget,
 } from "../employees/employee-session-policy";
+import { validateSelection } from "../employees/employee-session-options";
 import {
   BadRequestException,
   ConflictException,
@@ -384,19 +384,25 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             tx,
             assignment.e,
             assignment.target.plugin,
+            assignment.target,
           ),
         };
       },
     );
     if (!config || config.key !== step.model)
       throw new ServiceUnavailableException("EMPLOYEE_EXECUTOR_UNAVAILABLE");
-    const dto = {
-      ...target,
+    validateSelection(this.modelCatalog, target);
+    const dto: CreateSessionDto = {
+      taskId: target.taskId,
+      ...(target.jobId
+        ? { jobId: target.jobId, inputRevisionIds: target.inputRevisionIds }
+        : {}),
       projectId: e.projectId,
       model: config.model,
       providerId: config.providerId,
-      sandbox: "workspace-write" as const,
-      permissionMode: "ask-for-approval" as const,
+      reasoningEffort: target.reasoningEffort,
+      sandbox: target.sandbox ?? "workspace-write",
+      permissionMode: target.permissionMode ?? "ask-for-approval",
       prompt: step.instruction,
     };
     const inputHash = createHash("sha256")
@@ -406,7 +412,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       requestId: workId,
       inputHash,
       workspaceId: e.workspaceId,
-      employee: { workId, fence },
+      employee: { workId, fence, digest: step.digest, model: config.key },
     });
     return result.creationReceipt!;
   }
@@ -538,7 +544,12 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       requestId: string;
       inputHash: string;
       workspaceId: string;
-      employee?: { workId: string; fence: number };
+      employee?: {
+        workId: string;
+        fence: number;
+        digest: string | null;
+        model: string;
+      };
     },
     files = new WorkspaceAttachments(),
   ) {
@@ -587,16 +598,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           (employee.e.ownerId !== actorId ||
             employee.e.projectId !== dto.projectId ||
             employee.step.instruction !== dto.prompt ||
-            JSON.stringify(employee.target) !==
-              JSON.stringify(
-                sessionTarget({
-                  plugin: employee.target.plugin,
-                  attachmentIds: employee.target.attachmentIds,
-                  taskId: dto.taskId,
-                  jobId: dto.jobId,
-                  inputRevisionIds: dto.inputRevisionIds,
-                }),
-              ))
+            employee.step.digest !== creation!.employee!.digest ||
+            employee.step.model !== creation!.employee!.model)
         )
           throw new ForbiddenException("Employee assignment changed");
         const task = await tx.task.findUnique({ where: { id: dto.taskId } });
@@ -1490,6 +1493,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         session.interruptRequestedAt
       )
         return null;
+      let dedicatedWorker = false;
       let employeeTool: Delegation | undefined;
       let replacesWorkId: string | null = null;
       let referenceRevisionId: string | undefined;
@@ -1503,6 +1507,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             session.employeeWorkId,
             session.id,
           );
+          dedicatedWorker = !assignment.target.model;
+          validateSelection(this.modelCatalog, assignment.target, session);
           employeeTool = assignment.tool;
           employeeInputs = assignment.attachments;
           replacesWorkId = assignment.step.replacesWorkId;
@@ -1518,7 +1524,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       } catch (error) {
         if (
           !(error instanceof ForbiddenException) &&
-          !(error instanceof NotFoundException)
+          !(error instanceof NotFoundException) &&
+          !(error instanceof ConflictException)
         )
           throw error;
         await this.terminal(
@@ -1633,6 +1640,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         executionPrompt,
         mode,
         managedGeneration,
+        dedicatedWorker,
         employeeTool,
         replacesWorkId,
         referenceRevisionId,
@@ -1733,7 +1741,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           turnId,
           runOwner: this.owner,
           beforeSpawn: () => this.maySpawn(sessionId, turnId),
-          ...(session.employeeWorkId &&
+          ...(claimed.dedicatedWorker &&
+          session.employeeWorkId &&
           claimed.employeeTool?.tool === "image-editor" &&
           session.providerId === "anthropic"
             ? {
@@ -1773,8 +1782,12 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             ? { attachmentPaths: turn.attachmentPaths }
             : {}),
           archiveToDatabase: !!session.creationRequestId,
-          employeeExecution: !!session.employeeWorkId,
-          employeeTool: claimed.employeeTool,
+          // Project Sessions use the owner's ordinary provider and plugin profile.
+          // Existing dedicated jobs keep their original runner and isolated inputs.
+          employeeExecution: claimed.dedicatedWorker,
+          employeeTool: claimed.dedicatedWorker
+            ? claimed.employeeTool
+            : undefined,
           permissionMode: storedPermissionMode(session.permissionMode),
           model: session.effectiveModel ?? session.model ?? undefined,
           ...(mode ? { mode } : {}),
@@ -1783,7 +1796,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           threadId: session.codexThreadId ?? undefined,
           pluginProfile: session.pluginProfile ?? undefined,
           pluginActor:
-            !session.employeeWorkId &&
+            !claimed.dedicatedWorker &&
             session.selectedProjectId &&
             turn.requestedById
               ? {
@@ -1792,7 +1805,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
                 }
               : undefined,
           imageEditorActor:
-            !session.employeeWorkId &&
+            !claimed.dedicatedWorker &&
             session.selectedProjectId &&
             turn.requestedById
               ? {
@@ -2467,6 +2480,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         const assignment = s.employeeWorkId
           ? await employeeSessionAuthority(tx, s.employeeWorkId, s.id)
           : null;
+        if (assignment)
+          validateSelection(this.modelCatalog, assignment.target, s);
         if (imageRequest) {
           if (!assignment || assignment.tool?.tool !== "image-editor")
             return false;
@@ -2554,7 +2569,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       } catch (error) {
         if (
           error instanceof ForbiddenException ||
-          error instanceof NotFoundException
+          error instanceof NotFoundException ||
+          error instanceof ConflictException
         ) {
           await this.terminal(
             tx,
@@ -2589,17 +2605,18 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         this.runner.abort?.(sessionId, turnId);
         return;
       }
-      if (s.managedWorkspaceId) {
+      if (s.managedWorkspaceId || s.employeeWorkId) {
         try {
           if (s.employeeWorkId) {
             await employeeSessionAuthority(tx, s.employeeWorkId, s.id);
-            await this.library!.check(
-              tx,
-              t.requestedById!,
-              s.selectedProjectId!,
-              s.id,
-              true,
-            );
+            if (s.managedWorkspaceId)
+              await this.library!.check(
+                tx,
+                t.requestedById!,
+                s.selectedProjectId!,
+                s.id,
+                true,
+              );
             if (!t.executionStartedAt)
               throw new ForbiddenException("Employee Session has not started");
           }
@@ -2611,10 +2628,11 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           );
         } catch {
           this.runner.abort?.(sessionId, turnId);
-          await tx.libraryBinding.updateMany({
-            where: { sessionId },
-            data: { generation: { increment: 1 }, checkpoint: Prisma.DbNull },
-          });
+          if (s.managedWorkspaceId)
+            await tx.libraryBinding.updateMany({
+              where: { sessionId },
+              data: { generation: { increment: 1 }, checkpoint: Prisma.DbNull },
+            });
           await this.terminal(
             tx,
             s,
@@ -2742,7 +2760,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           dispatch.expiresAt > new Date() &&
           interactionKey(live) === dispatch.fingerprint
         ) {
-          const { grants } = await employeeSessionAuthority(
+          const { grants, step, e, target } = await employeeSessionAuthority(
             tx,
             dispatch.workId,
             sessionId,
@@ -2759,8 +2777,18 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
                     dispatch.answers,
                   ),
                 }
-              : { decision: "decline" as const };
-          sent = !!connection?.reply(dispatch.id, reply);
+              : {
+                  decision:
+                    dispatch.disposition === "accept" &&
+                    dispatch.actorId === e.ownerId &&
+                    live.canApprove &&
+                    target.model &&
+                    target.permissionMode !== "full-access"
+                      ? ("accept" as const)
+                      : ("decline" as const),
+                };
+          if (step.run.revision === dispatch.revision)
+            sent = !!connection?.reply(dispatch.id, reply);
         }
         await tx.employeeInteraction.updateMany({
           where: { id: dispatch.id, state: "dispatching" },

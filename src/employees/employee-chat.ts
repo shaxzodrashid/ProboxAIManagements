@@ -237,7 +237,7 @@ export async function workProgress(
             key: true,
             interactions: {
               where: {
-                kind: "question",
+                kind: { in: ["question", "command", "file", "mcp"] },
                 state: "pending",
                 expiresAt: { gt: new Date() },
               },

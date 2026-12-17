@@ -84,6 +84,11 @@ const attention = {
     ru: "Выбранная модель недоступна. Проверьте доступ в настройках агента. Повторю попытку автоматически.",
     uz: "Tanlangan model ishlamayapti. Sozlamalardagi agent bo‘limida ruxsatni tekshiring. Avtomatik qayta urinaman.",
   },
+  sessionSettings: {
+    en: "The selected Session settings are no longer available. Send a new request so I can choose again.",
+    ru: "Выбранные настройки сеанса больше недоступны. Отправьте новый запрос, чтобы я мог выбрать другие.",
+    uz: "Tanlangan seans sozlamalari endi mavjud emas. Qayta tanlashim uchun yangi so‘rov yuboring.",
+  },
   executor: {
     en: "The specialist worker is unavailable. I’ve kept the assignment queued and will retry when the worker is ready.",
     ru: "Исполнитель сеанса недоступен. Задание осталось в очереди, я продолжу, когда исполнитель будет готов.",
@@ -135,6 +140,7 @@ export const attentionReason: Record<string, keyof typeof attention> = {
   MODEL_REQUEST_REJECTED: "model",
   MODEL_AUTH_FAILED: "model",
   EMPLOYEE_EXECUTOR_UNAVAILABLE: "executor",
+  SESSION_SELECTION_UNAVAILABLE: "sessionSettings",
   AUTHORITY_CHANGED: "rights",
   CAPABILITY_NOT_DELEGATED: "rights",
   SOURCE_CHANGED: "source",

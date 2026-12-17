@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.7.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.8.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -41,7 +41,10 @@ Available since refers to the first tracked Git release containing this bounded 
 | Contextual intake, acknowledgement before work, independent chat and assignment corrections | 0.5.0           | supported  | [Contract](../Docs/project-employee.md)                        |
 | Continue from answers, revise private drafts and append verified media revisions            | 0.5.0           | supported  | [Contract](../Docs/project-employee.md)                        |
 | Sponsor-owned memory, source-linked retrieval and optional project-scoped semantic search   | 0.5.0           | supported  | [Contract](../Docs/project-employee.md)                        |
+| Coding delegation in the owner's project with the normal Session runner and plugins         | 0.8.0           | supported  | [Contract](../Docs/project-employee.md)                        |
 | Numbered answers and file replies to pending employee questions                             | 0.7.0           | supported  | [Contract](../Docs/project-employee.md)                        |
+| Owner inbox decisions for eligible live Session tool requests                               | 0.8.0           | supported  | [Contract](../Docs/project-employee.md)                        |
+| Per-task Session model, thinking effort and permission choices with owner review            | 0.8.0           | supported  | [Contract](../Docs/project-employee.md)                        |
 | Priority, deadlines and bounded human task queries                                          | 0.2.0-dev.1     | supported  | [Contract](../Docs/exact-deadline-sort-contracts.md)           |
 | Deletion identity/readback and recoverable local boundaries                                 | 0.2.0-dev.1     | foundation | [Contract](../Docs/file-deletion-journal-contracts.md)         |
 | Durable file Trash restore and expiry coordination                                          | 0.3.0           | foundation | [Contract](../Docs/file-trash-recovery-contracts.md)           |
@@ -114,6 +117,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.8.0**: `refs/tags/v0.8.0`, production, not-deployed.
 - **0.7.0**: `refs/tags/v0.7.0`, production, not-deployed.
 - **0.6.4**: `refs/tags/v0.6.4`, production, not-deployed.
 - **0.6.3**: `refs/tags/v0.6.3`, production, not-deployed.

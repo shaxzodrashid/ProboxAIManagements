@@ -30,7 +30,7 @@ flowchart LR
   Plan --> Reader[Allowlisted Chromium reader]
   Plan --> Review[Manual, independent or unattended review]
   Review --> Fence[Lease, mandate and approval checks]
-  Fence --> Effects[Tasks, drafts and managed Sessions]
+  Fence --> Effects[Tasks, drafts and AI Sessions]
   Effects -->|Receipts| DB[(PostgreSQL)]
   Reply -->|Answer and evidence| DB
   Status --> DB
@@ -57,7 +57,7 @@ All routes use the normal authenticated API under `projects/:projectId/employee`
 | PUT /memories/:id             | Save a private note using a client UUIDv4 and expectedRevision (0 for creation)                              |
 | DELETE /memories/:id          | Forget the note at the exact expectedRevision supplied as a query parameter                                  |
 | POST /work/:id/decisions      | Answer, deny or approve the exact displayed action at its current fence and brief revision                   |
-| POST /interactions/:id/answer | Answer the current managed worker question with its expected version, brief revision and per-question values |
+| POST /interactions/:id/answer | Send per-question answers or a one-time accept/decline decision with both request version and brief revision |
 | POST /runs/:id/control        | Cancel pending work or retry a reconciled blocked step                                                       |
 | POST /schedules               | Schedule one run, a fixed interval, or a local time on selected weekdays                                     |
 | DELETE /schedules/:id         | Disable future occurrences                                                                                   |
@@ -135,7 +135,7 @@ By default all routing stays on the selected planner. An operator may set `PROBO
 
 ### Approvals
 
-In **Settings → Agents**, delegate Tasks or managed Sessions, then choose one mode. The saved selection affects pending and future proposals. Existing agents retain their previous choice across the migration.
+In **Settings → Agents**, delegate Tasks or AI Sessions, then choose one mode. The saved selection affects pending and future proposals. Existing agents retain their previous choice across the migration.
 
 | Selection      | Settings           | Result                                                                                                                                                                |
 | -------------- | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -143,7 +143,7 @@ In **Settings → Agents**, delegate Tasks or managed Sessions, then choose one 
 | Approve for me | `autoReview: true` | A separate call to the planning model examines the exact proposal. Low-risk work within scope can proceed. Ambiguous cases and unavailable reviews go to the sponsor. |
 | Run unattended | `autonomous: true` | Previously delegated operations run within their existing permission and destination rules.                                                                           |
 
-The flags are mutually exclusive. For a switch, send both booleans. Under automatic review the server supplies the standing mandate, authenticated brief revisions, owner answers, intended audience and exact task body, managed assignment or verified checkpoint metadata. The reviewer has no tools. The server rechecks the lease, grants, approved tooling, evidence and destination after the model returns. It records the phase, brief and policy versions, model, risk, reason, outcome and hashes. **Work and evidence** shows the decision history. A consequential, ambiguous or unavailable review cannot approve a write. Video spend and unrecognized existing targets require an owner decision. Product permissions, unavailable tools, sandbox denials and human design reviews remain separate.
+The flags are mutually exclusive. For a switch, send both booleans. Under automatic review the server supplies the standing mandate, authenticated brief revisions, owner answers, intended audience and exact task body, Session assignment or verified completion details. The reviewer has no tools. The server rechecks the lease, grants, approved tooling, evidence and destination after the model returns. It records the phase, brief and policy versions, model, risk, reason, outcome and hashes. **Work and evidence** shows the decision history. A consequential, ambiguous or unavailable review cannot approve a write. Video spend and unrecognized existing targets require an owner decision. Product permissions, unavailable tools, sandbox denials and human design reviews remain separate.
 
 This approach takes the separation between an acting agent and its reviewer from [Codex's approval configuration](https://github.com/openai/codex/blob/main/codex-rs/core/config.schema.json) and [OpenAI's automatic review guide](https://developers.openai.com/api/docs/guides/agents-api/sessions/approvals). ProboxAI uses its own provider and native application permissions. It does not run a second CLI or delegate a human's identity to a model.
 
@@ -239,27 +239,37 @@ From the built release with the worker's environment, run `pnpm check:employee` 
 
 A missing model or executor queues its step for another configuration check without consuming calls. Timeouts, rate limits, failed authentication and invalid responses back off durably without a retry-count cutoff. A saved model change wakes affected calls. The inbox reports the failure category, attempt count and next retry. Native writing returns text directly. Planning and legacy gateways keep their JSON contracts. Token allowance expands on retries within the selected model's capacity. Native destinations still validate their own content. Provider refusals, changed evidence, revoked authority and ambiguous external effects cannot be treated as successful work.
 
-The planner emits an ordered dependency graph. PostgreSQL owns message deduplication, claim leases, approval versions and effect receipts. A mandate change invalidates pending work. Future scheduled briefs use the new mandate and current permissions. A selective revision preserves unrelated work and invalidates downstream decisions. A managed Session wakes its parent when the checkpoint and terminal state commit. A valid lease and continued authority replace the previous 15-minute Session timeout.
+The planner emits an ordered dependency graph. PostgreSQL owns message deduplication, claim leases, approval versions and effect receipts. A mandate change invalidates pending work. Future scheduled briefs use the new mandate and current permissions. A selective revision preserves unrelated work and invalidates downstream decisions. A Session wakes its parent when its terminal state commits. A valid lease and continued authority replace the previous 15-minute Session timeout.
 
-## Managed specialist Sessions
+## Delegated AI Sessions
 
-### Claude and Image Editor
+The agent selects the provider, model, thinking effort and permission mode for **each** Session. It receives the same published model catalog and supported efforts as the Session composer. The owner's valid personal model preference is a starting point. An explicit request takes priority. These choices leave personal preferences and the agent's planning and writing models unchanged. The inbox shows the selection during review and in work details. Approval binds the exact choices to the assignment. An unavailable selection cannot silently switch to another model.
+
+The agent's approval setting controls when it can launch the Session. The Session's own permission mode controls prompts during execution. With **Ask for approval**, the owner reviews eligible requests in the inbox. **Approve for me** uses the native automatic reviewer. **Full access** runs without prompts within the selected execution limits. The runner still enforces the owner's project membership, grants, project tools and directory limits. A one-time permission decision requires `sessions.manage` and the same unexpired live request.
+
+### Coding and project work
+
+Use an owner-managed project task. If the agent has task delegation and the owner has `tasks.create`, it can request `taskId` of `new` to create the task on the project board. A new task shares the title and instructions with project members. A coding Session uses the owner's normal project directory, Session runner and plugin profile. The owner needs the same `sessions.create` and `sessions.read` access as the Sessions page. No additional job, Project Files permission, dedicated image, gateway or sandbox configuration is needed.
+
+The agent can use read-only access for inspections. Omitting the workspace setting uses normal workspace writes. Unrestricted execution requires the installation to offer that option, Full access and explicit owner review. Edits take effect during execution. The completion review records the observed runner exit and links to the Session. It cannot undo edits or establish that tests passed. Downstream work can read a bounded excerpt of the completed assistant reply through the existing Session visibility policy.
+
+To steer a running Session, revise its brief and select the workstream. The worker binds the new instruction to the observed Session and native turn. It records the dispatch intent before contacting the runtime and reconciles its acknowledgement. The owner can review the outcome against the revised brief. A finished or ambiguous previous attempt keeps its receipt and waits for verification.
+
+### Managed media
+
+The planner receives installed tools through `sessionTools`. Image Editor and Video exports keep their Project Files job, pinned revisions and existing plugin requirements. To provision a new destination the agent can request a new task and job together. Selecting private attachments requires owner review. Project Files read and write grants and `sessions.manage` apply to media delivery. A changed installation or grant invalidates the assignment.
+
+The broker checks the assigned output name, verifies PNG or MP4 content and binds its size and digest to the managed workspace checkpoint. Project Files verifies the selected bytes and saves a keyed revision under the job. Unattended delivery still requires a verified export.
+
+### Previously queued managed jobs
+
+Jobs saved before per-Session selection retain their original execution path. The legacy gateway uses `PROBOXAI_EMPLOYEE_SESSION_IMAGE`, `PROBOXAI_EMPLOYEE_SESSION_NETWORK`, `PROBOXAI_EMPLOYEE_SESSION_GATEWAY` and `PROBOXAI_EMPLOYEE_SESSION_MODEL`. Keep this configuration while those jobs remain queued.
+
+#### Claude and Image Editor
 
 From v0.4.19 an installation can set `PROBOXAI_EMPLOYEE_IMAGE_WORKER` to the exact local Docker ID of its tested `PROBOXAI_PLUGIN_IMAGE` on the rootless Unix socket. This enables the managed Image Editor for employees whose selected writing model is an eligible Anthropic model. The worker process has a fresh profile, read-only pinned inputs, one managed workspace and no network. The API sends the assignment, approved tool definitions, results and visual previews to the selected Claude model using the shared key. This path supports deterministic local image work and PNG export. It never switches providers. The API reports `runtime.imageSessions` separately from general coding availability.
 
 For the historical v0.4.18 to v0.4.19 upgrade only, use the [image rollout](../deploy/app2-release-0.4.19.sh) with the exact backend commit, approved worker ID and queued message ID. The rollout runs the normal pinned backend upgrade, then checks grants, model availability, the actual editor over stdio, preview and export, and the Claude token-count endpoint with a synthetic prompt. The provider probe does not include the owner's brief. Enabling the worker can start billable Claude calls for eligible queued image work. Read back the existing delivery with `node scripts/employee-image-status.mjs MESSAGE_ID` from the configured release. It compares the committed revision to the checked output. Repeating this read never submits a new brief.
-
-### General coding Sessions
-
-Set `PROBOXAI_EMPLOYEE_SESSION_IMAGE` to an operator-pinned Docker image by digest, `PROBOXAI_EMPLOYEE_SESSION_NETWORK` to its isolated network, `PROBOXAI_EMPLOYEE_SESSION_GATEWAY` to the HTTPS Responses gateway URL and `PROBOXAI_EMPLOYEE_SESSION_MODEL` to a supported model in the installation catalog. Configure the existing Session encryption key ring. Send only Session and turn IDs for gateway metering. Keep the image and network separate from host credentials and interactive user profiles.
-
-The planner receives eligible project tools through `sessionTools`. An Image Editor installation uses the managed executable in the pinned worker image. It supports local composition, inspection and PNG export. Managed mode excludes provider-backed AI image generation and web image search. Video requires a separately provisioned combined image, ledger and provider broker. It uses a turn-specific socket and an MP4 output. Only installed, preauthorized local tools are exposed. Tool-specific denials and prompts exclude those operations. A changed installation or grant invalidates the delegated authority.
-
-Give a Session an owner-managed Task, a managed job and immutable input revision IDs. For media, the planner can request a new Task and job together if task creation is delegated. New destinations are created transactionally. Direct unattended selection of existing IDs requires the owner's message or mandate to name them. Saving a Session output requires `sessions.manage` and native Files permissions.
-
-The Session must stop with an observed local exit and a checkpoint. For media the broker checks the assigned output name, decodes PNGs or checks the MP4 container structure, and binds the size and digest to that checkpoint. Unattended work can proceed automatically. Otherwise a sponsor approves the checkpoint. Project Files verifies the selected bytes and saves a keyed revision under the job. A changed or missing export cannot produce a success receipt. A coding checkpoint records the workspace state. It cannot establish that the code is correct. Unresolved questions go to the sponsor. Permission escalations are declined.
-
-To steer a running specialist, revise its brief and select that workstream. The worker binds the new instruction to the observed Session and native turn. It records the dispatch intent before contacting the runtime and reconciles its acknowledgement. The sponsor reviews the resulting checkpoint against the revised brief. A finished or ambiguous previous attempt keeps its original receipt and parks the affected work for verification.
 
 ## Optional local search pilot
 

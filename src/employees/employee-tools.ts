@@ -100,7 +100,9 @@ export function assignmentDigest(
         tool.install.approvals,
         taskDigest ?? null,
       ]
-    : [target, instruction];
+    : taskDigest
+      ? [target, instruction, taskDigest]
+      : [target, instruction];
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 

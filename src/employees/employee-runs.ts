@@ -692,6 +692,8 @@ export async function queueBrief(
         continue;
       }
       // Never broadcast a correction. A targeted change stays on one active turn.
+      const assignment =
+        s.kind === "session" && s.artifactId ? sessionTarget(s.target) : null;
       const live =
         s.kind === "session" &&
         s.artifactId &&
@@ -703,7 +705,7 @@ export async function queueBrief(
                 status: "RUNNING",
                 OR: [
                   { codexTurnId: { not: null } },
-                  ...(sessionTarget(s.target).plugin === "image-editor"
+                  ...(assignment?.plugin === "image-editor" && !assignment.model
                     ? [{ session: { providerId: "anthropic" } }]
                     : []),
                 ],

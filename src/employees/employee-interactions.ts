@@ -1,9 +1,16 @@
 import { ConflictException } from "@nestjs/common";
-import { Prisma } from "@prisma/client";
+import { Prisma, type EmployeeInteraction } from "@prisma/client";
 import { Tx } from "./employee-access";
 import { fingerprint } from "./employee-contract";
 import type { Interaction } from "../sessions/app-server-session";
-import { employeeSessionAuthority } from "./employee-session-policy";
+import {
+  protectSessionPrompt,
+  sessionExecutionInput,
+} from "../sessions/session-history";
+import {
+  employeeSessionAuthority,
+  sessionTarget,
+} from "./employee-session-policy";
 
 export interface WorkerQuestion {
   id: string;
@@ -37,8 +44,31 @@ export function interactionKey(v: Interaction) {
       q.options.map((o) => o.label),
     ]) ?? null,
     v.summary ?? null,
+    ...(v.kind === "question"
+      ? []
+      : [v.canApprove === true, v.argumentsPreview ?? null, v.itemId ?? null]),
   ]);
 }
+// The worker and inbox can run in different processes. Only the sponsor can
+// see the bounded MCP disclosure while deciding. Never persist plaintext args.
+export function interactionSummary(i: EmployeeInteraction) {
+  if (i.kind !== "mcp" || i.state !== "pending" || i.expiresAt <= new Date())
+    return i.summary;
+  const details = i.questions as { encryptedPreview?: string } | null;
+  if (!details?.encryptedPreview || !i.summary) return null;
+  try {
+    const { prompt } = sessionExecutionInput({
+      id: "approval:" + i.id,
+      sessionId: i.sessionId,
+      prompt: "",
+      encryptedPrompt: details.encryptedPreview,
+    });
+    return i.summary + "\n" + prompt;
+  } catch {
+    return null;
+  }
+}
+
 export async function captureInteraction(
   tx: Tx,
   workId: string,
@@ -79,6 +109,26 @@ export async function captureInteraction(
     }
     if (Object.keys(matches).length === questions.length) answers = matches;
   }
+  const target = sessionTarget(step.target);
+  const review =
+    v.kind !== "question" &&
+    v.canApprove === true &&
+    !!v.summary &&
+    !!target.model &&
+    target.permissionMode !== "full-access" &&
+    (v.kind !== "mcp" || !!v.argumentsPreview);
+  const disclosure =
+    review && v.kind === "mcp" && v.argumentsPreview
+      ? {
+          encryptedPreview: protectSessionPrompt(
+            v.argumentsPreview,
+            sessionId,
+            "approval:" + v.id,
+            true,
+          ).encryptedPrompt,
+        }
+      : undefined;
+  const pending = review || (v.kind === "question" && !answers);
   await tx.employeeInteraction.upsert({
     where: { id: v.id },
     update: {},
@@ -90,16 +140,14 @@ export async function captureInteraction(
       nativeTurnId: v.turnId,
       revision: step.run.revision,
       kind: v.kind,
-      questions: questions as unknown as Prisma.InputJsonValue,
+      questions: disclosure ?? (questions as unknown as Prisma.InputJsonValue),
       summary: v.summary ?? null,
       fingerprint: interactionKey(v),
       expiresAt: new Date(v.expiresAt),
-      state: v.kind === "question" && !answers ? "pending" : "authorized",
-      disposition:
-        v.kind === "question" ? (answers ? "answer" : null) : "decline",
+      state: pending ? "pending" : "authorized",
+      disposition: pending ? null : answers ? "answer" : "decline",
       answers,
-      actorId:
-        answers || v.kind !== "question" ? step.run.topic.employeeId : null,
+      actorId: pending ? null : step.run.topic.employeeId,
     },
   });
 }

@@ -11,6 +11,7 @@ import {
   EmployeeWork,
   ProjectEmployee,
 } from "@prisma/client";
+import { ModelCatalogService } from "../sessions/model-catalog.service";
 import { PrismaService } from "../prisma/prisma.service";
 import { LibraryAssets } from "../library/library-assets.service";
 import {
@@ -50,12 +51,17 @@ import {
 } from "./employee-search";
 import { EmployeeModelCatalog } from "./employee-model-catalog";
 import {
-  employeeExecutor,
+  canDelegateSession,
+  sessionReceipt,
   imageExecutor,
   employeeSessionAuthority,
   sessionEvidence,
 } from "./employee-session-policy";
-import { questionsOf, validateAnswers } from "./employee-interactions";
+import {
+  interactionSummary,
+  questionsOf,
+  validateAnswers,
+} from "./employee-interactions";
 import { EmployeeInteractionDto } from "./employee.dto";
 import { reviewTask } from "./employee-effects";
 import { approveAssignment } from "./employee-delegation";
@@ -108,6 +114,7 @@ const messageView = (m: EmployeeMessage) => ({
 export class EmployeesService {
   constructor(
     private readonly db: PrismaService,
+    private readonly sessionCatalog: ModelCatalogService,
     @Optional() private readonly assets?: LibraryAssets,
   ) {}
   private async projectRuns(
@@ -147,13 +154,14 @@ export class EmployeesService {
               const readable =
                 refs.length === sources.length &&
                 !(w.kind === "session" && w.artifactId && !session);
-              const interactions = session
-                ? await tx.employeeInteraction.findMany({
-                    where: { workId: w.id },
-                    orderBy: { expiresAt: "desc" },
-                    take: 32,
-                  })
-                : [];
+              const interactions =
+                session && grants.has("sessions.manage")
+                  ? await tx.employeeInteraction.findMany({
+                      where: { workId: w.id },
+                      orderBy: { expiresAt: "desc" },
+                      take: 32,
+                    })
+                  : [];
               const state =
                 w.state === "queued" &&
                 session?.status === "RUNNING" &&
@@ -233,7 +241,7 @@ export class EmployeesService {
                         : "expired"
                       : i.state,
                   questions: questionsOf(i.questions),
-                  summary: i.summary,
+                  summary: interactionSummary(i),
                   version: i.version,
                   expiresAt: i.expiresAt,
                   disposition: i.disposition,
@@ -286,14 +294,17 @@ export class EmployeesService {
         });
         const catalog = await EmployeeModelCatalog.load(tx);
         const sessionTools =
-          e?.capabilities.includes("session") && grants.has("sessions.manage")
+          e?.capabilities.includes("session") &&
+          grants.has("sessions.manage") &&
+          grants.has("projects.files.read") &&
+          grants.has("projects.files.write")
             ? (await employeeTools(tx, e.projectId, e.ownerId)).map(
                 ({ tool }) => tool,
               )
             : [];
         const runtime = {
           ...catalog.runtime(e),
-          sessions: Boolean(employeeExecutor()),
+          sessions: canDelegateSession(grants),
           imageSessions:
             sessionTools.includes("image-editor") &&
             !!imageExecutor(catalog.resolve(e).worker),
@@ -591,13 +602,7 @@ export class EmployeesService {
       if (
         (added.includes("draft") && !grants.has("articles.create")) ||
         (added.includes("task") && !grants.has("tasks.create")) ||
-        (added.includes("session") &&
-          ![
-            "sessions.create",
-            "sessions.read",
-            "projects.files.read",
-            "projects.files.write",
-          ].every((x) => grants.has(x)))
+        (added.includes("session") && !canDelegateSession(grants))
       )
         throw new ForbiddenException("Capability exceeds current permissions");
       const e = await tx.projectEmployee.upsert({
@@ -885,33 +890,30 @@ export class EmployeesService {
       if (
         dto.decision === "approve" &&
         s.kind === "session" &&
-        ![
-          "sessions.create",
-          "sessions.read",
-          "projects.files.read",
-          "projects.files.write",
-        ].every((k) => grants.has(k))
+        !canDelegateSession(
+          grants,
+          sessionTarget(s.target, !s.artifactId).jobId,
+        )
       )
         throw new ForbiddenException();
       const assignment =
         dto.decision === "approve" && s.kind === "session" && !s.artifactId
-          ? await approveAssignment(tx, e, s, grants)
+          ? await approveAssignment(tx, e, s, grants, this.sessionCatalog)
           : {};
       let exportFile = false;
       let verified: { type: string; id: string; version: string } | undefined;
       if (dto.decision === "approve" && s.kind === "session" && s.artifactId) {
         const native = await sessionEvidence(tx, e, s.artifactId);
         if (
-          native?.status !== "COMPLETED" ||
-          !native.libraryBinding?.checkpoint ||
-          s.digest !==
-            fingerprint([s.artifactId, native.libraryBinding.checkpoint])
+          native?.employeeWorkId !== s.id ||
+          !s.digest ||
+          s.digest !== sessionReceipt(native)
         )
           throw new ConflictException("SESSION_NEEDS_VERIFICATION");
         const tool = sessionTarget(s.target).plugin;
         if (tool) {
           if (!grants.has("sessions.manage")) throw new ForbiddenException();
-          checkedMedia(native.libraryBinding.checkpoint, s.id, tool);
+          checkedMedia(native.libraryBinding!.checkpoint, s.id, tool);
           exportFile = true;
         }
         verified = { type: "session", id: s.artifactId, version: s.digest };
@@ -934,7 +936,9 @@ export class EmployeesService {
             ? { artifactId: s.id }
             : {}),
           ...assignment,
-          ...(exportFile ? { result: "SAVING_SESSION_OUTPUT" } : {}),
+          ...(verified
+            ? { result: exportFile ? "SAVING_SESSION_OUTPUT" : null }
+            : {}),
           reviewerId: actor.id,
           reviewedAt: new Date(),
           fence: { increment: 1 },
@@ -978,26 +982,48 @@ export class EmployeesService {
         !(await sessionEvidence(tx, e, i.sessionId))
       )
         throw unavailable();
-      await employeeSessionAuthority(tx, i.workId, i.sessionId);
+      const { target } = await employeeSessionAuthority(
+        tx,
+        i.workId,
+        i.sessionId,
+      );
+      const question = i.kind === "question";
       if (
         i.state !== "pending" ||
-        i.kind !== "question" ||
         i.expiresAt <= new Date() ||
         i.version !== dto.expectedVersion ||
-        i.work.run.revision !== dto.expectedRevision
+        i.work.run.revision !== dto.expectedRevision ||
+        i.revision !== dto.expectedRevision ||
+        (question
+          ? dto.decision !== undefined
+          : !["mcp", "command", "file"].includes(i.kind) ||
+            !target.model ||
+            !dto.decision ||
+            dto.answers !== undefined ||
+            (dto.decision === "accept" && !interactionSummary(i)))
       )
-        throw new ConflictException("Worker question is no longer current");
-      const answers = validateAnswers(questionsOf(i.questions), dto.answers);
-      await tx.employeeInteraction.update({
-        where: { id },
+        throw new ConflictException("Session request is no longer current");
+      const changed = await tx.employeeInteraction.updateMany({
+        where: {
+          id,
+          state: "pending",
+          version: i.version,
+          expiresAt: { gt: new Date() },
+        },
         data: {
-          answers,
-          disposition: "answer",
+          ...(question
+            ? {
+                answers: validateAnswers(questionsOf(i.questions), dto.answers),
+              }
+            : { questions: [] }),
+          disposition: question ? "answer" : dto.decision,
           state: "authorized",
           actorId: actor.id,
           version: { increment: 1 },
         },
       });
+      if (!changed.count)
+        throw new ConflictException("Session request is no longer current");
       return { id, state: "authorized" };
     });
   }

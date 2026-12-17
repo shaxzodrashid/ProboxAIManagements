@@ -1,5 +1,6 @@
 import {
   INestApplication,
+  BadRequestException,
   ValidationPipe,
   UnauthorizedException,
 } from "@nestjs/common";
@@ -15,7 +16,7 @@ import {
   RunnerOptions,
   RunnerEvent,
 } from "../src/sessions/proboxai-runner.service";
-import { writeFile, readFile, readdir } from "node:fs/promises";
+import { mkdir, writeFile, readFile, readdir } from "node:fs/promises";
 import { workspacePaths } from "../src/library/library-workspace";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
@@ -195,10 +196,11 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       if (!(await options.beforeSpawn?.())) return -1;
       starts.push(options);
       if (simulateChild) await simulateChild(options, emit);
-      await writeFile(
-        join(options.cwd, "review.txt"),
-        "Synthetic acceptance output.",
-      );
+      if (options.sandbox !== "read-only")
+        await writeFile(
+          join(options.cwd, "review.txt"),
+          "Synthetic acceptance output.",
+        );
       await emit({ type: "turn.completed", payload: {}, rawLine: "" });
       return 0;
     },
@@ -332,9 +334,10 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         workspaceId,
         slug: "fixture",
         name: "Fixture",
-        homePath: "/fixture",
+        homePath: process.env.PROBOXAI_ALLOWED_WORKSPACE_ROOTS!,
       },
     });
+    await mkdir(join(dept.homePath, "employee-fixture"), { recursive: true });
     await db.project.create({
       data: {
         id: p,
@@ -1711,6 +1714,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       db,
       app.get(EmployeeModel),
       app.get(SessionsService),
+      app.get(ModelCatalogService),
     );
     await restarted.one();
     await restarted.one();
@@ -2330,6 +2334,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       db,
       app.get(EmployeeModel),
       app.get(SessionsService),
+      app.get(ModelCatalogService),
     );
     await Promise.all([worker.tick(), replica.tick()]);
     await replica.onModuleDestroy();
@@ -2972,6 +2977,30 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       }),
     ).toThrow();
   });
+  const managedChoice = {
+    providerId: "anthropic",
+    model: "claude-sonnet-5-5",
+    permissionMode: "approve-for-me",
+    reasoningEffort: "low",
+  };
+  async function queueLegacyJobs(runId: string) {
+    // Simulate the persisted shape from before per-Session choices. New plans
+    // must carry a selection even when the destination is a managed job.
+    await worker.one();
+    const jobs = await db.employeeWork.findMany({
+      where: { runId, kind: "session", state: "queued" },
+    });
+    expect(jobs.length).toBeGreaterThan(0);
+    for (const w of jobs) {
+      const old = { ...(w.target as Record<string, string>) };
+      for (const key of [...Object.keys(managedChoice), "sandbox"])
+        delete old[key];
+      await db.employeeWork.update({
+        where: { id: w.id },
+        data: { target: old },
+      });
+    }
+  }
   it("launches two real managed Session records through native dispatch and gates delivery on verified checkpoints", async () => {
     const role = await db.role.findFirstOrThrow({
       where: { workspaceId, key: "employee-test" },
@@ -3086,6 +3115,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           "Inspect the synthetic acceptance criteria.",
         ),
         target: {
+          ...managedChoice,
           jobId: j.id,
           taskId: task.id,
           inputRevisionIds: [],
@@ -3093,6 +3123,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         },
       })),
     };
+    await queueLegacyJobs(submission.runId);
     const launchErrors: string[] = [];
     const service = app.get(SessionsService),
       start = service.startEmployeeSession.bind(service);
@@ -3207,6 +3238,220 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         })
       ).status,
     ).toBe("completed");
+  });
+  it("uses the owner's project and independently chosen Session settings without a managed worker or file grants", async () => {
+    const role = await db.role.findFirstOrThrow({
+      where: { workspaceId, key: "employee-test" },
+    });
+    const fileGrants = ["projects.files.read", "projects.files.write"].map(
+      (permissionKey) => ({ roleId: role.id, permissionKey }),
+    );
+    const create = { roleId: role.id, permissionKey: "sessions.create" };
+    const workerImage = process.env.PROBOXAI_EMPLOYEE_SESSION_IMAGE!;
+    const task = await db.task.findFirstOrThrow({
+      where: { employeeAuthorName: "Mira" },
+    });
+    const startIndex = starts.length;
+    const preference = {
+      providerId: "anthropic",
+      model: "claude-sonnet-5-5",
+      reasoningEffort: "high",
+    };
+    const previous = await db.telegramConversation.create({
+      data: { userId: owner, ...preference },
+    });
+    const choices = [
+      {
+        providerId: "openai",
+        model: process.env.PROBOXAI_EMPLOYEE_SESSION_MODEL!,
+        reasoningEffort: "high",
+        permissionMode: "ask-for-approval",
+        sandbox: "read-only",
+      },
+      {
+        providerId: "anthropic",
+        model: "claude-sonnet-5-5",
+        reasoningEffort: "low",
+        permissionMode: "approve-for-me",
+      },
+    ];
+    plan = {
+      steps: choices.map((choice, i) => ({
+        ...fixtureStep(
+          "session",
+          i ? "edit" : "inspect",
+          [],
+          i ? "Correct a typo." : "Inspect the authentication flow.",
+        ),
+        target: { taskId: i ? "new" : task.id, ...choice },
+      })),
+    };
+    try {
+      delete process.env.PROBOXAI_EMPLOYEE_SESSION_IMAGE;
+      await db.rolePermission.deleteMany({ where: { OR: fileGrants } });
+      simulateChild = async (opts, emit) => {
+        await emit({
+          type: "item.completed",
+          payload: {
+            snapshot: true,
+            item: {
+              id: uuid(),
+              type: "agent_message",
+              text: "Verified result from " + opts.model,
+            },
+          },
+          rawLine: "",
+        });
+        await emit({
+          type: "item.completed",
+          payload: {
+            item: { id: uuid(), type: "reasoning", text: "Private details" },
+          },
+          rawLine: "",
+        });
+      };
+      const { runId } = await workBrief(
+        "Inspect authentication and fix a typo in separate Sessions.",
+      );
+      await drain();
+      expect(captures.at(-1)).toMatchObject({
+        ownerSessionPreference: preference,
+        sessionModels: expect.arrayContaining(
+          choices.map(({ providerId, model, reasoningEffort }) =>
+            expect.objectContaining({
+              providerId,
+              models: expect.arrayContaining([
+                expect.objectContaining({
+                  model,
+                  efforts: expect.arrayContaining([reasoningEffort]),
+                }),
+              ]),
+            }),
+          ),
+        ),
+        sessionTools: [],
+      });
+      const readSteps = () =>
+        db.employeeWork.findMany({
+          where: { runId, kind: "session" },
+          orderBy: { key: "desc" },
+        });
+      const steps = await readSteps();
+      expect(steps.map((w) => w.target)).toMatchObject(choices);
+      const approve = (w: (typeof steps)[number]) =>
+        api()
+          .post(root + "/work/" + w.id + "/decisions")
+          .send({
+            decision: "approve",
+            expectedRevision: 1,
+            expectedFence: w.fence,
+          });
+      const before = await db.task.count();
+      const catalog = jest
+        .spyOn(app.get(ModelCatalogService), "resolve")
+        .mockImplementationOnce(() => {
+          throw new BadRequestException("Retired model");
+        });
+      try {
+        await approve(steps[1]!).expect(409);
+      } finally {
+        catalog.mockRestore();
+      }
+      await db.rolePermission.deleteMany({ where: create });
+      try {
+        await approve(steps[1]!).expect(403);
+      } finally {
+        await db.rolePermission.create({ data: create });
+      }
+      expect(await db.task.count()).toBe(before);
+      for (const w of steps) await approve(w).expect(201);
+      await drain();
+      const where = { employeeWorkId: { in: steps.map((w) => w.id) } };
+      for (
+        let i = 0;
+        i < 80 &&
+        (await db.proboxAiSession.count({
+          where: { ...where, status: "COMPLETED" },
+        })) < 2;
+        i++
+      ) {
+        await app.get(SessionsService).dispatchPendingCreations();
+        await delay(100);
+      }
+      const sessions = await db.proboxAiSession.findMany({
+        where,
+        include: { libraryBinding: true },
+      });
+      expect(sessions.map((s) => [s.status, s.recoveryReason])).toEqual([
+        ["COMPLETED", null],
+        ["COMPLETED", null],
+      ]);
+      expect(starts.slice(startIndex)).toHaveLength(2);
+      for (const [i, w] of steps.entries()) {
+        const session = sessions.find((s) => s.employeeWorkId === w.id)!;
+        const choice = choices[i]!;
+        const cwd = join(
+          process.env.PROBOXAI_ALLOWED_WORKSPACE_ROOTS!,
+          "employee-fixture",
+        );
+        expect(session).toMatchObject({
+          creatorId: owner,
+          selectedProjectId: p,
+          managedWorkspaceId: null,
+          libraryBinding: null,
+          cwd,
+          status: "COMPLETED",
+          providerId: choice.providerId,
+          effectiveModel: choice.model,
+          effectiveReasoningEffort: choice.reasoningEffort,
+          permissionMode: choice.permissionMode,
+          sandbox: choice.sandbox ?? "workspace-write",
+        });
+        expect(starts.find((o) => o.sessionId === session.id)).toMatchObject({
+          ...choice,
+          cwd,
+          employeeExecution: false,
+          pluginActor: { userId: owner, projectId: p },
+        });
+      }
+      expect(await db.task.count()).toBe(before + 1);
+      expect(
+        await db.telegramConversation.findUnique({ where: { userId: owner } }),
+      ).toEqual(previous);
+      await db.employeeWork.updateMany({
+        where: { runId, kind: "session" },
+        data: { dueAt: new Date(0) },
+      });
+      await drain();
+      for (const w of await readSteps()) {
+        expect(w.result).toBe("VERIFY_SESSION_CHECKPOINT");
+        await approve(w).expect(201);
+      }
+      await drain();
+      expect(
+        (await db.employeeRun.findUniqueOrThrow({ where: { id: runId } }))
+          .status,
+      ).toBe("completed");
+      expect(captures.at(-1)).toMatchObject({
+        step: "summary",
+        sources: expect.arrayContaining(
+          choices.map(({ model }) =>
+            expect.objectContaining({
+              type: "session",
+              excerpt: "Verified result from " + model,
+            }),
+          ),
+        ),
+      });
+    } finally {
+      simulateChild = undefined;
+      process.env.PROBOXAI_EMPLOYEE_SESSION_IMAGE = workerImage;
+      await db.telegramConversation.delete({ where: { userId: owner } });
+      await db.rolePermission.createMany({
+        data: fileGrants,
+        skipDuplicates: true,
+      });
+    }
   });
   it("attaches an existing library revision without copying its original and revokes derived evidence when access changes", async () => {
     const role = await db.role.findFirstOrThrow({
@@ -3557,6 +3802,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         {
           ...fixtureStep("session", "poster"),
           target: {
+            ...managedChoice,
             plugin: "image-editor",
             taskId: "new",
             jobId: "new",
@@ -3570,6 +3816,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     try {
       delete process.env.PROBOXAI_EMPLOYEE_SESSION_IMAGE;
       const run = await workBrief("Export a synthetic poster PNG");
+      await queueLegacyJobs(run.runId);
       await drain();
       const readStep = () =>
         db.employeeWork.findFirstOrThrow({
@@ -3611,13 +3858,20 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       await approve(pending.fence).expect(201);
       let name = mediaFile("image-editor", pending.id);
       simulateChild = async (opts) => {
-        expect(opts.pluginActor).toBeUndefined();
-        expect(opts.employeeTool?.tool).toBe("image-editor");
         expect(opts.prompt).toContain(name);
-        const args = employeeToolConfig(opts.employeeTool!).join(" ");
-        expect(args).toContain("image-editor-mcp");
-        expect(args).toContain("image_search");
-        expect(args).not.toContain("API_KEY");
+        if (opts.employeeExecution) {
+          expect(opts.pluginActor).toBeUndefined();
+          expect(opts.employeeTool?.tool).toBe("image-editor");
+          const args = employeeToolConfig(opts.employeeTool!).join(" ");
+          expect(args).toContain("image-editor-mcp");
+          expect(args).toContain("image_search");
+          expect(args).not.toContain("API_KEY");
+        } else {
+          expect(opts).toMatchObject({
+            ...managedChoice,
+            pluginActor: { userId: owner, projectId: p },
+          });
+        }
         await writeFile(
           join(opts.cwd, name),
           Buffer.from(
@@ -3745,6 +3999,11 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         const originalSession = await db.proboxAiSession.findUniqueOrThrow({
           where: { id: original.sessionId! },
         });
+        expect(originalSession).toMatchObject({
+          permissionMode: managedChoice.permissionMode,
+          effectiveModel: managedChoice.model,
+          effectiveReasoningEffort: managedChoice.reasoningEffort,
+        });
         const tasksBefore = await db.task.count({
           where: { employeeAuthorId: view.employee.id },
         });
@@ -3828,6 +4087,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           const resume = await workBrief(
             "Resume the queued Image Editor poster",
           );
+          await queueLegacyJobs(resume.runId);
           await drain();
           const pendingImage = await db.employeeWork.findFirstOrThrow({
             where: { runId: resume.runId, kind: "session" },
@@ -3864,7 +4124,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           });
           expect(
             (await api().get(root).expect(200)).body.runtime,
-          ).toMatchObject({ sessions: false, imageSessions: true });
+          ).toMatchObject({ sessions: true, imageSessions: true });
           const output = simulateChild!;
           let steeredRun = resume.runId;
           simulateChild = async (opts, emit) => {
@@ -3968,23 +4228,26 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       await db.projectPlugin.delete({ where: { id: plugin.id } });
     }
   }, 45000);
-  it("routes a known answer, denies escalation, escalates an unknown question, and steers the exact live turn once", async () => {
+  it("routes Session questions and eligible permissions to the owner and steers the exact live turn once", async () => {
     const task = await db.task.findFirstOrThrow({
-        where: { employeeAuthorName: "Mira" },
-      }),
-      job = await db.libraryEntry.findFirstOrThrow({
-        where: { projectId: p, kind: "job" },
-      });
+      where: { employeeAuthorName: "Mira" },
+    });
     plan = {
       steps: [
         fixtureStep("question", "format", [], "Which format?"),
         {
           ...fixtureStep("session", "specialist", ["format"]),
-          target: { taskId: task.id, jobId: job.id, inputRevisionIds: [] },
+          target: {
+            taskId: task.id,
+            providerId: "openai",
+            model: process.env.PROBOXAI_EMPLOYEE_SESSION_MODEL!,
+            reasoningEffort: "high",
+            permissionMode: "ask-for-approval",
+          },
         },
       ],
     };
-    const a = await workBrief("Supervise a managed specialist");
+    const a = await workBrief("Supervise a project specialist");
     await drain();
     const question = await db.employeeWork.findFirstOrThrow({
       where: { runId: a.runId, kind: "question" },
@@ -4021,6 +4284,16 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           turnId: native,
           expiresAt: expiration,
           questions: [{ id: "format", question: "Which format?", options: [] }],
+        },
+        {
+          id: uuid(),
+          kind: "mcp",
+          threadId: thread,
+          turnId: native,
+          expiresAt: expiration,
+          summary: "project_context.read_task",
+          argumentsPreview: '{"task":"demo"}',
+          canApprove: true,
         },
         {
           id: uuid(),
@@ -4066,7 +4339,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         payload: { codexTurnId: native },
         rawLine: "",
       });
-      for (const it of pending)
+      for (const { argumentsPreview: _private, ...it } of pending)
         await emit({
           type: "interaction.requested",
           payload: { ...it },
@@ -4087,8 +4360,37 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       await drain();
       await captured;
       const pending = await db.employeeInteraction.findFirstOrThrow({
-        where: { workId: sessionStep.id, state: "pending" },
+        where: { workId: sessionStep.id, state: "pending", kind: "question" },
       });
+      const approval = await db.employeeInteraction.findFirstOrThrow({
+        where: { workId: sessionStep.id, kind: "mcp" },
+      });
+      expect(approval.state).toBe("pending");
+      expect(JSON.stringify(approval)).not.toContain("demo");
+      const inbox = (await api().get(root).expect(200)).body;
+      expect(
+        inbox.runs
+          .find((r: any) => r.id === a.runId)
+          .work.find((w: any) => w.id === sessionStep.id).interactions,
+      ).toContainEqual(
+        expect.objectContaining({
+          kind: "mcp",
+          state: "pending",
+          summary: 'project_context.read_task\n{"task":"demo"}',
+        }),
+      );
+      const respond = (body: Record<string, unknown>) =>
+        api()
+          .post(root + "/interactions/" + approval.id + "/answer")
+          .send({
+            expectedRevision: 1,
+            expectedVersion: approval.version,
+            ...body,
+          });
+      await respond({ answers: { policy: "foo" } }).expect(409);
+      await respond({ decision: "accept", expectedRevision: 2 }).expect(409);
+      await respond({ decision: "accept" }).expect(201);
+      await respond({ decision: "accept" }).expect(409);
       await api()
         .post(root + "/interactions/" + pending.id + "/answer")
         .send({
@@ -4098,19 +4400,20 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         })
         .expect(201);
       const service = app.get(SessionsService);
-      for (let i = 0; i < 3; i++)
+      for (let i = 0; i < 4; i++)
         await service["renewLease"](ids!.session, ids!.turn);
       expect(replies).toEqual(
         expect.arrayContaining([
           { answers: { format: "Markdown" } },
           { decision: "decline" },
+          { decision: "accept" },
           { answers: { policy: "Synthetic B" } },
         ]),
       );
       route(
         "Correction: Existing confirmed quotes keep their price.",
         "revise",
-        "Supervise a managed specialist",
+        "Supervise a project specialist",
       );
       const revised = await brief(
         "Correction: Existing confirmed quotes keep their price.",
@@ -4916,6 +5219,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         db,
         app.get(EmployeeModel),
         app.get(SessionsService),
+        app.get(ModelCatalogService),
       ).tick(),
     ]);
     await drain();

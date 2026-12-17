@@ -2,6 +2,7 @@ import { Logger } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
 import { ProjectEmployee, Prisma } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
+import { historyText } from "../sessions/session-history";
 import { Tx, ownedEmployee, Scope } from "./employee-access";
 import { EmployeeSearchDto } from "./employee.dto";
 import {
@@ -9,7 +10,7 @@ import {
   recallsLastNight,
   validTimezone,
 } from "./employee-contract";
-import { sessionEvidence } from "./employee-session-policy";
+import { sessionEvidence, sessionReceipt } from "./employee-session-policy";
 import {
   allowedSources,
   sourceHref,
@@ -252,18 +253,32 @@ async function hydrate(
   }
   for (const ref of refs.filter((r) => r.type === "session")) {
     const s = await sessionEvidence(tx, e, ref.id);
-    if (
-      s?.status === "COMPLETED" &&
-      s.libraryBinding?.checkpoint &&
-      ref.version === fingerprint([s.id, s.libraryBinding.checkpoint])
-    )
-      byKey.set(referenceKey(ref), {
-        ...ref,
-        title: "Managed Session",
-        excerpt: "Managed workspace checkpoint",
-        at: s.updatedAt.toISOString(),
-        href: "/projects/" + e.projectId + "/sessions?sessionId=" + s.id,
-      });
+    if (!s || ref.version !== sessionReceipt(s)) continue;
+    let excerpt = "Managed workspace checkpoint";
+    if (!s.libraryBinding) {
+      // Use the same authorized, completed assistant snapshots as Session
+      // search and bind the reply to the exact turn this agent delegated.
+      const visible = await allowedSources(
+        tx,
+        e,
+        grants,
+        new Set(["response"]),
+        s.id,
+      );
+      const [last] = await tx.$queryRaw<{ body: string }[]>`
+        SELECT r.body FROM (${visible}) r JOIN "SessionEvent" v ON r.id = v.id
+        WHERE v."turnId" = ${s.creationInitialTurnId} ORDER BY v.sequence DESC LIMIT 1`;
+      excerpt = last?.body
+        ? historyText(last.body).slice(0, 1600)
+        : "Project Session completed. Runner exit observed.";
+    }
+    byKey.set(referenceKey(ref), {
+      ...ref,
+      title: s.libraryBinding ? "Managed Session" : "Project Session",
+      excerpt,
+      at: s.updatedAt.toISOString(),
+      href: "/projects/" + e.projectId + "/sessions?sessionId=" + s.id,
+    });
   }
   return paths(
     tx,

@@ -9,7 +9,13 @@ import {
 } from "../library/library-policy";
 import type { Tx } from "./employee-access";
 import { createEmployeeTask, reviewTask } from "./employee-effects";
-import { sessionTarget, employeeInputs } from "./employee-session-policy";
+import {
+  canDelegateSession,
+  sessionTarget,
+  employeeInputs,
+} from "./employee-session-policy";
+import type { ModelCatalogService } from "../sessions/model-catalog.service";
+import { validateSelection } from "./employee-session-options";
 import { assignmentDigest, delegatedTool } from "./employee-tools";
 
 export async function sessionProposal(
@@ -22,13 +28,15 @@ export async function sessionProposal(
   await employeeInputs(tx, e, step, target);
   const tool = await delegatedTool(tx, e.projectId, e.ownerId, target.plugin);
   let task;
-  if (tool) {
-    if (!grants.has("sessions.manage")) throw new ForbiddenException();
-    if (target.taskId === "new") {
-      if (!e.capabilities.includes("task") || !grants.has("tasks.create"))
-        throw new ForbiddenException();
-      task = await reviewTask(tx, e, step.title, step.instruction);
-    }
+  if (
+    !canDelegateSession(grants, target.jobId) ||
+    (tool && !grants.has("sessions.manage"))
+  )
+    throw new ForbiddenException();
+  if (target.taskId === "new") {
+    if (!e.capabilities.includes("task") || !grants.has("tasks.create"))
+      throw new ForbiddenException();
+    task = await reviewTask(tx, e, step.title, step.instruction);
   }
   return {
     target,
@@ -39,12 +47,13 @@ export async function sessionProposal(
 }
 
 // Provision exactly the reviewed assignment, atomically with its decision.
-// One keyed task and one dedicated output folder keep unrelated jobs separate.
+// Only media needs a dedicated output folder.
 export async function approveAssignment(
   tx: Tx,
   e: ProjectEmployee,
   step: EmployeeWork,
   grants: Set<string>,
+  catalog: ModelCatalogService,
 ) {
   const { target, task, tool, digest } = await sessionProposal(
     tx,
@@ -54,9 +63,10 @@ export async function approveAssignment(
   );
   if (step.digest !== digest)
     throw new ConflictException("SESSION_ASSIGNMENT_CHANGED");
-  if (!tool) return {};
+  validateSelection(catalog, target);
   const p = e.projectId;
   if (
+    target.jobId &&
     !(await libraryAccess(tx, e.ownerId, p, "projects.files.write", true))
       .canStartSession
   )
@@ -71,50 +81,56 @@ export async function approveAssignment(
       },
       select: { id: true },
     });
-    if (!assigned || (await entry(tx, p, target.jobId)).kind !== "job")
+    if (
+      !assigned ||
+      (target.jobId && (await entry(tx, p, target.jobId)).kind !== "job")
+    )
       throw new ConflictException("SESSION_ASSIGNMENT_CHANGED");
     return {};
   }
-  const root = await tx.libraryEntry.findFirst({
-    where: { id: p, projectId: p, kind: "root", trashDepth: 0 },
-  });
-  if (!root) {
-    await tx.libraryEntry.create({
-      data: {
-        id: p,
-        projectId: p,
-        kind: "root",
-        name: "Library",
-        nameKey: "library",
-        icon: "library",
-        ownerId: e.ownerId,
-      },
-    });
-    await audit(tx, p, p, e.ownerId, "library.created");
-  }
-  const name = (target.plugin === "video" ? "Video " : "Image ") + step.id;
-  const job = await tx.libraryEntry.create({
-    data: {
-      projectId: p,
-      parentId: p,
-      ancestors: [p],
-      kind: "job",
-      name,
-      nameKey: nameKey(name),
-      ownerId: e.ownerId,
-    },
-  });
-  await audit(tx, p, job.id, e.ownerId, "entry.created", {
-    parentId: p,
-    employeeWorkId: step.id,
-  });
   const taskId = await createEmployeeTask(
     tx,
     e,
     { ...step, reviewerId: step.reviewerId ?? e.ownerId, digest: task.digest },
     step.instruction,
   );
-  const resolved = { ...target, taskId, jobId: job.id };
+  const resolved = { ...target, taskId };
+  if (target.jobId) {
+    const root = await tx.libraryEntry.findFirst({
+      where: { id: p, projectId: p, kind: "root", trashDepth: 0 },
+    });
+    if (!root) {
+      await tx.libraryEntry.create({
+        data: {
+          id: p,
+          projectId: p,
+          kind: "root",
+          name: "Library",
+          nameKey: "library",
+          icon: "library",
+          ownerId: e.ownerId,
+        },
+      });
+      await audit(tx, p, p, e.ownerId, "library.created");
+    }
+    const name = (target.plugin === "video" ? "Video " : "Image ") + step.id;
+    const job = await tx.libraryEntry.create({
+      data: {
+        projectId: p,
+        parentId: p,
+        ancestors: [p],
+        kind: "job",
+        name,
+        nameKey: nameKey(name),
+        ownerId: e.ownerId,
+      },
+    });
+    await audit(tx, p, job.id, e.ownerId, "entry.created", {
+      parentId: p,
+      employeeWorkId: step.id,
+    });
+    resolved.jobId = job.id;
+  }
   return {
     target: resolved,
     digest: assignmentDigest(resolved, step.instruction, tool),

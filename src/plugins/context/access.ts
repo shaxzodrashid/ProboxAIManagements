@@ -1,4 +1,5 @@
 import { Prisma } from "@prisma/client";
+import { employeeSessionAuthority } from "../../employees/employee-session-policy";
 import type { LibrarySessions } from "../../library/library-sessions.service";
 import { groupMessageLowerBoundary } from "../../groups/group-message-visibility";
 import { lockWorkspace } from "../../prisma/workspace-lock";
@@ -23,6 +24,7 @@ type Admission = {
   boardId: string | null;
   taskId: string;
   managed: boolean;
+  employeeWorkId: string | null;
   grants: string[];
   permission: string;
   prompt: string;
@@ -42,7 +44,7 @@ export async function authorize(
 ) {
   const [a] = await tx.$queryRaw<Admission[]>`
   SELECT p."workspaceId",p.name,p.description,p."creatorId",b.id AS "boardId",t.id AS "taskId",
-    s."managedWorkspaceId" IS NOT NULL AS managed,v.prompt,
+    s."managedWorkspaceId" IS NOT NULL AS managed,s."employeeWorkId",v.prompt,
     coalesce(v."executionPermission",'sessions.manage') AS permission,
     i.version,i.inventory,i.approvals,m."userId" IS NOT NULL AS member,
     ARRAY(SELECT DISTINCT rp."permissionKey" FROM "UserRoleAssignment" a
@@ -59,7 +61,7 @@ export async function authorize(
   LEFT JOIN "TaskBoard" b ON b."projectId"=p.id
   WHERE s.id=${b.sessionId} AND v.id=${b.turnId} AND u.id=${b.userId} AND p.id=${b.projectId}
     AND p.status='READY' AND p."archivedAt" IS NULL AND v.status='RUNNING' AND s.status='RUNNING'
-    AND s."employeeWorkId" IS NULL AND s."interruptRequestedAt" IS NULL
+    AND s."interruptRequestedAt" IS NULL
     AND s."runOwner"=${b.runOwner} AND s."runLeaseExpiresAt">clock_timestamp() AT TIME ZONE 'UTC'
     AND s."pluginProfile"=${profileId(b)}
   `;
@@ -72,6 +74,20 @@ export async function authorize(
     (!a.member && !grants.has("projects.manage-all"))
   )
     throw unavailable();
+  if (a.employeeWorkId) {
+    const { e, target } = await employeeSessionAuthority(
+      tx,
+      a.employeeWorkId,
+      b.sessionId,
+    );
+    if (
+      !target.model ||
+      e.ownerId !== b.userId ||
+      e.projectId !== b.projectId ||
+      target.taskId !== a.taskId
+    )
+      throw unavailable();
+  }
   const mode = contextPolicy(
     {
       id: b.installationId,

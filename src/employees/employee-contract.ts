@@ -102,6 +102,7 @@ export function validatePlan(value: unknown): Plan {
         "question",
       ].includes(s.kind) &&
         s.target !== undefined) ||
+      (s.kind === "session" && !s.target?.model) ||
       typeof s.key !== "string" ||
       !/^[a-z][a-z0-9_-]{0,39}$/.test(s.key) ||
       known.has(s.key) ||

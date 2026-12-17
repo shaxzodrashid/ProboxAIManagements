@@ -1,3 +1,7 @@
+import {
+  PERMISSION_MODES,
+  SANDBOX_MODES,
+} from "../sessions/session-permissions";
 import type { SchemaObject } from "@nestjs/swagger/dist/interfaces/open-api-spec.interface";
 const string: SchemaObject = { type: "string" },
   integer: SchemaObject = { type: "integer" },
@@ -86,11 +90,16 @@ const target = object(
   {
     taskId: string,
     jobId: string,
+    providerId: string,
+    model: string,
+    reasoningEffort: string,
+    permissionMode: { type: "string", enum: [...PERMISSION_MODES] },
+    sandbox: { type: "string", enum: [...SANDBOX_MODES] },
     inputRevisionIds: array(id),
     attachmentIds: array(id),
     plugin: { type: "string", enum: ["image-editor", "video"] },
   },
-  ["taskId", "jobId", "inputRevisionIds"],
+  ["taskId", "inputRevisionIds"],
 );
 const work = object({
   id,

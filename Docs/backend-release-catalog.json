@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.8.0",
+      "gitRef": "refs/tags/v0.8.0",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.7.0",
       "gitRef": "refs/tags/v0.7.0",
       "channel": "production",
@@ -331,6 +337,27 @@
     }
   ],
   "features": [
+    {
+      "id": "employee-session-selection",
+      "title": "Per-task Session model, thinking effort and permission choices with owner review",
+      "since": "0.8.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "employee-project-sessions",
+      "title": "Coding delegation in the owner's project with the normal Session runner and plugins",
+      "since": "0.8.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "employee-session-approvals",
+      "title": "Owner inbox decisions for eligible live Session tool requests",
+      "since": "0.8.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
     {
       "id": "proboxai-context",
       "title": "Project-scoped Context plugin with read-only overview, search, source reads and timelines",

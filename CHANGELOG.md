@@ -1,5 +1,19 @@
 # Backend changelog
 
+## 0.8.0 — Task-based AI Session delegation
+
+- Let always-on agents choose a provider, model, thinking effort and permission
+  mode for each Session from the owner's available options. Honor explicit
+  instructions and use saved model preferences as a starting point.
+- Run coding Sessions in the owner's project with the usual Session runner
+  and project plugins. No separate worker image, gateway, Project Files grant
+  or sandbox configuration is needed for coding.
+- Show the selected settings in work details and bind approval to those
+  choices. Send eligible tool requests to the owner's inbox and recheck access
+  before execution. Existing managed assignments retain their approved scope.
+- Upgrade from 0.7.0 without a database migration. Project edits take effect
+  while the Session runs.
+
 ## 0.7.0 — ProboxAI Context and employee files and schedules
 
 - Bundle ProboxAI Context 1.0.0 for project installation. Sessions can search,

@@ -27,7 +27,8 @@ export const outputs = {
   task: "create a board task",
   image: "produce or edit an actual image or poster file",
   video: "produce or edit an actual video file",
-  session: "run an isolated coding Session",
+  session:
+    "run a coding Session in the project to inspect, implement, debug or test code",
   document: "deliver a downloadable Markdown, text, JSON, CSV or TSV file",
   schedule:
     "propose a future or recurring assignment. Use schedule alone, excluding the outputs of future runs",
