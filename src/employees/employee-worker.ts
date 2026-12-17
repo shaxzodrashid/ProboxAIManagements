@@ -3,6 +3,7 @@ import {
   ForbiddenException,
   HttpException,
   Injectable,
+  Logger,
   NotFoundException,
   OnModuleDestroy,
   OnModuleInit,
@@ -177,6 +178,7 @@ const safeFailure = (error: unknown) =>
 
 @Injectable()
 export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(EmployeeWorker.name);
   private readonly queue: EmployeeQueue;
   private readonly aborters = new Set<AbortController>();
   constructor(
@@ -439,18 +441,20 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       dueAt: new Date(),
     });
   }
-  private async routeDelay(tx: Tx, s: Item, e: ProjectEmployee) {
+  private async routeDelay(tx: Tx, s: Item, e: ProjectEmployee, code: string) {
     const language = (s.target as { language: "en" | "ru" | "uz" }).language;
+    const alert = await blocker(tx, s.runId, code);
     await notice(
       tx,
       e,
       s.run,
       "routing-delay",
-      {
-        en: "I received your message. I couldn’t interpret it yet. I’ll retry automatically before taking any action.",
-        ru: "Сообщение получил. Пока не удалось его обработать. Повторю попытку автоматически. Никаких действий ещё не предпринимал.",
-        uz: "Xabaringizni oldim. Hozircha uni qayta ishlay olmadim. Avtomatik ravishda qayta urinaman. Hali hech qanday ish boshlamadim.",
-      }[language],
+      alert?.text ??
+        {
+          en: "Your message is queued. I’ll retry automatically. You don’t need to resend it.",
+          ru: "Ваше сообщение в очереди. Я повторю попытку автоматически. Отправлять сообщение снова не нужно.",
+          uz: "Xabaringiz navbatda. Avtomatik ravishda qayta urinaman. Xabarni qayta yuborishingiz shart emas.",
+        }[language],
     );
   }
   private async prepare(
@@ -491,7 +495,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       const catalog = await EmployeeModelCatalog.load(tx);
       const { planner } = catalog.resolve(e);
       if (!planner) {
-        await this.routeDelay(tx, s, e);
+        await this.routeDelay(tx, s, e, "MODEL_UNCONFIGURED");
         await this.settle(tx, s, e, {
           state: "queued",
           result: "MODEL_UNCONFIGURED",
@@ -1180,6 +1184,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
 
   private async execute(claim: Claim) {
     let usingDecisions = false;
+    let routingProvider: ModelRoute["providerId"] | undefined;
     let binaryRequest = false;
     let submittingSession = false;
     let savingFile = false;
@@ -1241,6 +1246,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         });
       } else if ("route" in job) {
         usingDecisions = job.decisions;
+        routingProvider = job.model.providerId;
         const result = await this.models.decide(
           job.model,
           job.context.input,
@@ -1605,6 +1611,17 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           return;
         }
         if (s.kind === "route") {
+          if (err instanceof EmployeeModelError)
+            this.logger.warn(
+              JSON.stringify({
+                event: "employee_route_failure",
+                messageId: s.run.messageId,
+                provider: routingProvider,
+                attempt: s.attempts,
+                code: err.code,
+                transport: err.transport,
+              }),
+            );
           if (usingDecisions && failure !== "MODEL_REFUSED") {
             // A distinct reservation accounts for the selected planner fallback.
             await this.settle(tx, s, e, {
@@ -1642,7 +1659,6 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             await this.settle(tx, s, e, { state: "done", result: failure });
             return;
           }
-          await this.routeDelay(tx, s, e);
         }
         const result =
           s.artifactId &&
@@ -1672,6 +1688,10 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           modelFault ? err.retryAfterMs : 0,
           backoff * (1 + Math.random() / 4),
         );
+        // Keep the first short retry out of the conversation. The durable
+        // queue still records the failure and honors the provider's delay.
+        if (s.kind === "route" && retry && (s.attempts > 1 || after >= 30000))
+          await this.routeDelay(tx, s, e, result);
         await this.settle(tx, s, e, {
           state: retry ? "queued" : "blocked",
           result,

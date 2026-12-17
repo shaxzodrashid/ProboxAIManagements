@@ -1,5 +1,18 @@
 # Backend changelog
 
+## 0.8.2 — Reliable message retries for always-on agents
+
+- Retry a brief routing failure quietly on OpenAI, Anthropic Claude, Google
+  Gemini and the configured model gateway. Keep the original message and
+  the selected provider. The OpenAI JSON input fix from 0.8.1 is included.
+- Show one notice when routing keeps failing, a retry must wait at least
+  30 seconds, or the selected model needs attention. Respect rate limits
+  and keep refusals final.
+- Record the message ID, provider, attempt and failure category for operators.
+  Distinguish timeouts, network interruptions and HTTP errors without logging
+  message text, credentials or provider response bodies.
+- Upgrade from 0.8.1 without a database migration or configuration change.
+
 ## 0.8.1 — OpenAI message routing for always-on agents
 
 - Include an explicit JSON instruction in the input sent to OpenAI for message

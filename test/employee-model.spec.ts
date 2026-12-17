@@ -205,6 +205,38 @@ it("uses the selected provider for routing and never treats an answer or actions
   ).rejects.toMatchObject({ code: "MODEL_UNCONFIGURED" });
   expect(fetch).toHaveBeenCalledTimes(1);
 });
+it("distinguishes a Gemini routing timeout from an interrupted response and a bad decision", async () => {
+  const planner = await route("deepmind");
+  const controller = new AbortController();
+  jest.spyOn(AbortSignal, "timeout").mockReturnValueOnce(controller.signal);
+  const mock = jest.mocked(fetch);
+  mock.mockImplementationOnce(async (_, init) => {
+    controller.abort();
+    init!.signal!.throwIfAborted();
+    throw new Error("Expected the deadline to abort the request");
+  });
+  mock.mockResolvedValueOnce(
+    new Response(
+      new ReadableStream({
+        start(stream) {
+          stream.error(new TypeError("private upstream details"));
+        },
+      }),
+    ),
+  );
+  mock.mockResolvedValueOnce(Response.json(response.deepmind));
+  for (const transport of ["timeout", "network"]) {
+    await expect(model.decide(planner, routing, signal)).rejects.toMatchObject({
+      code: "MODEL_UNAVAILABLE",
+      retryable: true,
+      transport,
+    });
+  }
+  await expect(model.decide(planner, routing, signal)).rejects.toMatchObject({
+    code: "MODEL_JSON_INVALID",
+    retryable: true,
+  });
+});
 it("identifies the employee in both routing and read-only follow-ups", async () => {
   const ctx = {
     ...routing,
@@ -447,6 +479,7 @@ it.each([
       message: code,
       retryable,
       retryAfterMs: status === 429 ? 120000 : 0,
+      transport: `http_${status}`,
     });
     expect(fetch).toHaveBeenCalledTimes(1);
   },

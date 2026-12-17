@@ -33,6 +33,7 @@ export class EmployeeModelError extends Error {
       | "MODEL_REQUEST_REJECTED",
     readonly retryable = false,
     readonly retryAfterMs = 0,
+    readonly transport?: "timeout" | "cancelled" | "network" | `http_${number}`,
   ) {
     super(code);
   }
@@ -206,7 +207,16 @@ export async function readPayload(response: Response) {
   const chunks: Uint8Array[] = [];
   let size = 0;
   while (true) {
-    const part = await reader.read();
+    const part = await reader.read().catch((error: unknown) => {
+      throw new EmployeeModelError(
+        "MODEL_UNAVAILABLE",
+        true,
+        0,
+        error instanceof Error && error.name === "TimeoutError"
+          ? "timeout"
+          : "network",
+      );
+    });
     if (part.done) break;
     size += part.value.length;
     if (size > 1024 * 1024) {
@@ -336,7 +346,7 @@ async function decode(provider: ModelRoute["providerId"], response: Response) {
       };
     }
   }
-  throw new Error();
+  throw new EmployeeModelError("MODEL_RESPONSE_INVALID", true);
 }
 
 async function send(
@@ -349,22 +359,29 @@ async function send(
   timeout = 90000,
 ) {
   let response: Response;
+  const deadline = AbortSignal.timeout(timeout);
   try {
     response = await fetch(url, {
       method: "POST",
       redirect: "error",
-      signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
+      signal: AbortSignal.any([signal, deadline]),
       headers,
       body: JSON.stringify(body),
     });
   } catch {
-    throw new EmployeeModelError("MODEL_UNAVAILABLE", true);
+    throw new EmployeeModelError(
+      "MODEL_UNAVAILABLE",
+      true,
+      0,
+      signal.aborted ? "cancelled" : deadline.aborted ? "timeout" : "network",
+    );
   }
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
     const status = response.status;
+    const transport = `http_${status}` as const;
     if (status === 401 || status === 403)
-      throw new EmployeeModelError("MODEL_AUTH_FAILED");
+      throw new EmployeeModelError("MODEL_AUTH_FAILED", false, 0, transport);
     if (status === 429) {
       const header = response.headers.get("retry-after");
       const delay =
@@ -375,11 +392,12 @@ async function send(
         "MODEL_RATE_LIMITED",
         true,
         Number.isFinite(delay) ? Math.max(0, delay) : 0,
+        transport,
       );
     }
     if (status >= 500 || status === 408)
-      throw new EmployeeModelError("MODEL_UNAVAILABLE", true);
-    throw new EmployeeModelError("MODEL_REQUEST_REJECTED");
+      throw new EmployeeModelError("MODEL_UNAVAILABLE", true, 0, transport);
+    throw new EmployeeModelError("MODEL_REQUEST_REJECTED", false, 0, transport);
   }
 
   return response;

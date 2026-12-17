@@ -1,6 +1,7 @@
 import {
   INestApplication,
   BadRequestException,
+  Logger,
   ValidationPipe,
   UnauthorizedException,
 } from "@nestjs/common";
@@ -3732,6 +3733,79 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       await db.proboxAiSession.delete({ where: { id: session.id } });
     }
   });
+  it.each([
+    { name: "temporary outage", statuses: [503], alerts: [0] },
+    { name: "invalid routing response", statuses: [200], alerts: [0] },
+    { name: "short rate limit", statuses: [429], alerts: [0] },
+    { name: "long rate limit", statuses: [429], delay: "65", alerts: [1] },
+    { name: "rejected request", statuses: [400], alerts: [1] },
+    { name: "repeated outage", statuses: [503, 503, 503], alerts: [0, 1, 1] },
+  ])(
+    "retries routing after $name and only posts necessary notices",
+    async ({ statuses, delay, alerts }) => {
+      const text = "Toshkentda uchta do‘konimiz bor.";
+      const reply = "Tushundim. Sizga qanday yordam beray?";
+      route(text, "chat", undefined, { language: "uz", reply });
+      const item = await brief(text, { language: "uz" });
+      const messages = { replyToId: item.messageId, role: "employee" };
+      const where = { runId: item.runId, kind: "route" };
+      const seen: number[] = [];
+      const transport = jest.spyOn(global, "fetch");
+      const warnings = jest.spyOn(Logger.prototype, "warn");
+      const diagnostics: string[] = [];
+      try {
+        for (const status of statuses) {
+          transport.mockResolvedValueOnce(
+            new Response("private provider detail", {
+              status,
+              headers: delay ? { "Retry-After": delay } : {},
+            }),
+          );
+          await worker.one();
+          const step = await db.employeeWork.findFirstOrThrow({ where });
+          expect(step.state).toBe("queued");
+          expect(step.dueAt.getTime()).toBeGreaterThan(Date.now());
+          if (delay)
+            expect(step.dueAt.getTime()).toBeGreaterThan(Date.now() + 60000);
+          seen.push(await db.employeeMessage.count({ where: messages }));
+          await db.employeeWork.update({
+            where: { id: step.id },
+            data: { dueAt: new Date(0) },
+          });
+        }
+      } finally {
+        for (const [message] of warnings.mock.calls)
+          if (typeof message === "string" && message.includes(item.messageId))
+            diagnostics.push(message);
+        warnings.mockRestore();
+        transport.mockRestore();
+      }
+      await drain();
+      expect(seen).toEqual(alerts);
+      expect(diagnostics).toHaveLength(statuses.length);
+      expect(diagnostics.join(" ")).not.toContain("private provider detail");
+      expect(diagnostics.join(" ")).not.toContain(text);
+      expect(JSON.parse(diagnostics[0]!)).toMatchObject({
+        event: "employee_route_failure",
+        messageId: item.messageId,
+        provider: "gateway",
+        attempt: 1,
+      });
+      expect(await db.employeeWork.findFirstOrThrow({ where })).toMatchObject({
+        state: "done",
+        attempts: statuses.length + 1,
+        result: null,
+      });
+      const replies = await db.employeeMessage.findMany({
+        where: messages,
+        orderBy: { sequence: "asc" },
+        select: { text: true },
+      });
+      expect(replies).toHaveLength(1 + alerts.at(-1)!);
+      expect(replies.at(-1)).toEqual({ text: reply });
+      expect(JSON.stringify(replies)).not.toContain("private provider detail");
+    },
+  );
   it("retries beyond three attempts with backoff and preserves the completed plan", async () => {
     plan = { steps: [fixtureStep("analysis", "independent")] };
     const run = await workBrief("Recover independently");
@@ -5377,4 +5451,115 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       process.env = priorEnv;
     }
   });
+  it.each([
+    {
+      plannerModel: "openai:gpt-6.3-astra",
+      endpoint: "https://api.openai.com/v1/responses",
+      envelope: (text: string) => ({
+        status: "completed",
+        output: [{ type: "message", content: [{ type: "output_text", text }] }],
+      }),
+    },
+    {
+      plannerModel: "anthropic:claude-sonnet-5-5",
+      endpoint: "https://api.anthropic.com/v1/messages",
+      envelope: (text: string) => ({
+        stop_reason: "end_turn",
+        content: [{ type: "text", text }],
+      }),
+    },
+    {
+      plannerModel: "deepmind:gemini-4-carbon",
+      endpoint:
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent",
+      envelope: (text: string) => ({
+        candidates: [{ finishReason: "STOP", content: { parts: [{ text }] } }],
+      }),
+    },
+  ])(
+    "retries on $plannerModel and delivers one contextual chat reply",
+    async ({ plannerModel, endpoint, envelope }) => {
+      const priorEnv = process.env;
+      process.env = {
+        ...priorEnv,
+        OPENAI_API_KEY: "synthetic-o",
+        ANTHROPIC_API_KEY: "synthetic-a",
+        GEMINI_API_KEY: "synthetic-g",
+      };
+      delete process.env.PROBOXAI_EMPLOYEE_MODEL_URL;
+      delete process.env.PROBOXAI_EMPLOYEE_PLANNER_MODEL;
+      const reply = "Tushundim. Uchta filialingiz ham Toshkentda ekan.";
+      const routing = decision("chat", "none", { language: "uz" });
+      const transport = jest
+        .spyOn(global, "fetch")
+        .mockRejectedValue(new Error("Unexpected model request"))
+        .mockResolvedValueOnce(new Response(null, { status: 503 }))
+        .mockResolvedValueOnce(Response.json(envelope(JSON.stringify(routing))))
+        .mockResolvedValueOnce(Response.json(envelope(reply)));
+      try {
+        const inbox = () => api().get(root).set("x-peer", "1").expect(200);
+        const before = (await inbox()).body;
+        await api()
+          .put(root)
+          .set("x-peer", "1")
+          .send({
+            ...settings,
+            expectedRevision: before.employee?.revision ?? 0,
+            plannerModel,
+          })
+          .expect(200);
+        const { runId, messageId } = (
+          await api()
+            .post(root + "/messages")
+            .set("x-peer", "1")
+            .send({
+              requestId: uuid(),
+              text: "Uchta filialimiz ham Toshkentda.",
+            })
+            .expect(201)
+        ).body;
+        const replies = async () =>
+          (await inbox()).body.messages.filter(
+            (m: { replyToId: string }) => m.replyToId === messageId,
+          );
+        await worker.one();
+        const step = await db.employeeWork.findFirstOrThrow({
+          where: { runId, kind: "route" },
+        });
+        expect(step).toMatchObject({
+          state: "queued",
+          model: plannerModel,
+          result: "MODEL_UNAVAILABLE",
+          attempts: 1,
+        });
+        expect(await replies()).toEqual([]);
+        await db.employeeWork.update({
+          where: { id: step.id },
+          data: { dueAt: new Date(0) },
+        });
+        await drain();
+        expect(await replies()).toMatchObject([
+          { kind: "message", text: reply },
+        ]);
+        expect(transport.mock.calls.map(([url]) => String(url))).toEqual([
+          endpoint,
+          endpoint,
+          endpoint,
+        ]);
+        expect(
+          await db.employeeWork.findMany({
+            where: { runId },
+            orderBy: { key: "asc" },
+            select: { kind: true, model: true, attempts: true, state: true },
+          }),
+        ).toEqual([
+          { kind: "chat", model: plannerModel, attempts: 1, state: "done" },
+          { kind: "route", model: plannerModel, attempts: 2, state: "done" },
+        ]);
+      } finally {
+        transport.mockRestore();
+        process.env = priorEnv;
+      }
+    },
+  );
 });
