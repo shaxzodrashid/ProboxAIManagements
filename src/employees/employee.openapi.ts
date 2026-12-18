@@ -159,6 +159,7 @@ const run = object({
   id,
   lane: string,
   updatedAt: date,
+  refreshAt: nullable(integer),
   topicId: id,
   messageId: id,
   initiativeId: id,
@@ -181,40 +182,66 @@ const schedule = object({
   lastRunId: nullable(id),
   timezone: string,
 });
-export const inboxResponse = object({
-  version: string,
-  employee: nullable(settingsResponse),
-  runtime: object({
-    planner: bool,
-    sessions: bool,
-    imageSessions: bool,
-    alwaysOn: bool,
-    browser: bool,
-    separateChat: bool,
-    semanticRouting: bool,
-    autoReview: bool,
-    avatars: bool,
-    memory: bool,
-    attachments: object({ count: integer, perFile: integer, total: integer }),
-    sessionTools: array(string),
-    plannerModel: nullable(string),
-    workerModel: nullable(string),
-    models: array(
-      object({
-        key: string,
-        displayName: string,
-        providerId: string,
-        providerName: string,
-      }),
-    ),
-  }),
-  messages: array(message),
-  runs: array(run),
-  schedules: array(schedule),
+const runtime = object({
+  planner: bool,
+  sessions: bool,
+  imageSessions: bool,
+  alwaysOn: bool,
+  browser: bool,
+  separateChat: bool,
+  semanticRouting: bool,
+  autoReview: bool,
+  avatars: bool,
+  memory: bool,
+  attachments: object({ count: integer, perFile: integer, total: integer }),
+  sessionTools: array(string),
+  plannerModel: nullable(string),
+  workerModel: nullable(string),
+  models: array(
+    object({
+      key: string,
+      displayName: string,
+      providerId: string,
+      providerName: string,
+    }),
+  ),
 });
+const serverTime: SchemaObject = {
+  type: "integer",
+  description:
+    "Unix milliseconds at serialization when a run has a refreshAt deadline.",
+};
+export const inboxResponse = object(
+  {
+    cursor: string,
+    serverTime,
+    version: string,
+    employee: nullable(settingsResponse),
+    runtime,
+    messages: array(message),
+    runs: array(run),
+    schedules: array(schedule),
+  },
+  ["cursor", "version", "employee", "runtime", "messages", "runs", "schedules"],
+);
 export const conditionalInboxResponse: SchemaObject = {
   oneOf: [
     inboxResponse,
+    object(
+      {
+        base: string,
+        cursor: string,
+        serverTime,
+        employee: settingsResponse,
+        runtime,
+        messages: array(message),
+        messageIds: array(id),
+        runs: array(run),
+        runIds: array(id),
+        schedules: array(schedule),
+      },
+      ["base", "cursor"],
+    ),
     object({ version: string, unchanged: { type: "boolean", enum: [true] } }),
   ],
 };

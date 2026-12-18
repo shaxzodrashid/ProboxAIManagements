@@ -2052,6 +2052,7 @@ model LibraryInspection {
 }
 
 model ProjectEmployee {
+  inboxClock   EmployeeInboxClock?
   avatar       String                @default("orbit") @db.VarChar(72)
   portrait     EmployeePortrait?
   id           String                @id @default(uuid())
@@ -2080,6 +2081,27 @@ model ProjectEmployee {
   searchChunks EmployeeSearchChunk[]
 
   @@unique([projectId, ownerId])
+}
+
+// Newest change first. The trigger retains only the last 128 resource keys.
+model EmployeeInboxClock {
+  employeeId           String          @id
+  employee             ProjectEmployee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  revision             BigInt          @default(0)
+  conversationRevision BigInt          @default(0)
+  settingsRevision     BigInt          @default(0)
+  history              String[]        @default([])
+}
+
+model EmployeeSocketTicket {
+  digest    String   @id
+  browserId String
+  projectId String
+  view      String
+  origin    String
+  expiresAt DateTime @db.Timestamptz(3)
+
+  @@index([expiresAt])
 }
 
 // Keep the private thumbnail off the worker's standard employee projection.

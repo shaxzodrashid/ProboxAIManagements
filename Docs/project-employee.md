@@ -64,6 +64,12 @@ All routes use the normal authenticated API under `projects/:projectId/employee`
 
 Message and schedule keys are UUIDv4. Reusing a key with different input returns 409. A reply alone grants no action. Approved public task content and the exact destination are bound to the review. Private draft creation uses the sponsor's existing draft forest. The work receipt records the employee, sponsor, action, resource identity, revision and content digest.
 
+## Live inbox updates
+
+For both the inbox and an anchored message, request `view=conversation` or `view=settings`. Omit the view for the combined snapshot. Keep the returned `cursor` with its owner, project, view and anchor. The existing `sinceVersion` check remains available.
+
+Use the [browser ticket and socket protocol](../README.md#always-on-agent-inbox-updates) to learn when to read again. Pass the last applied cursor as `after`. Apply a delta only when its `base` matches that cursor. Replace the snapshot on a full response, a missing local row in the new order or a change of scope. Recheck a timed run at `refreshAt` relative to `serverTime` by passing its ID in `refreshRuns`. See the [app2 upgrade procedure](release-0.9.0-rollout.md) for the migration and reverse proxy.
+
 ## File attachments
 
 Send the usual JSON to `POST /messages`. To upload files, send multipart form data to the same route with one `input` field containing the JSON and a repeated `files` part. To reuse existing Project Files, include `inputRevisionIds` in the JSON. These are immutable revision IDs. The server checks file access and the content digest. It keeps the original in the library and links a bounded extract or preview to the message.

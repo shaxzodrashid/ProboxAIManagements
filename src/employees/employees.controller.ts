@@ -25,6 +25,7 @@ import {
   ApiExtraModels,
   getSchemaPath,
 } from "@nestjs/swagger";
+import { inboxView, inboxViews } from "./employee-inbox-cursor";
 import { fingerprint } from "./employee-contract";
 import type { IncomingAttachment } from "../sessions/session-attachments";
 import {
@@ -73,6 +74,20 @@ const versionQuery = {
   description:
     "Previous authorized snapshot digest for this project and anchor",
 };
+const refreshQuery = {
+  name: "refreshRuns",
+  required: false,
+  type: String,
+  description:
+    "With after, recheck time-dependent states for up to 61 comma-separated run IDs in this window.",
+};
+const cursorQuery = {
+  name: "after",
+  required: false,
+  type: String,
+  description:
+    "Cursor from the same owner, project and message window. Expired cursors return a full inbox.",
+};
 // Reauthorize all sources before comparing. Access changes, expired interactions
 // and redactions can change without a message or a run update.
 async function conditionalInbox(
@@ -80,10 +95,16 @@ async function conditionalInbox(
   previous?: string,
 ) {
   const inbox = await result;
+  // Keep response time out of the stable legacy version digest. A device's
+  // wall clock can be minutes ahead or behind the worker's lease deadline.
+  const clock = inbox.runs?.some((run) => run.refreshAt !== null)
+    ? { serverTime: Date.now() }
+    : {};
+  if ("base" in inbox) return { ...inbox, ...clock };
   const version = fingerprint([inbox]);
   return previous === version
     ? { version, unchanged: true }
-    : { ...inbox, version };
+    : { ...inbox, version, ...clock };
 }
 @ApiTags("Project employee")
 @ApiAccessToken()
@@ -97,15 +118,28 @@ export class EmployeesController {
   constructor(private readonly service: EmployeesService) {}
   @Get()
   @ApiQuery(versionQuery)
+  @ApiQuery(cursorQuery)
+  @ApiQuery(refreshQuery)
+  @ApiQuery({ name: "view", required: false, enum: inboxViews })
   @ApiOkResponse({ schema: conditionalInboxResponse })
   @Header("Cache-Control", "private, no-store")
   snapshot(
     @CurrentUser() a: AuthenticatedUser,
     @Param("projectId", uuid) p: string,
     @Query("sinceVersion") previous?: string,
+    @Query("after") after?: string,
+    @Query("view") view?: string,
+    @Query("refreshRuns") refreshRuns?: string,
   ) {
     return conditionalInbox(
-      this.service.snapshot(a, p.toLowerCase()),
+      this.service.snapshot(
+        a,
+        p.toLowerCase(),
+        undefined,
+        after,
+        inboxView(view),
+        refreshRuns,
+      ),
       previous,
     );
   }
@@ -207,6 +241,9 @@ export class EmployeesController {
   }
   @Get("messages/:id")
   @ApiQuery(versionQuery)
+  @ApiQuery(cursorQuery)
+  @ApiQuery(refreshQuery)
+  @ApiQuery({ name: "view", required: false, enum: inboxViews })
   @ApiOkResponse({ schema: conditionalInboxResponse })
   @Header("Cache-Control", "private, no-store")
   anchor(
@@ -214,9 +251,19 @@ export class EmployeesController {
     @Param("projectId", uuid) p: string,
     @Param("id", uuid) id: string,
     @Query("sinceVersion") previous?: string,
+    @Query("after") after?: string,
+    @Query("view") view?: string,
+    @Query("refreshRuns") refreshRuns?: string,
   ) {
     return conditionalInbox(
-      this.service.snapshot(a, p.toLowerCase(), id.toLowerCase()),
+      this.service.snapshot(
+        a,
+        p.toLowerCase(),
+        id.toLowerCase(),
+        after,
+        inboxView(view),
+        refreshRuns,
+      ),
       previous,
     );
   }

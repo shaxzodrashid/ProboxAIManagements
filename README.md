@@ -328,6 +328,18 @@ server {
     ssl_certificate /etc/letsencrypt/live/proboxai.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/proboxai.example.com/privkey.pem;
 
+    location = /api/v1/browser/employee/socket {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 90s;
+    }
+
     location / {
         proxy_pass http://127.0.0.1:3000;
         proxy_http_version 1.1;
@@ -346,6 +358,39 @@ webhook URL and provide the same value as `TELEGRAM_WEBHOOK_SECRET` when
 registering the webhook. Check `journalctl -u proboxai -f` for service logs;
 session JSONL, stderr, and final Git diffs are retained under
 `/var/lib/proboxai/archive`.
+
+## Always-on agent inbox updates
+
+Apply the `20261217180000_employee_inbox_updates` migration before switching
+API replicas to the new build. Each browser-enabled API replica needs one
+session-persistent PostgreSQL connection for `LISTEN` on `DATABASE_URL`.
+The existing API and worker writes advance the inbox cursor in the same
+transaction. Keep the original worker wake-up channel enabled.
+
+Allow the frontend's exact HTTPS origin in `BROWSER_SESSION_ORIGINS`. The
+browser opens the socket on its own origin by default. If the frontend's
+HTTP rewrite cannot forward upgrades, set `BROWSER_EMPLOYEE_SOCKET_ORIGIN`
+on the API to the public WebSocket origin (for example
+`wss://agent.probox.uz`, without a path). Forward the original browser
+`Origin` and the upgrade headers as shown above. Allow this origin in
+the frontend's `connect-src` policy if one is configured.
+
+The first inbox GET selects `view=conversation` or `view=settings`.
+The browser exchanges its session and CSRF proof for a 30-second single-use
+ticket at `POST /api/v1/browser/projects/{projectId}/employee/socket-ticket`
+with the same view. The ticket goes in the first socket frame. A `ready`
+cursor covers changes during setup. A newer `changed` cursor prompts one
+authorized GET with `after` set to the last applied cursor. Keep the same
+owner, project, view and message anchor. Replace the ordered ID lists and
+merge returned rows by ID, discarding rows that left the window. An expired
+cursor returns a full snapshot. For a time-based lease, retry or review
+deadline, `refreshRuns` rechecks just the affected run IDs.
+
+To check a rollout, open an idle inbox and confirm a successful upgrade
+and `ready` frame, then send a brief and check for a `changed` frame and
+a delta GET. A healthy idle inbox has heartbeat traffic only. Closing or
+hiding the view disconnects it. During an outage visible views fall back
+to conditional HTTP and reconnect with backoff.
 
 ## Telegram tasks and session updates
 

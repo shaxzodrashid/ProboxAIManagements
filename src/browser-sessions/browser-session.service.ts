@@ -472,6 +472,8 @@ export class BrowserSessionService {
         },
       });
       return {
+        browserId: row.id,
+        actor: { id: refresh.user.id, workspaceId: refresh.user.workspaceId },
         accessToken: bundle.accessToken!,
         deadline: Math.min(
           idleExpiresAt.getTime(),

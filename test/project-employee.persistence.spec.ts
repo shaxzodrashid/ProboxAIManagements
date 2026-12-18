@@ -29,6 +29,7 @@ import { join } from "node:path";
 import { PrismaService } from "../src/prisma/prisma.service";
 import { JwtAuthGuard, PermissionsGuard } from "../src/auth/auth.guards";
 import { EmployeesController } from "../src/employees/employees.controller";
+import { startInboxGateway, verifyInboxSocket } from "./employee-inbox-socket";
 import { EmployeesService } from "../src/employees/employees.service";
 import { ProjectsService } from "../src/projects/projects.service";
 import { EmployeeModel } from "../src/employees/employee-model";
@@ -452,12 +453,161 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
                   runs: { type: "array" },
                 },
               },
+              {
+                properties: {
+                  base: { type: "string" },
+                  cursor: { type: "string" },
+                },
+              },
               { properties: { unchanged: { type: "boolean" } } },
             ],
           },
         },
       },
     });
+  });
+  it("authorizes one-use sockets and catches worker commits and revoked access", async () => {
+    await verifyInboxSocket(db, owner, workspaceId, p);
+  });
+  it("serves only changed inbox rows and resets stale or foreign cursors", async () => {
+    const read = async (after?: string) =>
+      (await api().get(root).query({ after }).expect(200)).body;
+    const view = async (view: string) =>
+      (await api().get(root).query({ view }).expect(200)).body;
+    const before = await view("settings");
+    const first = await read();
+    expect(await read(first.cursor)).toEqual({
+      base: first.cursor,
+      cursor: first.cursor,
+    });
+    const accepted = await brief("One little test", { mode: "chat" });
+    try {
+      expect(await view("settings")).toEqual(before);
+      const chat = await view("conversation");
+      const schedule = await db.employeeSchedule.create({
+        data: {
+          id: uuid(),
+          employeeId: before.employee.id,
+          brief: "Only in settings",
+          timezone: "UTC",
+          nextAt: new Date(Date.now() + 600000),
+          inputHash: "fixture",
+        },
+      });
+      try {
+        expect(await view("conversation")).toEqual(chat);
+        expect((await view("settings")).schedules).toMatchObject([
+          { id: schedule.id },
+        ]);
+      } finally {
+        await db.employeeSchedule.delete({ where: { id: schedule.id } });
+      }
+      const full = await read();
+      const delta = await read(first.cursor);
+      expect(delta).toEqual({
+        base: first.cursor,
+        cursor: full.cursor,
+        messages: full.messages,
+        schedules: [],
+        messageIds: [accepted.messageId],
+        runs: full.runs,
+        runIds: [accepted.runId],
+      });
+      const where = { runId: accepted.runId };
+      await db.employeeWork.updateMany({
+        where,
+        data: {
+          state: "leased",
+          leaseUntil: new Date(Date.now() + 45000),
+          fence: 1,
+        },
+      });
+      const working = await read();
+      expect(working.serverTime).toEqual(expect.any(Number));
+      expect(await read(full.cursor)).toEqual({
+        serverTime: expect.any(Number),
+        base: full.cursor,
+        cursor: working.cursor,
+        runs: working.runs,
+        runIds: [accepted.runId],
+      });
+      await db.employeeWork.updateMany({
+        where,
+        data: { leaseUntil: new Date(Date.now() + 46000) },
+      });
+      expect((await read()).cursor).toBe(working.cursor);
+      const renewed = await api()
+        .get(root)
+        .query({
+          after: working.cursor,
+          refreshRuns: accepted.runId,
+        })
+        .expect(200);
+      expect(renewed.body).toEqual({
+        base: working.cursor,
+        cursor: working.cursor,
+        serverTime: expect.any(Number),
+        runs: (await read()).runs,
+        runIds: [accepted.runId],
+      });
+      expect(renewed.body.runs[0].refreshAt).toBeGreaterThan(
+        working.runs[0].refreshAt,
+      );
+      await api()
+        .get(root)
+        .query({ after: working.cursor, refreshRuns: "bad" })
+        .expect(400);
+      await expect(
+        db.$transaction(async (tx) => {
+          await tx.employeeRun.update({
+            where: { id: accepted.runId },
+            data: { calls: 2 },
+          });
+          throw new Error("rollback");
+        }),
+      ).rejects.toThrow("rollback");
+      expect((await read()).cursor).toBe(working.cursor);
+      const other = await api()
+        .get(root)
+        .set("x-peer", "1")
+        .query({ after: working.cursor })
+        .expect(200);
+      expect(other.body.employee).toBeNull();
+      expect(other.body.messages).toEqual([]);
+      expect(other.body.cursor).not.toBe(working.cursor);
+      await db.employeeMessage.createMany({
+        data: Array.from({ length: 130 }, () => ({
+          topicId: accepted.topicId,
+          role: "employee",
+          authorName: "Agent",
+          text: "Update",
+          requestKey: uuid(),
+        })),
+      });
+      const reset = await read(working.cursor);
+      expect(reset).toEqual({
+        ...(await read()),
+        serverTime: expect.any(Number),
+      });
+      expect(reset.messages).toHaveLength(60);
+      const anchored = await api()
+        .get(root + "/messages/" + accepted.messageId)
+        .expect(200);
+      expect(anchored.body.messages[0].id).toBe(accepted.messageId);
+      await db.employeeRun.update({
+        where: { id: accepted.runId },
+        data: { status: "completed" },
+      });
+      const done = await read(reset.cursor);
+      expect(done).toEqual({
+        base: reset.cursor,
+        cursor: (await read()).cursor,
+        runs: [],
+        runIds: [],
+      });
+    } finally {
+      await db.employeeTopic.delete({ where: { id: accepted.topicId } });
+    }
   });
   it("uses the employee's name as its own identity and preserves both sides of a status exchange", async () => {
     const hello = "Hello 👋";
@@ -1660,6 +1810,41 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         text: "Source unavailable",
         sources: [],
       });
+      // Existing completed work can displace the synthetic reports from the
+      // ten-run history. Pin this report explicitly throughout the delta read.
+      const anchor = root + "/messages/" + rows[9]!.id;
+      const pinned = (await api().get(anchor).expect(200)).body;
+      expect(
+        pinned.runs.some((r: { id: string }) => r.id === runs[9]!.id),
+      ).toBe(true);
+      await db.employeeWork.update({
+        where: { id: results[9]!.id },
+        data: { attempts: 1 },
+      });
+      const changed = (
+        await api().get(anchor).query({ after: pinned.cursor }).expect(200)
+      ).body;
+      expect(changed.runs.map((r: { id: string }) => r.id)).toEqual([
+        runs[9]!.id,
+      ]);
+      expect(changed.runIds).toEqual(
+        pinned.runs.map((r: { id: string }) => r.id),
+      );
+      expect(changed.messages).toBeUndefined();
+      await db.employeeMessage.delete({ where: { id: original.id } });
+      const redacted = (
+        await api().get(anchor).query({ after: changed.cursor }).expect(200)
+      ).body;
+      expect(redacted.messageIds).not.toContain(original.id);
+      expect(
+        redacted.messages.find((m: { id: string }) => m.id === replies[9]!.id),
+      ).toMatchObject({
+        text: "Source unavailable",
+        sources: [],
+      });
+      expect(
+        redacted.runs.find((r: { id: string }) => r.id === runs[9]!.id).status,
+      ).toBe("stale");
     } finally {
       await db.employeeTopic.delete({ where: { id: topic.id } });
     }
@@ -5162,6 +5347,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           });
         });
       await app.listen(0, "127.0.0.1");
+      const gateway = await startInboxGateway(db, peer, workspaceId);
       const timer = setInterval(() => {
         void worker.tick();
       }, 150);
@@ -5177,6 +5363,10 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
             env: {
               ...process.env,
               EMPLOYEE_BROWSER_API: await app.getUrl(),
+              EMPLOYEE_BROWSER_SOCKET: gateway.url,
+              EMPLOYEE_BROWSER_ORIGIN: gateway.origin,
+              EMPLOYEE_BROWSER_CSRF: gateway.csrfToken,
+              EMPLOYEE_BROWSER_COOKIE: gateway.cookie,
               EMPLOYEE_BROWSER_PROJECT: p,
               EMPLOYEE_BROWSER_USER: peer,
               EMPLOYEE_BROWSER_WORKSPACE: workspaceId,
@@ -5189,6 +5379,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         clearInterval(timer);
         transport.mockRestore();
         process.env = priorEnv;
+        await gateway.close();
       }
     },
     115000,

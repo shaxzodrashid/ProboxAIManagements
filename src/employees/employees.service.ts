@@ -49,6 +49,8 @@ import {
   type SearchHit,
   type SourceRef,
 } from "./employee-search";
+import { messageWindow, runWindow } from "./employee-inbox-window";
+import { inboxHead, type InboxView } from "./employee-inbox-cursor";
 import { EmployeeModelCatalog } from "./employee-model-catalog";
 import {
   canDelegateSession,
@@ -124,6 +126,7 @@ export class EmployeesService {
     runs: (EmployeeRun & { work: EmployeeWork[] })[],
     resolve: (refs: SourceRef[]) => SearchHit[],
   ) {
+    const now = new Date();
     const reviews = await tx.employeeActionReview.findMany({
       where: { workId: { in: runs.flatMap((r) => r.work.map((w) => w.id)) } },
       orderBy: { createdAt: "asc" },
@@ -141,6 +144,7 @@ export class EmployeesService {
     });
     return Promise.all(
       runs.map(async (r) => {
+        const deadlines: number[] = [];
         const items = await Promise.all(
           r.work
             .filter((w) => w.kind !== "route" || w.state !== "done")
@@ -166,9 +170,27 @@ export class EmployeesService {
                 w.state === "queued" &&
                 session?.status === "RUNNING" &&
                 session.runLeaseExpiresAt &&
-                session.runLeaseExpiresAt > new Date()
+                session.runLeaseExpiresAt > now
                   ? "working"
-                  : activeState(w);
+                  : activeState(w, now);
+              if (readable) {
+                if (w.state === "leased" && w.leaseUntil)
+                  deadlines.push(+w.leaseUntil);
+                if (
+                  w.state === "queued" &&
+                  session?.status === "RUNNING" &&
+                  session.runLeaseExpiresAt
+                )
+                  deadlines.push(+session.runLeaseExpiresAt);
+                if (state === "queued" && w.result) deadlines.push(+w.dueAt);
+                for (const i of interactions)
+                  if (
+                    ["pending", "authorized", "dispatching", "sent"].includes(
+                      i.state,
+                    )
+                  )
+                    deadlines.push(+i.expiresAt);
+              }
               const project = "/projects/" + e.projectId;
               let href: string | null = null;
               if (w.artifactId && readable) {
@@ -205,10 +227,7 @@ export class EmployeesService {
                     : null,
                 attempts: w.attempts,
                 retryAt:
-                  readable &&
-                  state === "queued" &&
-                  w.result &&
-                  w.dueAt > new Date()
+                  readable && state === "queued" && w.result && w.dueAt > now
                     ? w.dueAt
                     : null,
                 target: readable && w.kind === "session" ? w.target : null,
@@ -235,7 +254,7 @@ export class EmployeesService {
                   state:
                     ["pending", "authorized", "dispatching", "sent"].includes(
                       i.state,
-                    ) && i.expiresAt <= new Date()
+                    ) && i.expiresAt <= now
                       ? ["sent", "dispatching"].includes(i.state)
                         ? "needs_verification"
                         : "expired"
@@ -273,6 +292,8 @@ export class EmployeesService {
           id: r.id,
           lane: r.lane,
           updatedAt: r.updatedAt,
+          refreshAt:
+            deadlines.filter((d) => d > +now).sort((a, b) => a - b)[0] ?? null,
           topicId: r.topicId,
           messageId: r.messageId,
           initiativeId: r.initiativeId,
@@ -285,15 +306,29 @@ export class EmployeesService {
       }),
     );
   }
-  snapshot(actor: Scope, p: string, anchor?: string) {
+  snapshot(
+    actor: Scope,
+    p: string,
+    anchor?: string,
+    after?: string,
+    view: InboxView = "all",
+    refreshRuns?: string,
+  ) {
     return this.db.$transaction(
       async (tx) => {
-        const grants = await employeeAccess(tx, actor, p);
-        const e = await tx.projectEmployee.findUnique({
-          where: { projectId_ownerId: { projectId: p, ownerId: actor.id } },
-        });
-        const catalog = await EmployeeModelCatalog.load(tx);
+        const { grants, e, catalog, cursor, changes } = await inboxHead(
+          tx,
+          actor,
+          p,
+          view,
+        );
+        const delta = changes(after, refreshRuns);
+        const readMessages = view !== "settings" && (!delta || delta.messages);
+        const readRuns = view !== "settings" && (!delta || delta.runs);
+        const readSchedules =
+          view !== "conversation" && (!delta || delta.schedules);
         const sessionTools =
+          (!delta || delta.settings) &&
           e?.capabilities.includes("session") &&
           grants.has("sessions.manage") &&
           grants.has("projects.files.read") &&
@@ -322,6 +357,7 @@ export class EmployeesService {
           if (anchor) throw unavailable();
           return {
             employee: null,
+            cursor,
             runtime,
             messages: [],
             runs: [],
@@ -331,98 +367,44 @@ export class EmployeesService {
         const found = anchor
           ? await tx.employeeMessage.findFirst({
               where: { id: anchor, topic: { employeeId: e.id } },
+              select: {
+                id: true,
+                topicId: true,
+                sequence: true,
+                replyToId: true,
+              },
             })
           : null;
         if (anchor && !found) throw unavailable();
         const topic = { topic: { employeeId: e.id } };
-        const recent = await tx.employeeMessage.findMany({
-          where: topic,
-          orderBy: { sequence: "desc" },
-          take: 60,
-        });
-        if (found) {
-          const [before, after] = await Promise.all([
-            tx.employeeMessage.findMany({
-              where: {
-                topicId: found.topicId,
-                sequence: { lte: found.sequence },
-              },
-              orderBy: { sequence: "desc" },
-              take: 12,
-            }),
-            tx.employeeMessage.findMany({
-              where: {
-                topicId: found.topicId,
-                sequence: { gt: found.sequence },
-              },
-              orderBy: { sequence: "asc" },
-              take: 12,
-            }),
+        const [{ messages, messageIds }, { runs, runIds }, schedules] =
+          await Promise.all([
+            readMessages
+              ? messageWindow(tx, e.id, found, delta?.messageIds)
+              : { messages: [], messageIds: [] },
+            readRuns
+              ? runWindow(tx, e.id, found, delta?.runIds)
+              : { runs: [], runIds: [] },
+            !readSchedules
+              ? []
+              : tx.employeeSchedule.findMany({
+                  where: { employeeId: e.id, enabled: true },
+                  orderBy: { nextAt: "asc" },
+                  select: {
+                    id: true,
+                    brief: true,
+                    nextAt: true,
+                    intervalMinutes: true,
+                    localTime: true,
+                    weekdays: true,
+                    until: true,
+                    remaining: true,
+                    lastAt: true,
+                    lastRunId: true,
+                    timezone: true,
+                  },
+                }),
           ]);
-          const existing = new Set(recent.map((m) => m.id));
-          recent.push(
-            ...[...before, ...after].filter((m) => !existing.has(m.id)),
-          );
-        }
-        const order = {
-          work: {
-            orderBy: [{ createdAt: "asc" as const }, { key: "asc" as const }],
-          },
-        };
-        const [active, chat, last, schedules] = await Promise.all([
-          tx.employeeRun.findMany({
-            where: { ...topic, lane: "work", status: { notIn: stoppedRuns } },
-            include: order,
-            orderBy: { createdAt: "desc" },
-            take: 40,
-          }),
-          tx.employeeRun.findMany({
-            where: { ...topic, lane: "chat", status: { notIn: stoppedRuns } },
-            include: order,
-            orderBy: { createdAt: "desc" },
-            take: 10,
-          }),
-          tx.employeeRun.findMany({
-            where: { ...topic, lane: "work", status: { in: stoppedRuns } },
-            include: order,
-            orderBy: { createdAt: "desc" },
-            take: 10,
-          }),
-          tx.employeeSchedule.findMany({
-            where: { employeeId: e.id, enabled: true },
-            orderBy: { nextAt: "asc" },
-            select: {
-              id: true,
-              brief: true,
-              nextAt: true,
-              intervalMinutes: true,
-              localTime: true,
-              weekdays: true,
-              until: true,
-              remaining: true,
-              lastAt: true,
-              lastRunId: true,
-              timezone: true,
-            },
-          }),
-        ]);
-        const runs = [...active, ...chat, ...last];
-        // A deep link must still surface the matching controls beyond the
-        // recent window, even with arbitrarily many simultaneous initiatives.
-        if (found && !runs.some((r) => r.messageId === found.id)) {
-          const anchored = await tx.employeeRun.findFirst({
-            where: {
-              ...topic,
-              messageId: {
-                in: [found.id, ...(found.replyToId ? [found.replyToId] : [])],
-              },
-            },
-            include: order,
-            orderBy: { createdAt: "desc" },
-          });
-          if (anchored && !runs.some((r) => r.id === anchored.id))
-            runs.push(anchored);
-        }
         const results = new Map<
           string,
           Pick<
@@ -432,7 +414,7 @@ export class EmployeesService {
         >(runs.flatMap((r) => r.work.map((w) => [w.id, w] as const)));
         // A quoted message may point beyond the most recent closed runs.
         const missing = new Set(
-          recent.flatMap((m) =>
+          messages.flatMap((m) =>
             m.resultWorkId && !results.has(m.resultWorkId)
               ? [m.resultWorkId]
               : [],
@@ -452,67 +434,90 @@ export class EmployeesService {
           });
           for (const w of older) results.set(w.id, w);
         }
-        const files = await tx.employeeAttachment.findMany({
-          where: {
-            messageId: { in: recent.map((m) => m.id) },
-            message: { topic: { employeeId: e.id } },
-          },
-          select: attachmentFields,
-          orderBy: { position: "asc" },
-        });
+        const files = !messages.length
+          ? []
+          : await tx.employeeAttachment.findMany({
+              where: {
+                messageId: { in: messages.map((m) => m.id) },
+                message: { topic: { employeeId: e.id } },
+              },
+              select: attachmentFields,
+              orderBy: { position: "asc" },
+            });
         const resolve = await resolveSources(tx, e, grants, [
           ...results.values(),
           { sourceRefs: files.filter((f) => f.libraryRevisionId).map(fileRef) },
         ]);
+        const projectedMessages = messages.map((m) => {
+          const attachments = files
+            .filter(
+              (f) =>
+                f.messageId === m.id &&
+                (!f.libraryRevisionId || resolve([fileRef(f)]).length),
+            )
+            .map((f) => ({
+              ...f,
+              href: f.libraryRevisionId
+                ? "/projects/" +
+                  p +
+                  "/library/revisions/" +
+                  f.libraryRevisionId +
+                  "/download"
+                : attachmentPath(p, f.id),
+            }));
+          if (!m.resultWorkId)
+            return { ...messageView(m), attachments, sources: [] };
+          const work = results.get(m.resultWorkId);
+          if (!work)
+            return {
+              ...messageView(m),
+              text: "Source unavailable",
+              attachments: [],
+              sources: [],
+            };
+          const refs = sourceRefs(work.sourceRefs);
+          const sources = resolve(refs).sort(
+            (a, b) => b.at.localeCompare(a.at) || a.id.localeCompare(b.id),
+          );
+          return {
+            ...messageView(m),
+            attachments: refs.length === sources.length ? attachments : [],
+            text:
+              refs.length === sources.length
+                ? work.kind === "question"
+                  ? displayQuestion(work)
+                  : (work.result ?? m.text)
+                : "Source unavailable",
+            sources: refs.length === sources.length ? sources : [],
+          };
+        });
+        const projectedRuns = runs.length
+          ? await this.projectRuns(tx, e, grants, runs, resolve)
+          : [];
+        // Ordered IDs are authoritative for removals and window eviction.
+        // An absent collection was untouched. An empty order clears it.
+        if (delta)
+          return {
+            base: after!,
+            cursor,
+            ...(delta.settings
+              ? { employee: employeeSettings(e), runtime }
+              : {}),
+            ...(delta.messages
+              ? {
+                  messages: projectedMessages,
+                  messageIds,
+                }
+              : {}),
+            ...(delta.runs ? { runs: projectedRuns, runIds } : {}),
+            ...(delta.schedules ? { schedules } : {}),
+          };
         return {
+          cursor,
           employee: employeeSettings(e),
           runtime,
-          messages: recent
-            .sort((a, b) => a.sequence - b.sequence)
-            .map((m) => {
-              const attachments = files
-                .filter(
-                  (f) =>
-                    f.messageId === m.id &&
-                    (!f.libraryRevisionId || resolve([fileRef(f)]).length),
-                )
-                .map((f) => ({
-                  ...f,
-                  href: f.libraryRevisionId
-                    ? "/projects/" +
-                      p +
-                      "/library/revisions/" +
-                      f.libraryRevisionId +
-                      "/download"
-                    : attachmentPath(p, f.id),
-                }));
-              if (!m.resultWorkId)
-                return { ...messageView(m), attachments, sources: [] };
-              const work = results.get(m.resultWorkId);
-              if (!work)
-                return {
-                  ...messageView(m),
-                  text: "Source unavailable",
-                  attachments: [],
-                  sources: [],
-                };
-              const refs = sourceRefs(work.sourceRefs);
-              const sources = resolve(refs).sort(
-                (a, b) => b.at.localeCompare(a.at) || a.id.localeCompare(b.id),
-              );
-              return {
-                ...messageView(m),
-                attachments: refs.length === sources.length ? attachments : [],
-                text:
-                  refs.length === sources.length
-                    ? work.kind === "question"
-                      ? displayQuestion(work)
-                      : (work.result ?? m.text)
-                    : "Source unavailable",
-                sources: refs.length === sources.length ? sources : [],
-              };
-            }),
-          runs: await this.projectRuns(tx, e, grants, runs, resolve),
+          messages: projectedMessages,
+          runs: projectedRuns,
           schedules,
         };
       },

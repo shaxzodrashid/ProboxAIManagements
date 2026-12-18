@@ -190,9 +190,12 @@ const labels = {
   },
 };
 const terminal = ["completed", "cancelled", "superseded"];
-export function activeState(w: Pick<EmployeeWork, "state" | "leaseUntil">) {
+export function activeState(
+  w: Pick<EmployeeWork, "state" | "leaseUntil">,
+  now = new Date(),
+) {
   return w.state === "leased"
-    ? w.leaseUntil && w.leaseUntil > new Date()
+    ? w.leaseUntil && w.leaseUntil > now
       ? "working"
       : "queued"
     : w.state;

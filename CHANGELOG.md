@@ -1,5 +1,17 @@
 # Backend changelog
 
+## 0.9.0 — Live inbox updates for always-on agents
+
+- Notify subscribed browsers when an agent conversation or its settings change.
+  Each connection uses a single-use ticket and receives only cursor updates
+  and heartbeats. Check current access before sending each cursor.
+- Fetch changed messages and runs over HTTP. Reconcile missed changes after
+  reconnecting and return a fresh snapshot when the cursor is too old.
+  Existing clients can keep using conditional inbox reads.
+- Upgrade from 0.8.2 with the [app2 rollout](Docs/release-0.9.0-rollout.md).
+  It requires the employee inbox migration, a persistent PostgreSQL listener
+  and WebSocket forwarding on the public API.
+
 ## 0.8.2 — Reliable message retries for always-on agents
 
 - Retry a brief routing failure quietly on OpenAI, Anthropic Claude, Google
