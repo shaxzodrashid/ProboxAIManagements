@@ -1,5 +1,14 @@
 # Backend changelog
 
+## 0.9.1 — Telegram contact verification
+
+- Accept international phone numbers with or without a leading `+` when users
+  share their own contact with the Telegram bot in a private chat.
+- Reply when a contact is invalid or already linked elsewhere. A retry can
+  confirm the same pending account without replacing an existing Telegram link.
+- Upgrade from 0.9.0 without a database migration or configuration change.
+  Keep pending Telegram updates so the bot can process delivery retries.
+
 ## 0.9.0 — Live inbox updates for always-on agents
 
 - Notify subscribed browsers when an agent conversation or its settings change.

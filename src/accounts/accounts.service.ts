@@ -10,7 +10,10 @@ import {
 } from "@nestjs/common";
 import { Prisma, UserStatus } from "@prisma/client";
 import { parseBirthDate } from "./profile-birthday";
-import { parsePhoneNumber } from "libphonenumber-js";
+import {
+  parsePhoneNumber,
+  parsePhoneNumberFromString,
+} from "libphonenumber-js";
 import { PrismaService } from "../prisma/prisma.service";
 import { CreateUserDto, UpdateSelfProfileDto } from "./accounts.dto";
 import { SelfTelegramLinkResponseDto } from "./telegram-link.dto";
@@ -99,25 +102,46 @@ export class AccountsService {
     contactUserId?: number;
     phoneNumber: string;
   }) {
-    if (input.chatType !== "private" || input.contactUserId !== input.fromId)
+    if (
+      input.chatType !== "private" ||
+      !Number.isSafeInteger(input.fromId) ||
+      !Number.isSafeInteger(input.chatId) ||
+      input.contactUserId !== input.fromId ||
+      typeof input.phoneNumber !== "string"
+    )
       return false;
-    const phoneNumber = normalize(input.phoneNumber);
-    const user = await this.prisma.user.findFirst({
-      where: { phoneNumber, status: "PENDING" },
-    });
-    if (!user) return false;
+
+    // Telegram contacts can contain international digits without a "+".
+    // Never infer a country or extract an identity from arbitrary text.
+    const digits = input.phoneNumber.trim().replace(/[ ().-]/g, "");
+    if (!/^\+?[1-9]\d{6,14}$/.test(digits)) return false;
+    const phoneNumber = digits.startsWith("+") ? digits : `+${digits}`;
+    const phone = parsePhoneNumberFromString(phoneNumber, { extract: false });
+    if (!phone?.isValid() || phone.number !== phoneNumber) return false;
+
+    const telegramUserId = BigInt(input.fromId);
+    const telegramChatId = BigInt(input.chatId);
     try {
-      await this.prisma.user.update({
-        where: { id: user.id },
-        data: {
-          telegramUserId: BigInt(input.fromId),
-          telegramChatId: BigInt(input.chatId),
-          verifiedAt: new Date(),
+      // A retry can confirm the same link, but must never replace another one.
+      const { count } = await this.prisma.user.updateMany({
+        where: {
+          phoneNumber,
+          status: UserStatus.PENDING,
+          OR: [
+            { telegramUserId: null, telegramChatId: null },
+            { telegramUserId, telegramChatId },
+          ],
         },
+        data: { telegramUserId, telegramChatId, verifiedAt: new Date() },
       });
-      return true;
-    } catch {
-      throw new ConflictException("Telegram identity is already linked");
+      return count === 1;
+    } catch (error) {
+      if (
+        uniqueTarget(error, ["telegramUserId"], "User_telegramUserId_key") ||
+        uniqueTarget(error, ["telegramChatId"], "User_telegramChatId_key")
+      )
+        return false;
+      throw error;
     }
   }
   async list(workspaceId: string) {

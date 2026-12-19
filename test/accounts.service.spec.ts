@@ -1,4 +1,4 @@
-import { UserStatus } from "@prisma/client";
+import { Prisma, UserStatus } from "@prisma/client";
 import { AccountsService } from "../src/accounts/accounts.service";
 import { PrismaService } from "../src/prisma/prisma.service";
 import { AuthorizationService } from "../src/authorization/authorization.service";
@@ -129,35 +129,73 @@ describe("AccountsService", () => {
       }),
     );
   });
-  it("links a Telegram self-contact without opening the pending identity", async () => {
-    const prisma: any = {
-      user: {
-        findFirst: jest.fn().mockResolvedValue({
-          id: "user-1",
-          status: UserStatus.PENDING,
-        }),
-        update: jest.fn().mockResolvedValue({}),
-      },
+  describe("Telegram contact verification", () => {
+    const contact = {
+      fromId: 100,
+      chatId: 100,
+      chatType: "private",
+      contactUserId: 100,
+      phoneNumber: "+998901234567",
     };
-    const service = accounts(prisma);
-
-    await expect(
-      service.verifyTelegramContact({
-        fromId: 100,
-        chatId: 200,
-        chatType: "private",
-        contactUserId: 100,
-        phoneNumber: "+998901234567",
-      }),
-    ).resolves.toBe(true);
-
-    expect(prisma.user.update).toHaveBeenCalledWith({
-      where: { id: "user-1" },
-      data: {
-        telegramUserId: 100n,
-        telegramChatId: 200n,
-        verifiedAt: expect.any(Date),
+    it.each(["998901234567", "+998901234567", "998 90 123 45 67"])(
+      "links a pending self-contact from %s without opening the account",
+      async (phoneNumber) => {
+        const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+        const service = accounts({ user: { updateMany } });
+        await expect(
+          service.verifyTelegramContact({ ...contact, phoneNumber }),
+        ).resolves.toBe(true);
+        expect(updateMany).toHaveBeenCalledWith({
+          where: {
+            phoneNumber: contact.phoneNumber,
+            status: UserStatus.PENDING,
+            OR: [
+              { telegramUserId: null, telegramChatId: null },
+              { telegramUserId: 100n, telegramChatId: 100n },
+            ],
+          },
+          data: {
+            telegramUserId: 100n,
+            telegramChatId: 100n,
+            verifiedAt: expect.any(Date),
+          },
+        });
       },
+    );
+    it.each([
+      { phoneNumber: "123" },
+      { phoneNumber: "text +998901234567" },
+      { phoneNumber: "++998901234567" },
+      { contactUserId: 101 },
+      { contactUserId: undefined },
+      { chatType: "group" },
+    ])("declines invalid or non-self contacts %j", async (overrides) => {
+      const updateMany = jest.fn();
+      const service = accounts({ user: { updateMany } });
+      await expect(
+        service.verifyTelegramContact({ ...contact, ...overrides }),
+      ).resolves.toBe(false);
+      expect(updateMany).not.toHaveBeenCalled();
+    });
+    it("returns a rejection for conflicts but propagates database outages", async () => {
+      const offline = new Error("offline");
+      const updateMany = jest
+        .fn()
+        .mockResolvedValueOnce({ count: 0 })
+        .mockRejectedValueOnce(
+          new Prisma.PrismaClientKnownRequestError("conflict", {
+            code: "P2002",
+            clientVersion: "test",
+            meta: { target: ["telegramUserId"] },
+          }),
+        )
+        .mockRejectedValueOnce(offline);
+      const service = accounts({ user: { updateMany } });
+      await expect(service.verifyTelegramContact(contact)).resolves.toBe(false);
+      await expect(service.verifyTelegramContact(contact)).resolves.toBe(false);
+      await expect(service.verifyTelegramContact(contact)).rejects.toBe(
+        offline,
+      );
     });
   });
 
