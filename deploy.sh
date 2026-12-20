@@ -205,6 +205,13 @@ case "$command_name" in
     env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test COREPACK_ENABLE_DOWNLOAD_PROMPT=0 COREPACK_DEFAULT_TO_LATEST=0 COREPACK_ENABLE_AUTO_PIN=0 DATABASE_URL='postgresql://build_only@127.0.0.1:1/build_only' bash -e -c '
       cd -- "$1"
       pnpm install --frozen-lockfile --prod=false
+      # The rootless worker runs as a different UID. Only the immutable Linux
+      # platform bundle is mounted, never the rest of the package tree.
+      for bundle in node_modules/@openai/codex-linux-*/vendor/*-unknown-linux-musl; do
+        if [[ -d "$bundle" ]]; then
+          chmod -R a+rX -- "$bundle"
+        fi
+      done
       pnpm prisma:generate
       pnpm release:check -- --artifact
       pnpm deploy:check

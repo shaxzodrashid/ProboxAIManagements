@@ -148,6 +148,8 @@ export function safeRunnerEvent(event: RunnerEvent) {
   if (
     event.type === "runner.error" &&
     (isImageEditorFailure(event.payload.code) ||
+      event.payload.code === "CODEX_ASTRA_RUNTIME_UNAVAILABLE" ||
+      event.payload.code === "CODEX_GEMINI_MEDIA_UNAVAILABLE" ||
       event.payload.code === "CODEX_PROJECT_LOGIN_REQUIRED")
   )
     return {

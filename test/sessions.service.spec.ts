@@ -350,6 +350,47 @@ describe("Session continuity and terminal state", () => {
   });
 
   it.each([
+    ["openai", "gpt-6.3-astra", "persistent", ["text", "image", "audio"]],
+    [
+      "deepmind",
+      "gemini-3.8-flash",
+      "medium",
+      ["text", "image", "audio", "video"],
+    ],
+    ["deepmind", "gemma-4-31b-it", "high", ["text", "image"]],
+  ] as const)(
+    "refreshes the input policy on an existing %s thread without a model edit",
+    async (providerId, model, effort, inputs) => {
+      const h = setup();
+      Object.assign(h.session, {
+        providerId,
+        model,
+        effectiveModel: model,
+        effectiveReasoningEffort: effort,
+        catalogSnapshot: {
+          provider: { id: providerId, models: [{ id: model }] },
+        },
+      });
+      await h.service.acceptFollowUp(
+        "actor",
+        "session",
+        "Continue",
+        randomUUID(),
+      );
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(h.runner.start).toHaveBeenCalledWith(
+        expect.objectContaining({
+          providerId,
+          model,
+          reasoningEffort: effort,
+          inputModalities: inputs,
+        }),
+        expect.any(Function),
+      );
+    },
+  );
+
+  it.each([
     [{ reasoningEffort: "low" }, "anthropic", "claude-fable-5-1", "low"],
     [{ model: "gpt-6-sol" }, "openai", "gpt-6-sol", "medium"],
   ] as const)(

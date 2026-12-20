@@ -88,9 +88,12 @@ import {
   type SessionSandbox,
 } from "./session-permissions";
 import { modelDisplayName, sessionModelChanges } from "./session-model-history";
+import { GeminiRuntimeError, modelInputs } from "./model-input";
+import { AstraRuntimeError } from "./official-codex";
 import {
   attachmentPrompt,
-  nativeAttachmentImages,
+  nativeAttachments,
+  type CodexAttachments,
   WorkspaceAttachments,
   type IncomingAttachment,
 } from "./session-attachments";
@@ -119,6 +122,21 @@ function sessionModelFields(selection: ResolvedModelSelection) {
     model: selection.effectiveModel,
     catalogSnapshot: selection.catalogSnapshot as Prisma.InputJsonValue,
   };
+}
+
+function turnInputs(session: {
+  providerId: string;
+  effectiveModel: string | null;
+  model: string | null;
+  catalogSnapshot: unknown;
+}) {
+  const provider = record(record(session.catalogSnapshot).provider);
+  const model = session.effectiveModel ?? session.model;
+  const entry =
+    provider.id === session.providerId && Array.isArray(provider.models)
+      ? provider.models.map(record).find((m) => m.id === model)
+      : undefined;
+  return modelInputs(session.providerId, model, entry?.inputModalities);
 }
 
 @Injectable()
@@ -1347,7 +1365,14 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           where: { id: sessionId },
           data: {
             status: SessionStatus.RUNNING,
-            ...(hasSelection ? sessionModelFields(next) : {}),
+            // Freeze the current input policy for this turn and its live edits,
+            // even when the caller keeps the previous model and effort.
+            ...(hasSelection
+              ? sessionModelFields(next)
+              : {
+                  catalogSnapshot:
+                    next.catalogSnapshot as Prisma.InputJsonValue,
+                }),
             ...(permissionMode === undefined ? {} : { permissionMode }),
             ...(sandbox === undefined ? {} : { sandbox: nextSandbox }),
             endedAt: null,
@@ -1790,6 +1815,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             : undefined,
           permissionMode: storedPermissionMode(session.permissionMode),
           model: session.effectiveModel ?? session.model ?? undefined,
+          inputModalities: turnInputs(session),
           ...(mode ? { mode } : {}),
           providerId: session.providerId,
           reasoningEffort: session.effectiveReasoningEffort ?? undefined,
@@ -1855,9 +1881,14 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         managedFailure = failure.message;
       await this.recordEvent(sessionId, turnId, {
         type: "runner.error",
-        payload: managedFailure?.startsWith("IMAGE_")
-          ? { code: managedFailure }
-          : {},
+        payload:
+          failure instanceof AstraRuntimeError
+            ? { code: "CODEX_ASTRA_RUNTIME_UNAVAILABLE" }
+            : failure instanceof GeminiRuntimeError
+              ? { code: "CODEX_GEMINI_MEDIA_UNAVAILABLE" }
+              : managedFailure?.startsWith("IMAGE_")
+                ? { code: managedFailure }
+                : {},
         rawLine: "",
       }).catch(() => undefined);
     } finally {
@@ -2084,8 +2115,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     turnId: string,
     action: (
       connection: AppServerSession,
-      paths: string[],
-      images: string[],
+      media: CodexAttachments,
       layerContext: Awaited<ReturnType<typeof resolveSessionLayerAnnotations>>,
     ) => T,
     chatId?: bigint,
@@ -2140,8 +2170,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           throw new BadRequestException(
             "Use revision-pinned inputs for managed sessions",
           );
-        let paths: string[] = [];
-        let images: string[] = [];
+        let media: CodexAttachments = { paths: [], images: [] };
         if (files?.fingerprint) {
           const directory = await this.launchDirectory(
             tx,
@@ -2156,8 +2185,13 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             throw new BadRequestException(
               "The session working directory is unavailable",
             );
-          paths = await files.save(session.cwd);
-          images = await nativeAttachmentImages(session.cwd, paths);
+          const paths = await files.save(session.cwd);
+          media = await nativeAttachments(
+            session.cwd,
+            paths,
+            turnInputs(session),
+            session.providerId,
+          );
         }
         const layerContext = layerAnnotations?.length
           ? await resolveSessionLayerAnnotations(
@@ -2169,7 +2203,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             )
           : [];
         const result = Promise.resolve(
-          action(connection, paths, images, layerContext),
+          action(connection, media, layerContext),
         ).then(
           (value) => ({ ok: true as const, value }),
           () => ({ ok: false as const }),
@@ -2208,12 +2242,11 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         actorId,
         sessionId,
         turnId,
-        async (connection, paths, images, layerContext) => {
+        async (connection, media, layerContext) => {
           const input = layerAnnotationPrompt(text, layerContext);
           const reply = files.fingerprint
             ? connection.steer(input, requestId, {
-                paths,
-                images,
+                ...media,
                 fingerprint: files.fingerprint,
                 onDispatch: () => {
                   dispatched = true;

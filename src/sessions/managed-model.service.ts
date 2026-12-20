@@ -13,6 +13,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { PrismaService } from "../prisma/prisma.service";
+import { modelInputs, supportedInputs, usesAstraCli } from "./model-input";
 import {
   catalogFilePath,
   defaultMaxTokens,
@@ -83,6 +84,7 @@ export class ManagedModelService implements OnModuleInit, OnModuleDestroy {
       row.sunsetAt,
       row.defaultReasoningEffort,
       row.supportedReasoningEfforts,
+      row.inputModalities,
       row.maxOutputTokens,
       budgets && typeof budgets === "object"
         ? Object.entries(budgets).sort(([a], [b]) =>
@@ -92,13 +94,25 @@ export class ManagedModelService implements OnModuleInit, OnModuleDestroy {
     ];
     return createHash("sha256").update(JSON.stringify(values)).digest("hex");
   }
+  private describe(row: Prisma.ManagedModelGetPayload<object>) {
+    return {
+      ...row,
+      revision: this.revision(row),
+      supportedInputModalities: supportedInputs(row.providerId, row.id),
+      effectiveInputModalities: modelInputs(
+        row.providerId,
+        row.id,
+        row.inputModalities,
+      ),
+    };
+  }
   async list(providerId: string) {
     provider(providerId);
     const rows = await this.db.managedModel.findMany({
       where: { providerId },
       orderBy,
     });
-    return rows.map((row) => ({ ...row, revision: this.revision(row) }));
+    return rows.map((row) => this.describe(row));
   }
   async create(providerId: string, dto: CreateManagedModelDto) {
     provider(providerId);
@@ -124,7 +138,7 @@ export class ManagedModelService implements OnModuleInit, OnModuleDestroy {
       });
     });
     await this.publish();
-    return row;
+    return this.describe(row);
   }
   async patch(
     providerId: string,
@@ -152,11 +166,13 @@ export class ManagedModelService implements OnModuleInit, OnModuleDestroy {
       });
     });
     await this.publish();
-    return row;
+    return this.describe(row);
   }
   private validate(
     providerId: string,
     m: {
+      id: string;
+      inputModalities?: string[];
       defaultReasoningEffort: string;
       supportedReasoningEfforts: string[];
       maxOutputTokens: number;
@@ -164,6 +180,17 @@ export class ManagedModelService implements OnModuleInit, OnModuleDestroy {
     },
   ) {
     const efforts = m.supportedReasoningEfforts;
+    try {
+      modelInputs(providerId, m.id, m.inputModalities);
+    } catch {
+      throw new BadRequestException(
+        "Include text and choose valid input modalities for this provider and model.",
+      );
+    }
+    if (efforts.includes("persistent") && !usesAstraCli(providerId, m.id))
+      throw new BadRequestException(
+        "Persistent reasoning requires OpenAI gpt-6.3-astra.",
+      );
     if (!efforts.includes(m.defaultReasoningEffort))
       throw new BadRequestException(
         "Default effort must be a supported effort",
@@ -193,7 +220,16 @@ export class ManagedModelService implements OnModuleInit, OnModuleDestroy {
     try {
       await this.db.$transaction(async (tx) => {
         await lock(tx);
-        const models = await tx.managedModel.findMany({ orderBy });
+        const rows = await tx.managedModel.findMany({ orderBy });
+        // The worker receives only active settings, never future Claude inputs.
+        const models = rows.map((row) => ({
+          ...row,
+          inputModalities: modelInputs(
+            row.providerId,
+            row.id,
+            row.inputModalities,
+          ),
+        }));
         const json =
           JSON.stringify({ schemaVersion: 1, models }, null, 2) + "\n";
         const file = catalogFilePath();

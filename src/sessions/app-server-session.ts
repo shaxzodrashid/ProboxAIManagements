@@ -4,6 +4,8 @@ import { isAbsolute, posix, resolve } from "node:path";
 import { isWithin } from "../storage/workspace-path-policy.service";
 import { StringDecoder } from "node:string_decoder";
 import { backendReleaseVersion } from "../release-version";
+import { GeminiRuntimeError, usesAstraCli } from "./model-input";
+import { AstraRuntimeError, OFFICIAL_CODEX_VERSION } from "./official-codex";
 import type { RunnerEvent, RunnerOptions } from "./proboxai-runner.service";
 import {
   imageEditorSelector,
@@ -67,11 +69,26 @@ function turnInput(
       /\buse (?:the )?video plugin\b/i.test(prompt))
       ? [{ type: "mention", name: "video", path: "plugin://" + videoSelector }]
       : []),
-    ...(attachments?.images ?? []).map((path) => ({
-      type: "localImage",
+    ...(attachments?.paths ?? []).flatMap((path) => {
+      const type = attachments?.images.includes(path)
+        ? "localImage"
+        : attachments?.audio?.includes(path)
+          ? "localAudio"
+          : attachments?.video?.includes(path)
+            ? "localVideo"
+            : null;
       // A Windows host can run Codex in a Linux plugin worker.
-      path: cwd.startsWith("/") ? posix.join(cwd, path) : resolve(cwd, path),
-    })),
+      return type
+        ? [
+            {
+              type,
+              path: cwd.startsWith("/")
+                ? posix.join(cwd, path)
+                : resolve(cwd, path),
+            },
+          ]
+        : [];
+    }),
   ];
 }
 const safeText = (value: unknown, limit = 2000) =>
@@ -219,6 +236,9 @@ export class AppServerSession {
   private readonly items = new Map<string, Json>();
   private readonly dirty = new Set<string>();
   private readonly agents = new Map<string, string>();
+  // Threads can start before the parent publishes the spawn item. Retain IDs
+  // only, never content or requests from a thread we don't yet own.
+  private readonly earlyTurns = new Map<string, string>();
   private readonly usage = new Map<string, Json>();
   private readonly baseline = new Map<string, Json>();
   private estimatedRootBaseline = false;
@@ -235,6 +255,7 @@ export class AppServerSession {
   private stopDeadline?: NodeJS.Timeout;
   private startedTurn = false;
   private waitingForImageEditor = false;
+  private geminiInputs = new Set<string>();
   private readonly steering = new Map<
     string,
     { text: string; fingerprint?: string; receipt: Promise<Json> }
@@ -301,14 +322,47 @@ export class AppServerSession {
             },
           };
     try {
-      await this.request("initialize", {
+      const initialized = await this.request("initialize", {
         clientInfo: { name: "proboxai", version: backendReleaseVersion },
         capabilities: {
           experimentalApi: true,
           requiredHumanApproval: this.allowSandboxEscalation,
         },
       });
+      if (
+        usesAstraCli(providerId, model) &&
+        (typeof initialized.userAgent !== "string" ||
+          !initialized.userAgent
+            .split(" ", 1)[0]
+            ?.endsWith("/" + OFFICIAL_CODEX_VERSION))
+      )
+        throw new AstraRuntimeError();
       this.write({ method: "initialized" });
+      // Older forks accept localAudio in the schema but discard it for Gemini.
+      // Probe before dispatch, including a text turn that can later be steered.
+      if (
+        providerId === "deepmind" &&
+        model &&
+        this.options.inputModalities?.some(
+          (kind) => kind === "audio" || kind === "video",
+        )
+      ) {
+        const result = await this.request(
+          "model/list",
+          { modelProvider: providerId, includeHidden: true },
+          undefined,
+          false,
+          5000,
+        ).catch(() => null);
+        const active = Array.isArray(result?.data)
+          ? result.data
+              .map(record)
+              .find((m) => m.model === model || m.id === model)
+          : undefined;
+        if (Array.isArray(active?.inputModalities))
+          this.geminiInputs = new Set(active.inputModalities);
+      }
+      if (mode !== "goal") this.requireMediaSupport(attachments);
       if (openaiApiKey) {
         const { config } = await this.request("config/read", {
           includeLayers: false,
@@ -350,6 +404,14 @@ export class AppServerSession {
           return this.code;
         }
       }
+      // The fork validates the saved provider before it can accept a new one.
+      // Keep resume independent of the target's model and effort, then apply
+      // the complete selection before dispatching a goal, message or media.
+      const resumeOnFork = Boolean(
+        threadId &&
+        model &&
+        (providerId === "deepmind" || providerId === "anthropic"),
+      );
       const response = await this.request(
         threadId ? "thread/resume" : "thread/start",
         {
@@ -362,8 +424,7 @@ export class AppServerSession {
                 initialTurnsPage: { limit: 1, itemsView: "notLoaded" },
               }
             : {}),
-          model,
-          modelProvider: providerId,
+          ...(resumeOnFork ? {} : { model, modelProvider: providerId }),
           ...(this.options.contextInstalled
             ? {
                 developerInstructions:
@@ -382,10 +443,11 @@ export class AppServerSession {
               ? [cwd, "/workspace"]
               : [cwd],
           approvalsReviewer,
-          ...(reasoningEffort || approvalsReviewer === "auto_review"
+          ...((!resumeOnFork && reasoningEffort) ||
+          approvalsReviewer === "auto_review"
             ? {
                 config: {
-                  ...(reasoningEffort
+                  ...(!resumeOnFork && reasoningEffort
                     ? { model_reasoning_effort: reasoningEffort }
                     : {}),
                   ...(approvalsReviewer === "auto_review"
@@ -406,6 +468,21 @@ export class AppServerSession {
           this.root = id;
         },
       );
+      if (
+        resumeOnFork &&
+        !this.requestedStop &&
+        (response.modelProvider !== providerId ||
+          response.model !== model ||
+          (reasoningEffort !== undefined &&
+            response.reasoningEffort !== reasoningEffort))
+      ) {
+        await this.request("thread/settings/update", {
+          threadId: this.root,
+          modelProvider: providerId,
+          model,
+          effort: reasoningEffort,
+        });
+      }
       if (imageEditor?.selected && !this.requestedStop) {
         this.waitingForImageEditor = true;
         try {
@@ -534,6 +611,17 @@ export class AppServerSession {
     return null;
   }
 
+  private requireMediaSupport(attachments?: CodexAttachments) {
+    if (this.options.providerId !== "deepmind") return;
+    for (const kind of ["audio", "video"] as const)
+      if (
+        attachments?.[kind]?.length &&
+        (!this.options.inputModalities?.includes(kind) ||
+          !this.geminiInputs.has(kind))
+      )
+        throw new GeminiRuntimeError();
+  }
+
   steer(
     text: string,
     requestId: string,
@@ -558,6 +646,7 @@ export class AppServerSession {
       this.steering.size >= 256
     )
       return null;
+    this.requireMediaSupport(attachments);
     const receipt = this.request("turn/steer", {
       threadId: this.root,
       expectedTurnId: turn,
@@ -1062,6 +1151,22 @@ export class AppServerSession {
       parentAgentId: parent,
       ...details,
     });
+    const early = this.earlyTurns.get(id);
+    if (early) {
+      this.earlyTurns.delete(id);
+      await this.startAgentTurn(id, early);
+    }
+  }
+
+  private async startAgentTurn(threadId: string, turnId: string) {
+    if (this.active.get(threadId) === turnId) return;
+    clearTimeout(this.settle);
+    this.active.set(threadId, turnId);
+    await this.emit("agent.turn.started", {
+      agentId: threadId,
+      parentAgentId: this.agents.get(threadId),
+      codexTurnId: turnId,
+    });
   }
 
   private projectGoal(value: unknown) {
@@ -1118,8 +1223,21 @@ export class AppServerSession {
       return;
     }
     const threadId = params.threadId;
-    if (typeof threadId !== "string" || !this.root || !this.owns(threadId))
+    if (typeof threadId !== "string" || !this.root) return;
+    if (!this.owns(threadId)) {
+      const id = record(params.turn).id;
+      if (
+        method === "turn/started" &&
+        this.earlyTurns.size < 100 &&
+        /^[a-zA-Z0-9_-]{1,128}$/.test(threadId) &&
+        typeof id === "string" &&
+        /^[a-zA-Z0-9_-]{1,128}$/.test(id)
+      )
+        this.earlyTurns.set(threadId, id);
+      if (method === "turn/completed" && this.earlyTurns.get(threadId) === id)
+        this.earlyTurns.delete(threadId);
       return;
+    }
     const root = threadId === this.root;
     const scope = root
       ? {}
@@ -1161,25 +1279,18 @@ export class AppServerSession {
     if (method === "turn/started") {
       const id = record(params.turn).id;
       if (typeof id !== "string") return;
-      if (root) {
-        clearTimeout(this.settle);
-        this.code = undefined;
-        this.startedTurn = true;
-      }
+      if (!root) return this.startAgentTurn(threadId, id);
+      this.code = undefined;
+      this.startedTurn = true;
       clearTimeout(this.settle);
       this.active.set(threadId, id);
-      if (root && this.requestedStop) this.sendInterrupt();
-      await this.emit(root ? "turn.started" : "agent.turn.started", {
-        ...scope,
+      if (this.requestedStop) this.sendInterrupt();
+      await this.emit("turn.started", {
         codexTurnId: id,
-        ...(root
-          ? {
-              mode: this.options.mode ?? "default",
-              providerId: this.options.providerId,
-              model: this.options.model ?? null,
-              effort: this.options.reasoningEffort ?? null,
-            }
-          : {}),
+        mode: this.options.mode ?? "default",
+        providerId: this.options.providerId,
+        model: this.options.model ?? null,
+        effort: this.options.reasoningEffort ?? null,
       });
       return;
     }
@@ -1320,7 +1431,11 @@ export class AppServerSession {
     if (typeof raw.id !== "string") return;
     const completed = method === "item/completed";
     if (raw.type === "subAgentActivity") {
-      if (!completed) return;
+      if (!completed) {
+        if (raw.kind === "started")
+          await this.registerAgent(raw.agentThreadId, threadId, {});
+        return;
+      }
       await this.registerAgent(raw.agentThreadId, threadId, {
         path: safeText(raw.agentPath, 100),
         model: safeText(raw.model, 100),

@@ -1,5 +1,6 @@
 import { ApiProperty } from "@nestjs/swagger";
 import { SupportedModel, ModelProviderCatalog } from "./model-catalog.service";
+import { INPUT_MODALITIES, type InputModality } from "./model-input";
 
 export class SupportedModelResponseDto implements SupportedModel {
   @ApiProperty() id!: string;
@@ -15,6 +16,13 @@ export class SupportedModelResponseDto implements SupportedModel {
     description: "Offer only this model's returned effort values.",
   })
   supportedReasoningEfforts!: string[];
+  @ApiProperty({
+    description:
+      "Native turn inputs supported by the configured runner. Workspace file attachments are independent.",
+    enum: [...INPUT_MODALITIES],
+    isArray: true,
+  })
+  inputModalities!: InputModality[];
 }
 export class ModelProviderResponseDto implements ModelProviderCatalog {
   @ApiProperty() id!: string;

@@ -6,6 +6,33 @@ connection at run completion. A later run resumes that thread using the same
 service account and Codex home. Existing session IDs, turn receipts, archives
 and SSE cursors are unchanged. `PROBOXAI_RUNNER_TRANSPORT` is obsolete.
 
+## GPT-6.3 Astra
+
+OpenAI `gpt-6.3-astra` Sessions use the [official Codex 0.178.0 release](https://github.com/openai/codex/releases/tag/rust-v0.178.0).
+The backend pins the native npm packages so the other managed models can keep
+using the multi-provider fork. Employee gateway runs keep their separate runtime.
+Install optional dependencies with `pnpm install --frozen-lockfile`, regenerate
+Prisma and apply the `20261216090000_model_input_modalities` migration before
+starting the updated backend. The migration updates the existing Astra row
+without changing its priority, default effort or availability.
+
+On the host, the configured `PROBOXAI_BIN` launcher must honor the per-process
+`PROBOXAI_CODEX_BIN` path, as `bin/proboxai.mjs` does. Docker Session workers
+mount the matching Linux platform bundle read-only at `/opt/proboxai/codex-astra`.
+The daemon must be able to read that directory on the same host. A non-Linux
+development host running Linux workers also needs the Linux package for the
+worker architecture. The backend verifies the App Server version before login
+or thread dispatch. If `CODEX_ASTRA_RUNTIME_UNAVAILABLE` appears, check that
+the package is installed and that the launcher honors the override. Keep
+plugin management and the other providers on the fork.
+
+To opt in to Persistent, select `providerId: "openai"`, `model: "gpt-6.3-astra"`
+and `reasoningEffort: "persistent"` on creation or a follow-up. Like other
+efforts, it stays selected until changed. The seeded default remains `medium`.
+The normal two-hour Session limit and approval policies still apply.
+`mode: "goal"` uses the separate Codex goal API and accepts a text objective
+with workspace references. Use a normal turn for native media.
+
 ## Live controls
 
 All routes below use the assigned manager's current account and permission
@@ -74,6 +101,84 @@ and passes relative file references to Codex. Eligible images are also passed as
 native image inputs. Creation and follow-up turns include `attachmentNames` in
 history when files were supplied. Telegram users can send a file or album with an
 optional caption. Telegram downloads have a 20 MiB per-file limit.
+
+`GET /sessions/model-catalog` returns each model's `inputModalities`.
+Installation operators can change these through the existing managed model
+POST or PATCH routes. For example, send `{"inputModalities":["text","image","audio"]}`
+to `PATCH /admin/model-catalog/providers/openai/models/gpt-6.3-astra`. Include
+the current record revision in `If-Match` for a conditional edit. Text is required.
+Omitting the field on creation defaults to text and image. The backend captures
+the policy when a turn is accepted and applies it to live steering as well.
+Turning off a modality suppresses automatic native input. It does not revoke
+workspace file access or remove earlier inputs from the Codex thread.
+
+### Gemini and Claude
+
+Apply `20261216120000_gemini_and_claude_input_policies` after the Astra
+migration. Build the host and project plugin worker binaries from the
+[matching fork commit](https://github.com/shaxzodrashid/ProboxAI/commit/5f4e8e3b5a641768901cd32962e3c401c0c8b9da)
+on `codex/proboxai` before enabling Gemini media. A text-only turn can still run on
+an older worker. ProboxAI checks `model/list` before forwarding media and
+reports `CODEX_GEMINI_MEDIA_UNAVAILABLE` if the fork lacks the requested inputs.
+
+The seven Gemini models in the seed catalog accept text, image, audio and
+video. Gemma keeps text and image. A catalog administrator can select any
+subset containing text. For example, to enable recordings while leaving
+automatic image inclusion off, PATCH
+`/admin/model-catalog/providers/deepmind/models/gemini-4-carbon` with
+`{"inputModalities":["text","audio","video"]}`. Include a current `If-Match`
+revision when editing shared settings. Upload the normal multipart files on
+the first turn, follow-up or live steer. No client-supplied filesystem paths
+or recording URLs are needed.
+
+The administrator sees three fields. `inputModalities` is the saved policy,
+`supportedInputModalities` lists implemented inputs, and
+`effectiveInputModalities` is the intersection. The Session picker and CLI
+catalog receive only the active list under `inputModalities`.
+For `anthropic/claude-*`, an administrator may stage audio and video now.
+The [Claude Messages API](https://platform.claude.com/docs/en/api/http/messages/create)
+currently has no matching content blocks. Claude receives no recording bytes.
+Enabling them later requires an adapter and a verified model capability update.
+
+Gemini recognizes WAV, MP3, M4A, audio WebM, Ogg, FLAC, AAC, Opus and AIFF.
+Video formats include MP4/M4V, MOV, MPEG, WebM, AVI, FLV, WMV and 3GPP.
+Video includes any soundtrack. Disabling standalone audio does not mute videos.
+The fork takes a snapshot of each eligible recording up to 50 MiB. The
+originals stay in the workspace and recordings can persist in private Codex
+history. Larger or unrecognized uploads stay as file references.
+
+The fork sends native [audio](https://aistudio.google.com/docs/audio) and
+[video](https://aistudio.google.com/docs/video-understanding) through Gemini
+Interactions. At 20 MB of encoded request data it moves the largest recordings
+to the [Google Files API](https://aistudio.google.com/docs/files) until the
+request fits. Only the Google endpoint is eligible for this transfer. Google
+retains uploaded files for up to 48 hours. File handles are reused within a
+turn and a resumed turn can upload retained media again. If Google processing
+fails, the request fails instead of claiming the model reviewed the recording.
+
+To verify a candidate binary locally, set `PROBOXAI_GEMINI_TEST_BIN` to the
+absolute path of the rebuilt fork. With FFmpeg and OpenSSL available, run
+`pnpm exec jest --runInBand test/gemini-native.integration.spec.ts`.
+The fixture uses a temporary profile, generated clips, dummy keys and local
+HTTPS endpoints. It compares the media bytes before and after resuming the
+thread, then checks a switch to Claude. The fork resumes the saved provider
+and applies the new selection with `thread/settings/update` before sending
+the next turn. Unsupported recordings are omitted from Claude's request.
+This test does not check provider billing or account access.
+
+### OpenAI
+
+GPT-6.3 Astra accepts native audio. The backend checks the filename,
+size and header for WAV, MP3, M4A, audio WebM and Ogg and passes eligible files as
+`localAudio`. Unsupported files and those exceeding the 50 MiB inline data URL
+limit stay as workspace references. [OpenAI audio limits](https://developers.openai.com/api/docs/guides/audio-understanding)
+also apply. The provider can reject a recording over 20 minutes or a request
+exceeding 64 MiB of decoded audio across the conversation.
+
+For Astra, video files remain workspace references. The
+[App Server input schema](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server-protocol/schema/typescript/v2/UserInput.ts)
+has no native video item. The [Responses API video tool](https://developers.openai.com/api/docs/guides/tools-video-understanding)
+requires a separate video reference and tool execution flow.
 
 ## Session composer mentions
 

@@ -84,6 +84,48 @@ const fixture = "postgresql://catalog_test@127.0.0.1:55487/catalog_test";
         delete process.env.PROBOXAI_MODEL_CATALOG_ADMIN_IDS;
       else process.env.PROBOXAI_MODEL_CATALOG_ADMIN_IDS = before.admins;
     });
+    it("keeps requested Claude inputs separate from the worker catalog and applies Gemini edits immediately", async () => {
+      const api = request(app.getHttpServer());
+      for (const [provider, model, active] of [
+        ["deepmind", "gemini-4-carbon", ["text", "video"]],
+        ["anthropic", "claude-fable-5-2", ["text"]],
+      ] as const) {
+        const base = "/admin/model-catalog/providers/" + provider + "/models";
+        const original = (await api.get(base).expect(200)).body.find(
+          (m: any) => m.id === model,
+        );
+        const requested = ["text", "video"];
+        const patch = (inputModalities: string[]) =>
+          api.patch(base + "/" + model).send({ inputModalities });
+        try {
+          const { body } = await patch(requested).expect(200);
+          expect(body).toMatchObject({
+            inputModalities: requested,
+            effectiveInputModalities: active,
+            supportedInputModalities:
+              provider === "deepmind"
+                ? ["text", "image", "audio", "video"]
+                : ["text", "image"],
+          });
+          const exported = JSON.parse(await readFile(file, "utf8")).models.find(
+            (m: any) => m.id === model,
+          );
+          expect(exported.inputModalities).toEqual(active);
+          expect(
+            reader.list(provider)[0]!.models.find((m) => m.id === model)
+              ?.inputModalities,
+          ).toEqual(active);
+          const saved = (await api.get(base).expect(200)).body.find(
+            (m: any) => m.id === model,
+          );
+          expect(saved.inputModalities).toEqual(requested);
+          expect(saved.revision).not.toBe(original.revision);
+          await patch(["text", "video", "video"]).expect(400);
+        } finally {
+          await patch(original.inputModalities).expect(200);
+        }
+      }
+    });
     it("publishes a new wire effort, fences operators, handles concurrent updates and repairs a failed export", async () => {
       const api = request(app.getHttpServer());
       const body = {
@@ -129,6 +171,34 @@ const fixture = "postgresql://catalog_test@127.0.0.1:55487/catalog_test";
         .send({ displayName: "Stale edit" })
         .expect(409);
       const patch = (data: object) => api.patch(url + "/" + id).send(data);
+      for (const inputModalities of [
+        null,
+        [],
+        ["image"],
+        ["text", "image", "image"],
+        ["text", "video"],
+        ["text", "audio"],
+        "text",
+      ])
+        await patch({ inputModalities }).expect(400);
+      await patch({
+        supportedReasoningEfforts: ["focused", "persistent"],
+      }).expect(400);
+      const beforeEdit = (await api.get(url)).body.find(
+        (m: any) => m.id === id,
+      );
+      expect(beforeEdit.inputModalities).toEqual(["text", "image"]);
+      const beforeVersion = reader.version;
+      await patch({ inputModalities: ["text"] }).expect(200);
+      expect(reader.version).not.toBe(beforeVersion);
+      expect(reader.list("anthropic")[0]!.models[0]!.inputModalities).toEqual([
+        "text",
+      ]);
+      await api
+        .patch(url + "/" + id)
+        .set("If-Match", '"' + beforeEdit.revision + '"')
+        .send({ inputModalities: ["text", "image"] })
+        .expect(409);
       await patch({ supportedReasoningEfforts: ["Extended.v2"] }).expect(400);
       await patch({ isActive: null }).expect(400);
       await patch({ thinkingBudgets: { focused: 1 } }).expect(400);
@@ -144,6 +214,7 @@ const fixture = "postgresql://catalog_test@127.0.0.1:55487/catalog_test";
         JSON.parse(await readFile(file, "utf8")).models as any[]
       ).find((m) => m.id === id);
       expect(exported).toMatchObject({
+        inputModalities: ["text"],
         displayName: "Edited",
         defaultReasoningEffort: "Extended.v2",
         thinkingBudgets: { focused: 2048, "Extended.v2": 8192 },

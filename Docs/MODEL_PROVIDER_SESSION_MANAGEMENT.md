@@ -230,12 +230,20 @@ For Haiku, the effort-to-budget mapping is `low` = 1K, `medium` = 4K,
 
 ## Google DeepMind catalog
 
+See [native Session media and operator settings](session-app-server.md#gemini-and-claude).
+The seven Gemini models accept configurable audio and video in the upgraded
+fork. Gemma remains limited to text and image. Claude accepts staged media
+preferences and exposes its active inputs separately.
+
 | Model ID                 | Display name           |   Default | Supported efforts                      |
 | ------------------------ | ---------------------- | --------: | -------------------------------------- |
 | `gemini-3.1-pro-preview` | Gemini 3.1 Pro Preview |    `high` | `low`, `medium`, `high`                |
 | `gemini-3.8-flash`       | Gemini 3.8 Flash       |  `medium` | `low`, `medium`, `high` (no `minimal`) |
 | `gemini-3.6-flash`       | Gemini 3.6 Flash       |  `medium` | `minimal`, `low`, `medium`, `high`     |
 | `gemini-3.5-flash-lite`  | Gemini 3.5 Flash-Lite  | `minimal` | `minimal`, `low`, `medium`, `high`     |
+| `gemini-4-carbon`        | Gemini 4 Carbon        |  `medium` | `low`, `medium`, `high`                |
+| `gemini-4-argon`         | Gemini 4 Argon         |  `medium` | `low`, `medium`, `high`                |
+| `gemini-4-hydrogen`      | Gemini 4 Hydrogen      |    `high` | `low`, `medium`, `high`, `xhigh`       |
 | `gemma-4-31b-it`         | Gemma 4 31B IT         |    `high` | `minimal`, `high`                      |
 | `gemma-4-26b-a4b-it`     | Gemma 4 26B A4B IT     |    `high` | `minimal`, `high`                      |
 

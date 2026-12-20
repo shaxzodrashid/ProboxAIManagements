@@ -10,6 +10,7 @@ import {
   copyFile,
   lstat,
   mkdtemp,
+  open,
   realpath,
   rm,
 } from "node:fs/promises";
@@ -19,6 +20,7 @@ import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import sharpModule = require("sharp");
 import { operationError } from "../openapi/operation-errors";
+import { LEGACY_INPUTS, type InputModality } from "./model-input";
 
 export const SESSION_ATTACHMENT_COUNT = 10;
 export const SESSION_ATTACHMENT_BYTES = 512 * 1024 * 1024;
@@ -38,6 +40,8 @@ export interface IncomingAttachment {
 export interface CodexAttachments {
   paths: readonly string[];
   images: readonly string[];
+  audio?: readonly string[];
+  video?: readonly string[];
 }
 
 export const attachmentSizeError = () =>
@@ -198,24 +202,156 @@ export function attachmentPrompt(
   return prompt ? tags.join("\n") + "\n\n" + prompt : tags.join("\n");
 }
 
-export async function nativeAttachmentImages(
+async function recordingKind(
+  file: string,
+  name: string,
+  size: number,
+  gemini: boolean,
+) {
+  if (
+    size < 12 ||
+    !/\.(?:wav|mp3|m4a|webm|ogg|flac|aac|aiff?|opus|mp4|m4v|mov|avi|mpe?g|3gpp?|wmv|flv)$/i.test(
+      name,
+    )
+  )
+    return;
+  // The Responses API measures the entire data URL, including base64.
+  if (
+    !gemini &&
+    4 * Math.ceil(size / 3) + "data:audio/mpeg;base64,".length >
+      50 * 1024 * 1024
+  )
+    return;
+  // Only read a bounded header. The multipart MIME type and extension are
+  // untrusted, and both WebM and Ogg can carry video.
+  const handle = await open(file, "r");
+  try {
+    const buffer = Buffer.alloc(Math.min(size, 65536));
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    const header = buffer.toString("latin1", 0, bytesRead);
+    switch (extname(name).toLowerCase()) {
+      case ".wav":
+        return (
+          header.startsWith("RIFF") && header.slice(8, 12) === "WAVE" && "audio"
+        );
+      case ".mp3":
+        return (
+          (header.startsWith("ID3") ||
+            (buffer[0] === 0xff && (buffer[1]! & 0xe6) === 0xe2)) &&
+          "audio"
+        );
+      case ".m4a":
+        return (
+          header.slice(4, 8) === "ftyp" &&
+          (header.slice(8, 12) === "M4A " || header.includes("soun")) &&
+          !header.includes("vide") &&
+          "audio"
+        );
+      case ".opus":
+        return (
+          gemini &&
+          header.startsWith("OggS") &&
+          header.includes("OpusHead") &&
+          !header.includes("theora") &&
+          "audio"
+        );
+      case ".flac":
+        return gemini && header.startsWith("fLaC") && "audio";
+      case ".aac":
+        return (
+          gemini && buffer[0] === 255 && (buffer[1]! & 0xf6) === 0xf0 && "audio"
+        );
+      case ".aif":
+      case ".aiff":
+        return (
+          gemini &&
+          header.startsWith("FORM") &&
+          /^AIF[FC]$/.test(header.slice(8, 12)) &&
+          "audio"
+        );
+      case ".ogg":
+        return (
+          header.startsWith("OggS") &&
+          (header.includes("OpusHead") || header.includes("\x01vorbis")) &&
+          !header.includes("theora") &&
+          "audio"
+        );
+      case ".webm":
+        if (!header.startsWith("\x1a\x45\xdf\xa3") || !header.includes("webm"))
+          return;
+        if (/V_(VP8|VP9|AV1|MPEG)/.test(header)) return "video";
+        return /A_(OPUS|VORBIS)/.test(header) && "audio";
+      case ".mov":
+      case ".mp4":
+      case ".m4v":
+      case ".3gp":
+      case ".3gpp":
+        return (
+          header.slice(4, 8) === "ftyp" &&
+          !/^(M4A |M4B |avif|heic|mif1)/.test(header.slice(8, 12)) &&
+          "video"
+        );
+      case ".avi":
+        return (
+          header.startsWith("RIFF") && header.slice(8, 12) === "AVI " && "video"
+        );
+      case ".mpg":
+      case ".mpeg":
+        return (
+          (header.startsWith("\x00\x00\x01\xba") ||
+            header.startsWith("\x00\x00\x01\xb3")) &&
+          "video"
+        );
+      case ".flv":
+        return header.startsWith("FLV") && (buffer[4]! & 1) === 1 && "video";
+      case ".wmv":
+        return header.startsWith("\x30\x26\xb2\x75\x8e\x66\xcf\x11") && "video";
+      default:
+        return false;
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+export async function nativeAttachments(
   cwd: string,
   paths: readonly string[] = [],
-): Promise<string[]> {
+  inputs: readonly InputModality[] = LEGACY_INPUTS,
+  providerId?: string,
+): Promise<CodexAttachments> {
   const images: string[] = [];
+  const audio: string[] = [];
+  const video: string[] = [];
   for (const path of paths) {
     const file = resolve(cwd, path);
     const [directory, name, ...other] = path.split("/");
     if (
       !directory?.startsWith(directoryPrefix) ||
+      path.includes("\\") ||
       !name ||
+      name === ".." ||
       other.length ||
       (await realpath(file)) !== file
     )
       throw new Error("A session attachment is unavailable");
     const info = await lstat(file);
     if (!info.isFile()) throw new Error("A session attachment is unavailable");
+    if (inputs.includes("audio") || inputs.includes("video")) {
+      const kind = await recordingKind(
+        file,
+        name,
+        info.size,
+        providerId === "deepmind",
+      );
+      if (kind && inputs.includes(kind)) {
+        if (info.size > 50 * 1024 * 1024) continue;
+        if (kind === "audio") audio.push(path);
+        else video.push(path);
+      }
+    }
     if (
+      !inputs.includes("image") ||
       info.size > 20 * 1024 * 1024 ||
       !/\.(?:png|jpe?g|gif|webp)$/i.test(name)
     )
@@ -230,7 +366,12 @@ export async function nativeAttachmentImages(
     )
       images.push(path);
   }
-  return images;
+  return {
+    paths,
+    images,
+    ...(audio.length ? { audio } : {}),
+    ...(video.length ? { video } : {}),
+  };
 }
 
 export function attachmentNames(paths: readonly string[]) {

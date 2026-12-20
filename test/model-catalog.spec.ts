@@ -71,12 +71,19 @@ describe("ModelCatalogService", () => {
     ).toThrow();
   });
 
-  it("offers GPT-6.3 Astra with only its supported fixed efforts", () => {
+  it("offers opt-in Persistent on GPT-6.3 Astra and preserves the default effort", () => {
     const model = "gpt-6.3-astra";
     expect(catalog.resolve("openai", model).effectiveReasoningEffort).toBe(
       "medium",
     );
-    for (const effort of ["low", "medium", "high", "xhigh", "max"])
+    for (const effort of [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+      "persistent",
+    ])
       expect(catalog.resolve("openai", model, effort).effectiveModel).toBe(
         model,
       );
@@ -84,6 +91,9 @@ describe("ModelCatalogService", () => {
       expect(() => catalog.resolve("openai", model, effort)).toThrow(
         BadRequestException,
       );
+    expect(() =>
+      catalog.resolve("openai", "gpt-6-sol", "persistent"),
+    ).toThrow();
   });
 
   it("keeps every Telegram selection callback within the 64-byte limit", () => {

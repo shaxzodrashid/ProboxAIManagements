@@ -1846,6 +1846,7 @@ model ManagedModel {
   sunsetAt                  DateTime? @db.Timestamptz(3)
   defaultReasoningEffort    String
   supportedReasoningEfforts String[]
+  inputModalities           String[]  @default(["text", "image"])
   maxOutputTokens           Int
   thinkingBudgets           Json?
 

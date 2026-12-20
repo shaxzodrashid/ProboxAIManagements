@@ -11,7 +11,10 @@ import { Permissions } from "../src/authorization/permission.catalog";
 import { TelegramBotService } from "../src/telegram/telegram-bot.service";
 import { ModelCatalogService } from "../src/sessions/model-catalog.service";
 import { withAttachmentTemp } from "../src/sessions/session-attachments";
-import { TELEGRAM_ATTACHMENT_BYTES } from "../src/telegram/telegram-attachments";
+import {
+  TELEGRAM_ATTACHMENT_BYTES,
+  telegramAttachment,
+} from "../src/telegram/telegram-attachments";
 import { TelegramService } from "../src/telegram/telegram.service";
 
 function setup() {
@@ -151,6 +154,21 @@ function setup() {
 }
 
 describe("Telegram bot task workflow", () => {
+  it("gives Ogg voice messages an extension understood by Codex", () => {
+    const { message } = setup().message("");
+    message.voice = {
+      file_id: "voice",
+      mime_type: "audio/ogg",
+      file_size: 130,
+    };
+    expect(telegramAttachment(message)).toEqual({
+      fileId: "voice",
+      name: `voice-${message.message_id}.ogg`,
+      size: 130,
+    });
+    message.voice.mime_type = "audio/mp4";
+    expect(telegramAttachment(message)?.name).toBeUndefined();
+  });
   it("downloads the original document bytes and applies Telegram's size limit before downloading", async () => {
     const telegram = new TelegramService();
     const getFile = jest

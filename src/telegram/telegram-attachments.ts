@@ -25,6 +25,16 @@ export function telegramAttachment(
       size: photo.file_size,
     };
   }
+  // Telegram voice messages have no original filename and may download as
+  // .oga. Codex recognizes the Ogg container under .ogg. The Session runner
+  // still checks the file header before attaching native audio.
+  if (message.voice?.mime_type === "audio/ogg") {
+    return {
+      fileId: message.voice.file_id,
+      name: `voice-${message.message_id}.ogg`,
+      size: message.voice.file_size,
+    };
+  }
   const file =
     message.document ??
     message.video ??

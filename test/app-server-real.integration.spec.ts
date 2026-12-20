@@ -70,6 +70,7 @@ integration.each([
   "unrelated turn with a failing Image Editor",
   "sandbox ceiling",
   "attachments",
+  "Astra audio and persistent reasoning",
 ] as const)(
   "runs %s through the real App Server",
   async (scenario) => {
@@ -89,6 +90,10 @@ integration.each([
     let prompted = false;
     let spawned = false;
     let parentPlanned = false;
+    let finishChild!: () => void;
+    const childCompleted = new Promise<void>((resolve) => {
+      finishChild = resolve;
+    });
     let arrive!: () => void;
     const upstreamRequest = new Promise<void>((resolve) => {
       arrive = resolve;
@@ -240,8 +245,15 @@ integration.each([
         );
         return;
       }
-      if (body.includes("spawn-child-check") && !parentPlanned) {
+      // A child inherits the spawn call in its history. Only the parent can
+      // check off the result, and only after the child has actually finished.
+      if (
+        body.includes("spawn-child-check") &&
+        !request.headers["x-openai-subagent"] &&
+        !parentPlanned
+      ) {
         parentPlanned = true;
+        await childCompleted;
         response(
           res,
           "parent-planning",
@@ -347,6 +359,7 @@ integration.each([
     let watchdog: NodeJS.Timeout | undefined;
     const collect = async (event: RunnerEvent) => {
       events.push(event);
+      if (event.type === "agent.turn.completed") finishChild();
       watchdog?.refresh();
     };
     let phase = "initial provider request";
@@ -373,7 +386,25 @@ integration.each([
       );
     });
     try {
-      if (scenario === "attachments") {
+      if (
+        scenario === "attachments" ||
+        scenario === "Astra audio and persistent reasoning"
+      ) {
+        const astra = scenario === "Astra audio and persistent reasoning";
+        // 100 ms of mono PCM16 silence at 24 kHz.
+        const wav = Buffer.alloc(4844);
+        wav.write("RIFF");
+        wav.writeUInt32LE(wav.length - 8, 4);
+        wav.write("WAVEfmt ", 8);
+        wav.writeUInt32LE(16, 16);
+        wav.writeUInt16LE(1, 20);
+        wav.writeUInt16LE(1, 22);
+        wav.writeUInt32LE(24000, 24);
+        wav.writeUInt32LE(48000, 28);
+        wav.writeUInt16LE(2, 32);
+        wav.writeUInt16LE(16, 34);
+        wav.write("data", 36);
+        wav.writeUInt32LE(wav.length - 44, 40);
         const attachmentPaths = await withAttachmentTemp(async (directory) => {
           const image = await sharp({
             create: { width: 8, height: 8, channels: 3, background: "blue" },
@@ -392,7 +423,15 @@ integration.each([
             Readable.from(Buffer.from("controlled project data")),
             () => {},
           );
-          return new WorkspaceAttachments([photo, project]).save(options.cwd);
+          const sound = await receiveAttachment(
+            directory,
+            "voice.wav",
+            Readable.from(wav),
+            () => {},
+          );
+          return new WorkspaceAttachments([photo, project, sound]).save(
+            options.cwd,
+          );
         });
         await expect(
           Promise.race([
@@ -400,13 +439,21 @@ integration.each([
             runner.start(
               {
                 ...options,
+                ...(astra
+                  ? {
+                      model: "gpt-6.3-astra",
+                      reasoningEffort: "persistent",
+                      inputModalities: ["text", "image", "audio"] as const,
+                    }
+                  : {}),
                 attachmentPaths,
               },
               collect,
             ),
           ]),
         ).resolves.toBe(0);
-        const input = JSON.parse(bodies.at(-1)!).input as {
+        const request = JSON.parse(bodies.at(-1)!);
+        const input = request.input as {
           role?: string;
           content?: { type: string; text?: string; image_url?: string }[];
         }[];
@@ -417,8 +464,22 @@ integration.each([
           text?.includes("Controlled initial request"),
         );
         expect(tags?.text).toContain(
-          `@./${attachmentPaths[0]}\n@"./${attachmentPaths[1]}"\n\nControlled initial request`,
+          `@./${attachmentPaths[0]}\n@"./${attachmentPaths[1]}"\n@./${attachmentPaths[2]}\n\nControlled initial request`,
         );
+        const audio = content.filter((part) => part.type === "input_audio");
+        if (astra) {
+          expect(request.model).toBe("gpt-6.3-astra");
+          expect(audio).toEqual([
+            expect.objectContaining({
+              audio_url: "data:audio/wav;base64," + wav.toString("base64"),
+            }),
+          ]);
+          // 0.178.0 maps the App Server effort to disabled on the wire and
+          // supplies the persistent instructions through its own runtime.
+          expect(request.reasoning?.effort).toBe("disabled");
+          expect(bodies.at(-1)).toContain("<persistent_mode>");
+          expect(JSON.stringify(events)).not.toContain("data:audio/");
+        } else expect(audio).toEqual([]);
         expect(content).toEqual(
           expect.arrayContaining([
             expect.objectContaining({

@@ -6,19 +6,23 @@ import {
 } from "../src/sessions/safe-session-event";
 
 describe("bounded persisted session projection", () => {
-  it("retains the Image Editor startup code and leaves out process diagnostics", () => {
+  it.each([
+    "IMAGE_EDITOR_STARTUP_FAILED",
+    "CODEX_ASTRA_RUNTIME_UNAVAILABLE",
+    "CODEX_GEMINI_MEDIA_UNAVAILABLE",
+  ])("retains %s and leaves out process diagnostics", (code) => {
     expect(
       projectAppServerEvent({
         type: "runner.error",
         payload: {
-          code: "IMAGE_EDITOR_STARTUP_FAILED",
+          code,
           message: "private process error",
         },
         rawLine: "private process data",
       }),
     ).toEqual({
       type: "runner.error",
-      payload: { projectionVersion: 1, code: "IMAGE_EDITOR_STARTUP_FAILED" },
+      payload: { projectionVersion: 1, code },
     });
   });
   const project = (type: string, payload: Record<string, unknown>) =>

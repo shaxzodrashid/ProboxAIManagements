@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.10.0",
+      "gitRef": "refs/tags/v0.10.0",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.9.1",
       "gitRef": "refs/tags/v0.9.1",
       "channel": "production",
@@ -361,6 +367,27 @@
     }
   ],
   "features": [
+    {
+      "id": "managed-model-input-policies",
+      "title": "Configured, supported and effective Session inputs per model",
+      "since": "0.10.0",
+      "state": "supported",
+      "contract": "Docs/session-app-server.md"
+    },
+    {
+      "id": "session-gemini-media",
+      "title": "Gemini audio and video inputs for Session turns and live edits",
+      "since": "0.10.0",
+      "state": "supported",
+      "contract": "Docs/session-app-server.md"
+    },
+    {
+      "id": "session-astra-audio-persistent",
+      "title": "GPT-6.3 Astra audio input and optional Persistent reasoning",
+      "since": "0.10.0",
+      "state": "supported",
+      "contract": "Docs/session-app-server.md"
+    },
     {
       "id": "employee-inbox-updates",
       "title": "Always-on agent inbox subscriptions and incremental conversation and settings reads",

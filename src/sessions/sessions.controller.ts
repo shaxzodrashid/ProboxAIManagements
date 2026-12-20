@@ -180,7 +180,7 @@ export class SessionsController {
   @ApiOperation({
     summary: "List managed session models and thinking efforts",
     description:
-      "Returns the current managed catalog. Clients must only offer each model's supportedReasoningEfforts and use defaultReasoningEffort when no effort is chosen.",
+      "Returns the current managed catalog. Offer each model's inputModalities and supportedReasoningEfforts. Use defaultReasoningEffort when no effort is chosen. Other file types remain workspace references.",
   })
   @ApiOkResponse({
     description: "Catalog used to validate new sessions.",

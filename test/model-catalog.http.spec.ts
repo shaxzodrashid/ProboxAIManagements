@@ -94,8 +94,16 @@ describe("managed model catalog HTTP/schema", () => {
           "defaultReasoningEffort",
           "displayName",
           "id",
+          "inputModalities",
           "supportedReasoningEfforts",
         ]);
+        expect(model.inputModalities).toEqual(
+          provider.id === "openai" && model.id === "gpt-6.3-astra"
+            ? ["text", "image", "audio"]
+            : provider.id === "deepmind" && model.id.startsWith("gemini-")
+              ? ["text", "image", "audio", "video"]
+              : ["text", "image"],
+        );
         expect(model.supportedReasoningEfforts).toContain(
           model.defaultReasoningEffort,
         );
@@ -163,6 +171,10 @@ describe("managed model catalog HTTP/schema", () => {
       "displayName",
       "defaultReasoningEffort",
       "supportedReasoningEfforts",
+      "inputModalities",
     ]);
+    expect(
+      schemas.SupportedModelResponseDto.properties.inputModalities.items.enum,
+    ).toEqual(["text", "image", "audio", "video"]);
   });
 });

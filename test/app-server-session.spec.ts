@@ -47,6 +47,198 @@ const options = {
 };
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
+describe("Gemini native recordings", () => {
+  const model = "gemini-4-carbon";
+  const gemini = {
+    ...options,
+    providerId: "deepmind",
+    model,
+    inputModalities: ["text", "image", "audio", "video"] as const,
+  };
+  const paths = ["clip.mp4", "sound.wav", "photo.jpg", "project.blend"].map(
+    (name) => ".proboxai-attachments-sample/" + name,
+  );
+  const attachments = {
+    paths,
+    images: [paths[2]!],
+    audio: [paths[1]!],
+    video: [paths[0]!],
+  };
+  it("refuses a stale runner before sending a recording", async () => {
+    const f = fixture({
+      "model/list": { data: [{ model, inputModalities: ["text", "image"] }] },
+    });
+    const session = new AppServerSession(
+      f.child as never,
+      { ...gemini, attachments },
+      async () => {},
+      async (item) => item,
+    );
+    await expect(session.run()).rejects.toThrow("Gemini runner");
+    expect(f.requests.map((r) => r.method)).toEqual([
+      "initialize",
+      "initialized",
+      "model/list",
+    ]);
+    expect(JSON.stringify(f.requests)).not.toContain("clip.mp4");
+    f.child.stdout.end();
+  });
+  it("does not send the prompt or files if the fork rejects a provider change", async () => {
+    const f = fixture(
+      {
+        "model/list": {
+          data: [{ model, inputModalities: gemini.inputModalities }],
+        },
+        "thread/resume": {
+          thread: { id: "thread" },
+          model: "claude-fable-5-2",
+          modelProvider: "anthropic",
+        },
+      },
+      "thread/settings/update",
+    );
+    const session = new AppServerSession(
+      f.child as never,
+      { ...gemini, threadId: "thread", reasoningEffort: "high", attachments },
+      async () => {},
+      async (item) => item,
+    );
+    const run = session.run();
+    await tick();
+    const resume = f.requests.find((r) => r.method === "thread/resume");
+    expect(resume?.params).not.toHaveProperty("modelProvider");
+    expect(resume?.params).not.toHaveProperty("model");
+    const update = f.requests.find(
+      (r) => r.method === "thread/settings/update",
+    );
+    expect(update?.params).toEqual({
+      threadId: "thread",
+      modelProvider: "deepmind",
+      model,
+      effort: "high",
+    });
+    f.send({
+      id: update!.id,
+      error: { code: -32602, message: "fixture rejection" },
+    });
+    await expect(run).rejects.toThrow("Codex rejected");
+    expect(f.requests.some((r) => r.method === "turn/start")).toBe(false);
+    expect(JSON.stringify(f.requests)).not.toContain("clip.mp4");
+    f.child.stdout.end();
+  });
+  it("forwards local video, audio and images in order on a turn and a live edit", async () => {
+    const f = fixture({
+      "model/list": {
+        data: [{ model, inputModalities: gemini.inputModalities }],
+      },
+    });
+    const session = new AppServerSession(
+      f.child as never,
+      { ...gemini, attachments },
+      async () => {},
+      async (item) => item,
+    );
+    const run = session.run();
+    await tick();
+    f.notify("turn/started", { threadId: "thread", turn: { id: "turn" } });
+    await tick();
+    await session.steer("Compare", "edit", {
+      ...attachments,
+      fingerprint: "fixture",
+      onDispatch: jest.fn(),
+    });
+    for (const method of ["turn/start", "turn/steer"]) {
+      expect(
+        f.requests.find((req) => req.method === method)?.params.input,
+      ).toEqual([
+        expect.objectContaining({
+          type: "text",
+          text: expect.stringContaining("project.blend"),
+        }),
+        { type: "localVideo", path: "/workspace/" + paths[0] },
+        { type: "localAudio", path: "/workspace/" + paths[1] },
+        { type: "localImage", path: "/workspace/" + paths[2] },
+      ]);
+    }
+    f.notify("turn/completed", {
+      threadId: "thread",
+      turn: { id: "turn", status: "completed" },
+    });
+    await expect(run).resolves.toBe(0);
+  });
+});
+
+describe("Astra Session inputs", () => {
+  const model = "gpt-6.3-astra";
+  it("rejects a launcher still using the old CLI before login", async () => {
+    const f = fixture({
+      initialize: { userAgent: "proboxai/0.169.0 (fixture)" },
+    });
+    const session = new AppServerSession(
+      f.child as never,
+      { ...options, model },
+      async () => {},
+      async (item) => item,
+    );
+    await expect(session.run("fixture-only")).rejects.toThrow("pinned Codex");
+    expect(f.requests.map((r) => r.method)).toEqual(["initialize"]);
+    f.child.stdout.end();
+  });
+
+  it("uses the mounted worker paths and file order on resume and live steering", async () => {
+    const f = fixture({
+      initialize: { userAgent: "proboxai/0.178.0 (fixture)" },
+    });
+    const paths = ["clip.wav", "movie.mp4", "photo.png"].map(
+      (name) => ".proboxai-attachments-sample/" + name,
+    );
+    const attachments = { paths, images: [paths[2]!], audio: [paths[0]!] };
+    const session = new AppServerSession(
+      f.child as never,
+      {
+        ...options,
+        model,
+        threadId: "thread",
+        attachments,
+        reasoningEffort: "persistent",
+      },
+      async () => {},
+      async (item) => item,
+    );
+    const run = session.run();
+    await tick();
+    f.notify("turn/started", { threadId: "thread", turn: { id: "turn" } });
+    await tick();
+    await session.steer("Compare", "fixture", {
+      ...attachments,
+      fingerprint: "example",
+      onDispatch: jest.fn(),
+    });
+    for (const method of ["turn/start", "turn/steer"]) {
+      const request = f.requests.find((r) => r.method === method);
+      expect(request?.params.input).toEqual([
+        expect.objectContaining({
+          type: "text",
+          text: expect.stringContaining("movie.mp4"),
+        }),
+        { type: "localAudio", path: "/workspace/" + paths[0] },
+        { type: "localImage", path: "/workspace/" + paths[2] },
+      ]);
+    }
+    expect(
+      f.requests.find((r) => r.method === "turn/start")?.params,
+    ).toMatchObject({
+      effort: "persistent",
+      collaborationMode: { settings: { reasoning_effort: "persistent" } },
+    });
+    f.notify("turn/completed", {
+      threadId: "thread",
+      turn: { id: "turn", status: "completed" },
+    });
+    await expect(run).resolves.toBe(0);
+  });
+});
+
 describe("project Codex account", () => {
   it.each([undefined, "thread"])(
     "reports a missing login before dispatch (%s)",
@@ -659,6 +851,68 @@ it("reviews only active workspace MCP tool calls, once per wire request", async 
     turn: { id: "main", status: "completed" },
   });
   await expect(run).resolves.toBe(0);
+});
+
+it("binds early child starts only after a parent confirms ownership", async () => {
+  const f = fixture();
+  const events: RunnerEvent[] = [];
+  const session = new AppServerSession(
+    f.child as never,
+    options,
+    async (event) => {
+      events.push(event);
+    },
+    async (item) => item,
+  );
+  const run = session.run();
+  await tick();
+  f.notify("turn/started", { threadId: "thread", turn: { id: "main" } });
+  const child = { threadId: "child", turn: { id: "sub" } };
+  f.notify("turn/started", child);
+  f.notify("turn/started", { threadId: "unrelated", turn: { id: "other" } });
+  f.notify("item/completed", {
+    threadId: "child",
+    turnId: "sub",
+    item: { type: "agentMessage", id: "early", text: "unverified data" },
+  });
+  await tick();
+  expect(events.some((e) => e.type.startsWith("agent."))).toBe(false);
+  const spawn = {
+    threadId: "thread",
+    turnId: "main",
+    item: {
+      type: "subAgentActivity",
+      id: "spawn",
+      kind: "started",
+      agentThreadId: "child",
+    },
+  };
+  f.notify("item/started", spawn);
+  f.notify("turn/started", child);
+  f.notify("item/completed", {
+    threadId: "child",
+    turnId: "sub",
+    item: { type: "agentMessage", id: "reply", text: "verified response" },
+  });
+  f.notify("item/completed", spawn);
+  f.notify("turn/completed", {
+    threadId: "child",
+    turn: { id: "sub", status: "completed" },
+  });
+  f.notify("turn/completed", {
+    threadId: "thread",
+    turn: { id: "main", status: "completed" },
+  });
+  await expect(run).resolves.toBe(0);
+  expect(events.filter((e) => e.type === "agent.turn.started")).toHaveLength(1);
+  expect(
+    events.find((e) => e.type === "agent.message.completed")?.payload,
+  ).toMatchObject({
+    agentId: "child",
+    parentAgentId: "thread",
+    item: { text: "verified response" },
+  });
+  expect(JSON.stringify(events)).not.toMatch(/unverified data|unrelated/);
 });
 
 it("routes scoped interactive input and totals cumulative usage across nested agents once", async () => {

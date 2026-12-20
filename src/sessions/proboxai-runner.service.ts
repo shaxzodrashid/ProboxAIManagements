@@ -40,6 +40,8 @@ import {
 } from "../storage/workspace-path-policy.service";
 import { archiveRunnerEvent, historyText } from "./session-history";
 import { AppServerSession } from "./app-server-session";
+import { usesAstraCli, type InputModality } from "./model-input";
+import { officialCodex } from "./official-codex";
 import { catalogFilePath } from "./model-catalog.service";
 import {
   imageEditorPilotOverride,
@@ -51,7 +53,7 @@ import {
 } from "./image-editor-readiness";
 const sharp: typeof import("sharp").default = require("sharp");
 import {
-  nativeAttachmentImages,
+  nativeAttachments,
   type CodexAttachments,
 } from "./session-attachments";
 
@@ -80,6 +82,7 @@ export interface RunnerOptions {
   sandbox: SessionSandbox;
   prompt: string;
   attachmentPaths?: readonly string[];
+  inputModalities?: readonly InputModality[];
   attachments?: CodexAttachments;
   model?: string;
   providerId: string;
@@ -202,7 +205,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
       )
         throw new Error("Invalid managed workspace");
     } else this.assertSafeCwd(options.cwd);
-    const bin = process.env.PROBOXAI_BIN ?? "proboxai";
+    const astra = !employee && usesAstraCli(options.providerId, options.model);
     const selectedSandbox = resolveSessionSandbox(options.sandbox);
     const sandbox = options.mode === "plan" ? "read-only" : selectedSandbox;
     const isolated = hasIndependentRunnerIsolation();
@@ -256,13 +259,12 @@ export class ProboxAiRunner implements OnModuleDestroy {
     if (!directory.valid || directory.normalizedPath !== options.cwd)
       throw new Error("Runner working directory is unavailable");
     const attachments = options.attachmentPaths?.length
-      ? {
-          paths: options.attachmentPaths,
-          images: await nativeAttachmentImages(
-            options.cwd,
-            options.attachmentPaths,
-          ),
-        }
+      ? await nativeAttachments(
+          options.cwd,
+          options.attachmentPaths,
+          options.inputModalities,
+          options.providerId,
+        )
       : undefined;
     if (this.processes.has(options.sessionId))
       throw new Error("Session runner is already tracked");
@@ -382,6 +384,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
           actor,
           [...args, ...configArgs(pluginConfig)],
           {
+            ...(astra ? { astra: true } : {}),
             cwd: options.cwd,
             writable: sandbox !== "read-only",
             imageEditorWorkspace: mediaWorkspace,
@@ -479,7 +482,11 @@ export class ProboxAiRunner implements OnModuleDestroy {
           managedInputs: managed.inputs,
         });
       }
-      child = spawn(command?.bin ?? bin, command?.args ?? args, {
+      // Preserve any independent isolation supplied by the operator's launcher.
+      // The bundled proboxai wrapper honors this per-process binary selection.
+      if (astra && !command) env.PROBOXAI_CODEX_BIN = officialCodex().bin;
+      const bin = command?.bin ?? process.env.PROBOXAI_BIN ?? "proboxai";
+      child = spawn(bin, command?.args ?? args, {
         stdio: "pipe",
         shell: false,
         detached: processGroup,

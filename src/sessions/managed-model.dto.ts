@@ -11,6 +11,7 @@ import {
   ArrayUnique,
   IsArray,
   IsBoolean,
+  IsIn,
   IsInt,
   IsISO8601,
   IsObject,
@@ -21,6 +22,7 @@ import {
   Min,
   ValidateIf,
 } from "class-validator";
+import { INPUT_MODALITIES } from "./model-input";
 
 const slug = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
 const effort = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
@@ -53,6 +55,23 @@ export class CreateManagedModelDto {
   @ArrayUnique()
   @Matches(effort, { each: true })
   supportedReasoningEfforts!: string[];
+  @ApiPropertyOptional({
+    description:
+      "Requested native inputs. Include text. Claude audio/video can be staged but remain inactive until the adapter supports them. Inspect effectiveInputModalities.",
+    type: "array",
+    items: { type: "string", enum: [...INPUT_MODALITIES] },
+    minItems: 1,
+    maxItems: INPUT_MODALITIES.length,
+    uniqueItems: true,
+    default: ["text", "image"],
+  })
+  @ValidateIf(supplied)
+  @IsArray()
+  @ArrayNotEmpty()
+  @ArrayMaxSize(INPUT_MODALITIES.length)
+  @ArrayUnique()
+  @IsIn(INPUT_MODALITIES, { each: true })
+  inputModalities?: string[];
   @ApiPropertyOptional({
     description:
       "The eligible model with the lowest priority number is the provider default. Ties use the model ID.",
@@ -115,6 +134,24 @@ export class ManagedModelResponseDto extends PickType(CreateManagedModelDto, [
   })
   revision?: string;
   @ApiProperty() providerId!: string;
+  @ApiProperty({
+    enum: [...INPUT_MODALITIES],
+    isArray: true,
+    description: "Saved operator policy, including inactive choices.",
+  })
+  inputModalities!: string[];
+  @ApiProperty({
+    enum: [...INPUT_MODALITIES],
+    isArray: true,
+    description: "Native input types implemented by this provider's adapter.",
+  })
+  supportedInputModalities!: string[];
+  @ApiProperty({
+    enum: [...INPUT_MODALITIES],
+    isArray: true,
+    description: "The active intersection of configured and supported inputs.",
+  })
+  effectiveInputModalities!: string[];
   @ApiProperty() priority!: number;
   @ApiProperty() isActive!: boolean;
   @ApiProperty() isAvailable!: boolean;

@@ -10,6 +10,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import seed = require("./model-catalog.seed.json");
+import { modelInputs, type InputModality } from "./model-input";
 
 export const MODEL_CATALOG_FILE = Symbol("MODEL_CATALOG_FILE");
 
@@ -25,6 +26,7 @@ export const ACTIVE_PROVIDERS = ["openai", "anthropic", "deepmind"];
 export interface CatalogRow {
   providerId: string;
   id: string;
+  inputModalities: string[];
   displayName: string;
   defaultReasoningEffort: string;
   supportedReasoningEfforts: string[];
@@ -48,6 +50,7 @@ export function defaultMaxTokens(providerId: string) {
 }
 export const initialCatalog: CatalogRow[] = seed.map((m) => ({
   ...m,
+  inputModalities: [...modelInputs(m.providerId, m.id, m.inputModalities)],
   isActive: true,
   isAvailable: true,
   sunsetAt: null,
@@ -56,6 +59,7 @@ export const initialCatalog: CatalogRow[] = seed.map((m) => ({
 }));
 export interface SupportedModel {
   id: string;
+  inputModalities: readonly InputModality[];
   displayName: string;
   defaultReasoningEffort: string;
   supportedReasoningEfforts: readonly string[];
@@ -96,6 +100,8 @@ export class ModelCatalogService {
         if (data.schemaVersion !== 1 || !Array.isArray(data.models))
           throw new Error();
         rows = data.models;
+        for (const row of rows)
+          modelInputs(row.providerId, row.id, row.inputModalities);
       } catch {
         throw new ServiceUnavailableException(
           "Published model catalog is unavailable",
@@ -121,11 +127,14 @@ export class ModelCatalogService {
           ({
             id,
             displayName,
+            providerId,
+            inputModalities,
             defaultReasoningEffort,
             supportedReasoningEfforts,
           }) => ({
             id,
             displayName,
+            inputModalities: modelInputs(providerId, id, inputModalities),
             defaultReasoningEffort,
             supportedReasoningEfforts,
           }),

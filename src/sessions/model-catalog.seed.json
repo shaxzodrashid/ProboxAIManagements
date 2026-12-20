@@ -3,8 +3,16 @@
     "providerId": "openai",
     "id": "gpt-6.3-astra",
     "displayName": "GPT-6.3 Astra",
+    "inputModalities": ["text", "image", "audio"],
     "defaultReasoningEffort": "medium",
-    "supportedReasoningEfforts": ["low", "medium", "high", "xhigh", "max"],
+    "supportedReasoningEfforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+      "persistent"
+    ],
     "maxOutputTokens": 128000,
     "priority": 9
   },
@@ -377,6 +385,7 @@
   {
     "providerId": "deepmind",
     "id": "gemini-3.1-pro-preview",
+    "inputModalities": ["text", "image", "audio", "video"],
     "displayName": "Gemini 3.1 Pro Preview",
     "defaultReasoningEffort": "high",
     "supportedReasoningEfforts": ["low", "medium", "high"],
@@ -385,6 +394,7 @@
   {
     "providerId": "deepmind",
     "id": "gemini-3.8-flash",
+    "inputModalities": ["text", "image", "audio", "video"],
     "displayName": "Gemini 3.8 Flash",
     "defaultReasoningEffort": "medium",
     "supportedReasoningEfforts": ["low", "medium", "high"],
@@ -393,6 +403,7 @@
   {
     "providerId": "deepmind",
     "id": "gemini-3.6-flash",
+    "inputModalities": ["text", "image", "audio", "video"],
     "displayName": "Gemini 3.6 Flash",
     "defaultReasoningEffort": "medium",
     "supportedReasoningEfforts": ["minimal", "low", "medium", "high"],
@@ -401,6 +412,7 @@
   {
     "providerId": "deepmind",
     "id": "gemini-3.5-flash-lite",
+    "inputModalities": ["text", "image", "audio", "video"],
     "displayName": "Gemini 3.5 Flash-Lite",
     "defaultReasoningEffort": "minimal",
     "supportedReasoningEfforts": ["minimal", "low", "medium", "high"],
@@ -489,6 +501,7 @@
   {
     "providerId": "deepmind",
     "id": "gemini-4-carbon",
+    "inputModalities": ["text", "image", "audio", "video"],
     "displayName": "Gemini 4 Carbon",
     "defaultReasoningEffort": "medium",
     "supportedReasoningEfforts": ["low", "medium", "high"],
@@ -497,6 +510,7 @@
   {
     "providerId": "deepmind",
     "id": "gemini-4-argon",
+    "inputModalities": ["text", "image", "audio", "video"],
     "displayName": "Gemini 4 Argon",
     "defaultReasoningEffort": "medium",
     "supportedReasoningEfforts": ["low", "medium", "high"],
@@ -505,6 +519,7 @@
   {
     "providerId": "deepmind",
     "id": "gemini-4-hydrogen",
+    "inputModalities": ["text", "image", "audio", "video"],
     "displayName": "Gemini 4 Hydrogen",
     "defaultReasoningEffort": "high",
     "supportedReasoningEfforts": ["low", "medium", "high", "xhigh"],

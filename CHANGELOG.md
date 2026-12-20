@@ -1,5 +1,22 @@
 # Backend changelog
 
+## 0.10.0 — Native media and model input settings for AI Sessions
+
+- Configure native inputs per model and see which choices the runner supports.
+  Claude audio and video preferences can be saved for future use. They stay
+  inactive until the Messages API and adapter support them.
+- Attach audio to GPT-6.3 Astra and select Persistent reasoning when needed.
+  The existing two-hour Session limit still applies.
+- Send audio and video to the seven configured Gemini models, including on
+  follow-ups and live edits. Larger requests use Google Files, which can
+  retain uploaded recordings for up to 48 hours.
+- Preserve thread continuity when switching between Gemini and Claude, and
+  retain early child-turn events once the parent confirms ownership.
+- Upgrading from 0.9.1 requires both model policy migrations and the
+  [updated Codex fork](https://github.com/shaxzodrashid/ProboxAI/commit/5f4e8e3b5a641768901cd32962e3c401c0c8b9da)
+  on the host and in the plugin worker. See the
+  [Session runner guide](Docs/session-app-server.md#gemini-and-claude).
+
 ## 0.9.1 — Telegram contact verification
 
 - Accept international phone numbers with or without a leading `+` when users
