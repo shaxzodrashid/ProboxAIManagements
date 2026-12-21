@@ -223,10 +223,20 @@ case "$command_name" in
     if [[ -n $bundle ]]; then
       [[ $bundle == /* && $bundle != *,* && -x $bundle/bin/codex ]] || die 'Invalid CLI package'
       (
-        cd -- "$candidate"
+        cd -- "$candidate" || exit 1
+        spec=test/app-server-real.integration.spec.ts
+        # Operator-only recovery for the immutable v0.12.1 archive. Run the
+        # fixed test against this candidate's actual source and dependencies.
+        if [[ $revision == 2464162570e33d27ca0b6044491906bca72399a6 ]]; then
+          fixture=4776919ada90f411c1827de536b9f4736574f422
+          check=$(mktemp test/app-server-recovery.XXXXXXXX.spec.ts) || exit 1
+          trap 'rm -f -- "$check"' EXIT
+          git -C "$repo" show "$fixture:$spec" > "$check" || exit 1
+          spec=$check
+        fi
         env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
           PROBOXAI_APP_SERVER_TEST_BIN="$bundle/bin/codex" \
-          pnpm exec jest --runInBand --runTestsByPath test/app-server-real.integration.spec.ts \
+          pnpm exec jest --runInBand --runTestsByPath "$spec" \
           -t 'Astra audio and persistent reasoning'
       ) >>"$operation_log" 2>&1 || die "Astra CLI verification failed. Inspect private log $operation_log"
       ln -s -- "$bundle" "$candidate/.codex-runtime"
