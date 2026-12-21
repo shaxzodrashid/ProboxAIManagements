@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import sharpModule = require("sharp");
+import { initialCatalog } from "../src/sessions/model-catalog.service";
 import {
   ProboxAiRunner,
   RunnerEvent,
@@ -74,7 +75,9 @@ integration.each([
 ] as const)(
   "runs %s through the real App Server",
   async (scenario) => {
-    const root = await mkdtemp(join(tmpdir(), "proboxai-real-app-server-"));
+    const root = await realpath(
+      await mkdtemp(join(tmpdir(), "proboxai-real-app-server-")),
+    );
     const home = join(root, "codex");
     const cwd = join(root, "workspace");
     await mkdir(home);
@@ -309,40 +312,64 @@ integration.each([
         19,
       );
     });
+    // The built-in provider probes WebSockets. This fixture serves HTTP SSE.
+    server.on("upgrade", (_request, socket) => {
+      socket.end(
+        "HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+      );
+    });
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(0, "127.0.0.1", resolve);
     });
     const port = (server.address() as AddressInfo).port;
+    const astra = scenario === "Astra audio and persistent reasoning";
+    const model = astra ? "gpt-6.3-astra" : "gpt-5.5";
+    // Managed sessions require an active provider and a readable catalog.
+    const catalog = join(root, "provider-models.json");
+    await writeFile(
+      catalog,
+      JSON.stringify({
+        schemaVersion: 1,
+        models: initialCatalog.filter((row) => row.providerId === "openai"),
+      }),
+    );
     const config = [
-      'model = "gpt-5.4"',
+      `model = "${model}"`,
       `openai_base_url = "http://127.0.0.1:${port}/v1"`,
       'cli_auth_credentials_store = "file"',
+      "check_for_update_on_startup = false",
       "mcp_optional_startup_grace_ms = 1000",
       "[features]",
       "enable_request_compression = false",
-      "[model_providers.fixture]",
-      'name = "Local integration fixture"',
-      'wire_api = "responses"',
-      "supports_websockets = false",
-      "request_max_retries = 0",
-      "stream_max_retries = 0",
-      'base_url = "http://127.0.0.1:' + port + '/v1"',
       ...(scenario === "sandbox ceiling" && process.platform === "win32"
         ? ["[windows]", 'sandbox = "unelevated"']
         : []),
     ].join("\n");
     await writeFile(join(home, "config.toml"), config);
+    // An environment key makes the runner pin the production OpenAI URL.
+    // Confine the dummy key and loopback URL to this temporary profile.
+    await writeFile(
+      join(home, "auth.json"),
+      JSON.stringify({ OPENAI_API_KEY: "fixture-runner-key" }),
+      { mode: 0o600 },
+    );
     const prior = process.env;
     const runner = new ProboxAiRunner(new WorkspacePathPolicy());
     process.env = {
-      ...prior,
+      PATH: prior.PATH,
+      NODE_ENV: "test",
+      HOME: home,
+      USERPROFILE: home,
+      SystemRoot: prior.SystemRoot,
+      TMPDIR: root,
+      TEMP: root,
+      TMP: root,
       CODEX_HOME: home,
-      OPENAI_API_KEY: "fixture-runner-key",
       PROBOXAI_BIN: binary,
       PROBOXAI_ALLOWED_WORKSPACE_ROOTS: root,
       PROBOXAI_ISOLATED_RUNNER: "false",
-      CODEX_PROVIDER_CATALOG: join(root, "unused-catalog.json"),
+      CODEX_PROVIDER_CATALOG: catalog,
     };
     const options = {
       sessionId: randomUUID(),
@@ -350,8 +377,8 @@ integration.each([
       cwd: await realpath(cwd),
       archiveToDatabase: true,
       sandbox: "read-only" as const,
-      providerId: "fixture",
-      model: "gpt-5.4",
+      providerId: "openai",
+      model,
       reasoningEffort: "low",
       prompt: "Controlled initial request",
     };
@@ -390,7 +417,6 @@ integration.each([
         scenario === "attachments" ||
         scenario === "Astra audio and persistent reasoning"
       ) {
-        const astra = scenario === "Astra audio and persistent reasoning";
         // 100 ms of mono PCM16 silence at 24 kHz.
         const wav = Buffer.alloc(4844);
         wav.write("RIFF");
@@ -441,7 +467,6 @@ integration.each([
                 ...options,
                 ...(astra
                   ? {
-                      model: "gpt-6.3-astra",
                       reasoningEffort: "persistent",
                       inputModalities: ["text", "image", "audio"] as const,
                     }
@@ -527,7 +552,7 @@ integration.each([
         await expect(Promise.race([timeout, readOnly])).resolves.toBe(0);
         expect(bodies).toHaveLength(4);
         expect(JSON.stringify(writeResult(bodies[3]!, "blocked.txt"))).toMatch(
-          /denied|read.only|sandbox|rejected/i,
+          /denied|read.only|sandbox|rejected|operation not permitted/i,
         );
         expect(
           events.filter((event) => event.type === "interaction.requested"),
