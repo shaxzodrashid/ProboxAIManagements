@@ -32,7 +32,12 @@ case $before in
 esac
 systemctl is-active --quiet proboxai.service || fail "API is not running"
 stage=$(api mktemp -d "$state/cli-stage.XXXXXXXX")
-trap 'api rm -rf -- "$stage"' EXIT
+build_stage=
+cleanup() {
+  if [[ -n $build_stage ]]; then rm -rf -- "$build_stage"; fi
+  api rm -rf -- "$stage"
+}
+trap cleanup EXIT
 ref archive "$release" deploy.sh prisma scripts/inspect-employee-rollout.mjs | api tar -x -C "$stage"
 # Reuse the service user's GitHub transport and credential helper for the private fork.
 remote=$(ref remote get-url origin)
@@ -40,11 +45,23 @@ remote=${remote/ProboxAIManagements/ProboxAI}
 remote=${PROBOX_CLI_REMOTE:-$remote}
 [[ $remote == *ProboxAI.git || $remote == */ProboxAI || $remote == /* ]] || fail "Supply PROBOX_CLI_REMOTE for this host"
 echo "Fetching codex/proboxai at $fork"
-api git init -q "$stage/source"
-api git -C "$stage/source" fetch --quiet --no-tags --depth=1 "$remote" "$fork"
-api git -C "$stage/source" checkout -q --detach "$fork"
-[[ $(api git -C "$stage/source" rev-parse HEAD) == "$fork" ]] || fail "Unexpected CLI checkout"
-bash "$stage/source/scripts/build_app2_candidate.sh" "$stage"
+api git init --bare -q "$stage/fork.git"
+api git -C "$stage/fork.git" fetch --no-tags --depth=1 "$remote" "$fork" || fail "CLI fetch failed. Check proboxai read access or set PROBOX_CLI_REMOTE to the local bare clone."
+[[ $(api git -C "$stage/fork.git" rev-parse --verify 'FETCH_HEAD^{commit}') == "$fork" ]] || fail "Unexpected CLI commit"
+
+# Only Git objects cross the user boundary. Do not run root Git or shell
+# commands against a repository or working tree owned by the service account.
+build_stage=$(mktemp -d /srv/proboxai-cli-build.XXXXXXXX)
+source_repo=$build_stage/source
+git init -q "$source_repo"
+api git -C "$stage/fork.git" pack-objects --stdout --revs <<<"$fork" |
+  git -C "$source_repo" index-pack --stdin >/dev/null
+printf '%s\n' "$fork" > "$source_repo/.git/shallow"
+git -C "$source_repo" fsck --full --no-reflogs "$fork"
+git -C "$source_repo" checkout -q --detach "$fork"
+[[ $(git -C "$source_repo" rev-parse HEAD) == "$fork" ]] || fail "Unexpected CLI checkout"
+echo "Verified isolated CLI checkout at $fork"
+bash "$source_repo/scripts/build_app2_candidate.sh" "$build_stage"
 work=/srv/proboxai-codex-build/$fork/work
 archive=codex-0.179.0-${fork:0:12}-static.tar.gz
 (cd "$work" && sha256sum -c SHA256SUMS && grep -Fq "  $archive" SHA256SUMS)
