@@ -336,7 +336,7 @@ describe("reviewer resolution phase without publication decisions", () => {
       tx.articleResolutionReview.findMany.mock.calls[0][0].where.reviewers,
     ).toEqual({ some: { userId: reviewerId } });
     expect(tx.articleResolutionReview.findMany.mock.calls[0][0].select).toEqual(
-      { id: true, documentId: true, phase: true },
+      { id: true, documentId: true, phase: true, materialization: true },
     );
     tx.articleResolutionReview.findFirst.mockResolvedValue(null);
     await expect(

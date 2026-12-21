@@ -9,7 +9,7 @@ import {
 import { randomUUID } from "node:crypto";
 import { Tx, unavailable, employeeAccess, ownerOf } from "./employee-access";
 import { ownerAnswer, questionOptions } from "./employee-questions";
-import { fingerprint, validTimezone } from "./employee-contract";
+import { fingerprint, validTimezone, resolvedRuns } from "./employee-contract";
 import { EmployeeMessageDto } from "./employee.dto";
 import {
   searchSources,
@@ -25,6 +25,7 @@ import {
   memoryVersion,
 } from "./employee-memory";
 import {
+  type Language,
   focusForChat,
   messageMode,
   progressText,
@@ -33,15 +34,10 @@ import {
 import { understood } from "./employee-conversation";
 import type { Output } from "./employee-routing";
 import { scheduleList } from "./employee-calendar";
+import type { TaskReport, TaskFilter } from "./employee-task-check";
 import { attach, fileRef, type PreparedFile } from "./employee-attachments";
 
-export const stoppedRuns = [
-  "completed",
-  "cancelled",
-  "superseded",
-  "stopping",
-  "needs_verification",
-];
+export const stoppedRuns = [...resolvedRuns, "stopping", "needs_verification"];
 export const openWork = ["queued", "leased", "review", "blocked"];
 export async function notice(
   tx: Tx,
@@ -166,19 +162,58 @@ export async function refreshRun(
         return;
       }
     }
+    const { language } = await tx.employeeMessage.findUniqueOrThrow({
+      where: { id: r.messageId },
+      select: { language: true },
+    });
     await notice(
       tx,
       e,
       r,
       "delivery",
-      "Completed " +
-        delivered.length +
-        " work item" +
-        (delivered.length === 1 ? "" : "s") +
-        ". Open the work details for the results and receipts.",
+      {
+        en: "I’ve finished the planned steps. Open the work details to check the results and their sources.",
+        ru: "Запланированные шаги выполнены. Результаты и источники можно проверить в деталях работы.",
+        uz: "Rejadagi bosqichlarni tugatdim. Natijalar va manbalarni ish tafsilotlarida ko‘rishingiz mumkin.",
+      }[language as Language],
     );
   }
 }
+// Both a routed lookup and an explicitly scheduled watch deliver the same
+// source-bound, read-only receipt. Neither can dispatch model or tool work.
+export async function deliverTaskCheck(
+  tx: Tx,
+  e: ProjectEmployee,
+  run: EmployeeRun,
+  filter: TaskFilter,
+  report: TaskReport,
+) {
+  const work = await tx.employeeWork.create({
+    data: {
+      runId: run.id,
+      key: "_tasks",
+      kind: "task_check",
+      title: report.heading,
+      instruction: report.heading,
+      target: { filter },
+      state: "done",
+      result: report.text,
+      digest: report.digest,
+      sourceRefs: refsJson(report.refs),
+    },
+  });
+  await notice(
+    tx,
+    e,
+    run,
+    "result:" + work.id,
+    "Task report available.",
+    "employee",
+    work.id,
+  );
+  await refreshRun(tx, e, run);
+}
+
 export async function admit(
   tx: Tx,
   e: ProjectEmployee,
@@ -186,6 +221,7 @@ export async function admit(
   origin = "owner",
   occurrenceKey?: string,
   files: PreparedFile[] = [],
+  checked?: { filter: TaskFilter; report: TaskReport },
 ) {
   const supplied = dto.text?.trim();
   if (!supplied && !files.length)
@@ -391,6 +427,7 @@ export async function admit(
     data: {
       topicId,
       text: direct?.answer ?? commandText,
+      language,
       timezone,
       role: direct ? "decision" : origin,
       authorName: origin === "owner" ? "Owner" : e.name,
@@ -412,6 +449,15 @@ export async function admit(
       limit: 0,
     },
   });
+  if (origin === "schedule" && checked) {
+    await deliverTaskCheck(tx, e, run, checked.filter, checked.report);
+    return {
+      messageId: message.id,
+      topicId,
+      runId: run.id,
+      revision: run.revision,
+    };
+  }
   if (files.length)
     quotedRefs.unshift(...(await attach(tx, e, message.id, files)));
   quotedRefs = [
@@ -548,7 +594,19 @@ export async function admit(
       revision: run.revision,
     };
   }
-  await notice(tx, e, run, "ack", understood(text, language, !!prior));
+  await notice(
+    tx,
+    e,
+    run,
+    "ack",
+    origin === "owner"
+      ? understood(text, language, !!prior)
+      : {
+          en: "I’ll work through this scheduled request now.",
+          uz: "Rejadagi topshiriqni bajarishga kirishaman.",
+          ru: "Приступаю к заданию по расписанию.",
+        }[language],
+  );
   await queueBrief(tx, e, run, text, prior, dto.impactKeys, quotedRefs);
   return {
     messageId: message.id,
@@ -988,7 +1046,15 @@ export async function topicContext(
       .slice(0, 8);
     if (resultIds.length) {
       const recentResults = await tx.employeeWork.findMany({
-        where: { id: { in: resultIds }, run: { topicId: r.topicId } },
+        where: {
+          id: { in: resultIds },
+          run: { topicId: r.topicId },
+          // Even an empty task report is a search result. It has no individual
+          // source IDs to invalidate when the owner removes the delegation.
+          ...(!employee.capabilities.includes("search")
+            ? { kind: { not: "task_check" } }
+            : {}),
+        },
         select: { id: true, result: true, sourceRefs: true },
       });
       const key = (v: SourceRef) => JSON.stringify([v.type, v.id, v.version]);

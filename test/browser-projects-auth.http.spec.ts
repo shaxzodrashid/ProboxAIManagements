@@ -86,6 +86,48 @@ describe("project browser allowlist", () => {
     ])
       expect(browserProxyAllowed(method!, endpoint!)).toBe(false);
   });
+  it("limits Spaces review operations to exact project routes and methods", () => {
+    const root = "projects/" + randomUUID() + "/article-";
+    const id = randomUUID();
+    const candidates = root + "proposal-candidates",
+      reviews = root + "resolution-reviews";
+    for (const [method, paths] of [
+      ["GET", [candidates, reviews, candidates + "/" + id, reviews + "/" + id]],
+      [
+        "POST",
+        [
+          root + "submissions",
+          ...["submit", "reviewer-resolution"].map(
+            (s) => candidates + "/" + id + "/" + s,
+          ),
+          ...["approval", "ballot", "publication"].map(
+            (s) => reviews + "/" + id + "/" + s,
+          ),
+        ],
+      ],
+    ] as const) {
+      for (const path of paths) {
+        for (const verb of ["GET", "POST", "PUT", "DELETE", "PATCH"])
+          expect(browserProxyAllowed(verb, path)).toBe(verb === method);
+        expect(browserProxyAllowed(method, path + "/extra")).toBe(false);
+        expect(
+          browserProxyAllowed(
+            method,
+            path
+              .replace(id, "latest")
+              .replace(/^projects\/[^/]+\//, "projects/invalid/"),
+          ),
+        ).toBe(false);
+      }
+    }
+    expect(browserProxyAllowed("POST", candidates + "/latest/submit")).toBe(
+      false,
+    );
+    expect(browserProxyAllowed("POST", reviews + "/latest/approval")).toBe(
+      false,
+    );
+    expect(browserProxyAllowed("POST", root + "reviews")).toBe(false);
+  });
   it("allowlists the directory, published articles and revisioned self-profile flows", () => {
     const id = randomUUID();
     expect(browserProxyAllowed("GET", `projects/${id}/files`)).toBe(true);
@@ -254,6 +296,175 @@ integration("real browser authentication and project creation", () => {
     const published = await c.call(project + "/article-tree");
     expect(published.status).toBe(200);
     expect(published.value.forest.readingOrder).not.toContain(id);
+  });
+  it("atomically submits a saved draft, freezes reviewers and publishes only the reviewed snapshot", async () => {
+    const c = client();
+    expect((await c.login()).status).toBe(200);
+    const project = "/browser/api/projects/" + f.manifest.projectId;
+    const drafts = project + "/article-drafts",
+      tree = project + "/article-tree",
+      submissions = project + "/article-submissions";
+    const id = randomUUID(),
+      reviewId = randomUUID();
+    const before = (await c.call(drafts)).value.revision;
+    const match = (n: number) => ({ "If-Match": '"' + n + '"' });
+    const draft = { id, title: "A reviewed article", text: "Frozen text" };
+    for (const title of ["   ", "one\ntwo", "📝".repeat(101)])
+      expect(
+        (await c.call(drafts, "POST", { ...draft, title }, match(before)))
+          .status,
+      ).toBe(400);
+    expect((await c.call(drafts, "POST", draft, match(before))).status).toBe(
+      201,
+    );
+    const input = {
+      id: randomUUID(),
+      documentId: id,
+      sourceArticleId: id,
+      baseVersionId: null,
+      baseForestRevision: 0,
+      positions: [{ id, parentId: null }],
+      readingOrder: [id],
+    };
+    const revision = match(before + 1);
+    expect(
+      (
+        await c.call(submissions, "POST", input, {
+          ...revision,
+          "X-CSRF-Token": "invalid",
+        })
+      ).status,
+    ).toBe(403);
+    expect((await c.call(submissions, "POST", input)).status).toBe(428);
+    expect(
+      (
+        await c.call(
+          submissions,
+          "POST",
+          { ...input, positions: [input.positions] },
+          revision,
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      (await c.call(submissions, "POST", input, match(before))).status,
+    ).toBe(409);
+    expect(
+      (
+        await c.call(
+          submissions,
+          "POST",
+          { ...input, sourceArticleId: randomUUID() },
+          revision,
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await c.call(
+          submissions,
+          "POST",
+          { ...input, readingOrder: [] },
+          revision,
+        )
+      ).status,
+    ).toBe(400);
+    expect(
+      await f.prisma.articleDocument.findUnique({ where: { id } }),
+    ).toBeNull();
+    const result = await c.call(submissions, "POST", input, revision);
+    expect(result.status).toBe(201);
+    expect(result.value).toMatchObject({
+      id: input.id,
+      documentId: id,
+      state: "QUEUED_FOR_REVIEW",
+      revision: 1,
+      comparison: { after: { article: draft } },
+    });
+    expect((await c.call(submissions, "POST", input, revision)).status).toBe(
+      409,
+    );
+    expect(
+      (await c.call(project + "/article-proposal-candidates")).value.items,
+    ).toEqual([expect.objectContaining({ id: input.id, title: draft.title })]);
+    const candidate = project + "/article-proposal-candidates/" + input.id;
+    expect((await c.call(candidate)).value.state).toBe("QUEUED_FOR_REVIEW");
+    expect(
+      (
+        await c.call(
+          drafts + "/" + id,
+          "PUT",
+          { title: draft.title, text: "Newer private edit" },
+          revision,
+        )
+      ).status,
+    ).toBe(200);
+    expect((await c.call(tree)).value.documents).toEqual([]);
+    const dispatch = candidate + "/reviewer-resolution",
+      selection = { id: reviewId, voterIds: [f.manifest.userId] };
+    expect((await c.call(dispatch, "POST", selection, match(0))).status).toBe(
+      409,
+    );
+    expect((await c.call(dispatch, "POST", selection, match(1))).status).toBe(
+      201,
+    );
+    const reviews = project + "/article-resolution-reviews",
+      review = reviews + "/" + reviewId;
+    expect((await c.call(reviews)).value.items).toEqual([
+      expect.objectContaining({
+        id: reviewId,
+        title: draft.title,
+        phase: "RESOLVING",
+      }),
+    ]);
+    expect(
+      (await c.call(review)).value.materialization.comparison.after.article,
+    ).toEqual(draft);
+    expect((await c.call(tree)).value.documents).toEqual([]);
+    const approval = await c.call(
+      review + "/approval",
+      "POST",
+      { approved: true },
+      match(0),
+    );
+    expect(approval.status).toBe(201);
+    expect(approval.value.publication).toMatchObject({
+      state: "PUBLISHED",
+      number: 1,
+    });
+    expect(
+      (
+        await c.call(
+          review + "/approval",
+          "POST",
+          { approved: false },
+          match(0),
+        )
+      ).status,
+    ).toBe(409);
+    const head = project + "/article-documents/" + id + "/publication";
+    expect((await c.call(head)).value.article).toEqual(draft);
+    const edit = {
+      ...input,
+      id: randomUUID(),
+      baseVersionId: approval.value.publication.versionId,
+      baseForestRevision: 1,
+    };
+    expect(
+      (
+        await c.call(
+          submissions,
+          "POST",
+          { ...edit, baseForestRevision: 0 },
+          match(before + 2),
+        )
+      ).status,
+    ).toBe(409);
+    expect(
+      (await c.call(submissions, "POST", edit, match(before + 2))).value
+        .comparison.before.article,
+    ).toEqual(draft);
+    expect((await c.call(head)).value.article).toEqual(draft);
   });
   it("signs in, creates once, reads committed metadata and directories, and preserves guards", async () => {
     const c = client();

@@ -454,14 +454,36 @@ export class ArticleResolutionService {
           where: { ...where, headSequence: { gt: sequence } },
           orderBy: { headSequence: "asc" },
           take: 51,
-          select: { id: true, documentId: true, phase: true },
+          select: {
+            id: true,
+            documentId: true,
+            phase: true,
+            materialization: true,
+          },
         });
         const page = rows.slice(0, 50);
         return {
-          items: page.map((r) => ({
-            ...r,
-            finalVotingAvailable: false,
-          })),
+          items: page.map(({ id, documentId, phase, materialization }) => {
+            const snapshot = materialization as {
+              format?: unknown;
+              documentId?: unknown;
+              fields?: { title?: unknown };
+            } | null;
+            const title = snapshot?.fields?.title;
+            return {
+              id,
+              documentId,
+              phase,
+              title:
+                snapshot?.format === 1 &&
+                snapshot.documentId === documentId &&
+                typeof title === "string" &&
+                title.length <= 200
+                  ? title
+                  : null,
+              finalVotingAvailable: false,
+            };
+          }),
           nextAfter: rows.length > 50 ? page[page.length - 1]!.id : null,
         };
       }),

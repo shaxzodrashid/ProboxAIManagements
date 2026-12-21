@@ -26,7 +26,7 @@ export async function inboxHead(
   });
   const catalog = await EmployeeModelCatalog.load(tx);
   const epoch = fingerprint([
-    "employee-v1",
+    "employee-v2",
     view,
     actor.workspaceId,
     actor.id,

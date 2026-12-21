@@ -102,7 +102,7 @@ const projectTask = `projects/${id}/tasks/${id}`;
 const employee = `projects/${id}/employee`;
 const employeeRoutes: Record<string, RegExp> = {
   GET: new RegExp(
-    `^${employee}(?:/search|/messages/${id}|/attachments/${id}|/memories|/avatar/[a-f0-9]{64})?$`,
+    `^${employee}(?:/runs|/search|/messages/${id}|/attachments/${id}|/memories|/avatar/[a-f0-9]{64})?$`,
   ),
   PUT: new RegExp(`^${employee}(?:/memories/${id})?$`),
   POST: new RegExp(
@@ -239,6 +239,22 @@ export function browserProxyAllowed(method: string, path: string) {
     return method === "DELETE";
   if (new RegExp(`^users/me/contacts/${id}(?:/alias)?$`).test(path))
     return method === "PUT" || method === "DELETE";
+  // Browser submissions are atomic. Raw document reservation and proposal
+  // staging stay outside the browser gateway.
+  if (
+    method === "GET" &&
+    new RegExp(
+      `^projects/${id}/article-(?:proposal-candidates|resolution-reviews)(?:/${id})?$`,
+    ).test(path)
+  )
+    return true;
+  if (
+    method === "POST" &&
+    new RegExp(
+      `^projects/${id}/article-(?:submissions|proposal-candidates/${id}/(?:submit|reviewer-resolution)|resolution-reviews/${id}/(?:approval|ballot|publication))$`,
+    ).test(path)
+  )
+    return true;
   if (new RegExp(`^projects/${id}/article-drafts$`).test(path))
     return method === "GET" || method === "POST";
   if (new RegExp(`^projects/${id}/article-drafts/${id}$`).test(path))

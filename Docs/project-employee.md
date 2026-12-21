@@ -50,6 +50,7 @@ All routes use the normal authenticated API under `projects/:projectId/employee`
 | PUT /                         | Create with expectedRevision 0 or update the current mandate by revision                                     |
 | POST /messages                | Send a keyed brief, explicit reply, revision, read-only chat question or live progress request               |
 | GET /messages/:id             | Read the anchored conversation around an authorized message                                                  |
+| GET /runs                     | Browse this owner's work requests and board checks in pages of 20                                            |
 | GET /attachments/:id          | Download the exact private upload or generated file after a fresh access check                               |
 | DELETE /attachments/:id       | Remove a private file or detach a library revision from this message                                         |
 | GET /search                   | Search native sources by q, optional type, sessionId, limit (1–20), since and until                          |
@@ -117,6 +118,40 @@ ISO weekdays run from Monday (1) through Sunday (7). Local-clock rules skip a no
 
 Ask what is scheduled or send `/schedules` for the next ten entries without a provider call. The authorized snapshot lists active schedules with `lastRunId` and `lastAt`. Disabling a schedule stops future starts. Use run control separately to cancel work already admitted.
 
+### Task checks and quiet watches
+
+With project search delegated, ask “Which of my tasks are overdue?” for a live list. The router selects a fixed read scope. A recognized check uses the project board directly and needs no writer call. A planner can also use a `task_check` step as evidence for a more involved request. The model can propose a recurring watch in conversation. The owner must review its exact filter and timing before it starts, including when automatic review is enabled.
+
+In **Settings → Agents → Scheduled briefs**, choose a read-only task check to schedule it directly. For example, this body for `POST /schedules` checks the owner's overdue tasks on weekday mornings.
+
+```json
+{
+  "requestId": "7b24769d-bdf0-4c59-a2b8-1b0714587d05",
+  "brief": "My overdue tasks",
+  "watch": "my_overdue",
+  "language": "en",
+  "timezone": "Asia/Tashkent",
+  "weekdays": [1, 2, 3, 4, 5],
+  "localTime": "09:00"
+}
+```
+
+- Choose `open`, `today` or `overdue` for this project, or `my_open`, `my_today` or `my_overdue` for the owner's assignments. The server derives the displayed label from the filter. It never executes the supplied `brief` for a watch. The supported report languages are `en`, `uz` and `ru`. Omitting `watch` preserves ordinary scheduled work.
+- Checks cover original tasks on this board. They exclude deleted, archived and explicitly completed tasks. They never infer completion from a workflow column or execution status. A timed deadline uses its pinned instant. A date-only task becomes overdue after its calendar day in the selected timezone.
+- The first successful check posts a report, including a zero count. Subsequent reports require a change to the matching set, a title, a deadline or the owner's assignment, including the last match disappearing. Every match contributes to the comparison. Reports link up to ten examples and omit descriptions. Checks run at the selected times and cannot reconstruct changes that were reversed between checks.
+- Recurring checks use no model calls. An unchanged check advances the schedule without a message or run. It counts against `remaining`. The settings view shows `checkedAt`, `matchCount`, consecutive `quietChecks` and the last report link. `lastAt` identifies the scheduled time and `lastStartedAt` records when the worker actually began. Removing project search disables existing watches. Restoring it leaves them disabled.
+- A failed start preserves the pending occurrence and the last successful comparison. The schedule exposes `failedAt`, `failureCount` and `retryAt`. Delays grow from 30 seconds to 15 minutes. A successful start clears these fields. `previousOpen` means the prior occurrence needs to finish or be resolved before the next can start.
+
+## Background run history
+
+Open **Background work** in the inbox or **View run details** on a reply. **Work and evidence** shows recent work, its origin, the current step, prerequisites, decisions and links to saved outputs. The live window holds up to 40 unresolved work runs. When it fills, the oldest pending decisions have priority. The `openWorkCount` includes unresolved work beyond this window. A pending decision belongs to one revision and one version of an action. If it changes during review, open the latest request. Session authorization, dispatch and acknowledgement are separate events.
+
+**Browse all runs** reads `GET /runs` with `scope=all`, `open` or `scheduled`. Supply `scheduleId` to limit results to that schedule, including its earlier reports. The index includes assignments, revisions and direct task checks. It omits ordinary chat and unchanged checks. Pages use the original message order, newest first. Pass the returned `nextBefore` as `before` until it is null. Open the selected `messageId` with `GET /messages/:id?view=conversation` and find the matching run ID in `runs`. This rechecks access and evidence even for work outside the live window.
+
+The run records `createdAt`, `updatedAt`, `policyRevision`, `origin` and for scheduled work the nominal `scheduledFor`, timezone and schedule ID. Its `activity` returns the latest 32 milestones in order, with `activityTruncated` when earlier entries exist. The log stores structured transitions and known reason codes. It excludes prompts, private reasoning, approval payloads and arbitrary output. Inaccessible step details are hidden. No historical milestones are inferred for work that predates the migration.
+
+Call counts reflect reservations, including retries, review requests and calls carried from earlier revisions. Step token figures come from individual model responses. Provider billing requires separate provider records. A scheduled retry records an intention to retry. Look for later attempts, delivered outputs or Session acknowledgement to confirm the outcome.
+
 ## Chat and execution
 
 ### The first reply
@@ -174,6 +209,12 @@ Notes belong to the current employee, project and sponsor. Up to eight pinned no
 Typed commands such as `/remember preference: Use short summaries` also accept `procedure`, `decision` and `fact`. Repeating the same note reuses it. Reply to the current memory receipt with `/correct replacement text` or `/forget`. These commands check the exact version and need no provider. Explicit preferences can be used across topics. Related English, Russian and Uzbek terms can recall the same note.
 
 With delegated search, up to three relevant answers from completed work can accompany a new request as dated examples. These are retrieved from the original decision, never granted as new permissions. Superseded assignments and answers based on other private evidence are excluded.
+
+## Rolling out task watches and run history
+
+Drain old schedule consumers before enabling watches. Older workers would interpret a watch label as a work instruction. Apply `20261221093000_employee_activity_and_watches` after the existing employee migrations, generate the matching Prisma client, and release the matching API, chat and work processes before the frontend. Check `runtime.taskWatches` and `runtime.runIndex` in the owner's snapshot. Before reverting to a worker without watch support, disable all watches. Existing schedules keep their cadence.
+
+Run `pnpm test:employee` on the backend with disposable PostgreSQL. Set `EMPLOYEE_BROWSER_CHECKOUT` to a built frontend checkout to include the connected Chrome test. The frontend's `node scripts/test-employee-inbox-browser.mjs` covers keyboard access, narrow layouts, approval conflicts, history navigation and the schedule form using synthetic records.
 
 ## Deploying attachment and calendar support
 

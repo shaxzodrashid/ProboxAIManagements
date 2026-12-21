@@ -48,27 +48,21 @@ export function understood(
   summary?: string,
 ) {
   const copy = {
-    en: [
-      "Understood.",
-      "I’ll apply that change.",
-      "I’ll work on this request.",
-    ],
-    ru: ["Понял задачу.", "Учту это изменение.", "Приступаю к работе."],
-    uz: [
-      "Topshiriqni tushundim.",
-      "Bu o‘zgarishni hisobga olaman.",
-      "Ishni boshlayman.",
-    ],
+    en: ["I’ll get started on that.", "I’ll apply that change."],
+    ru: ["Беру в работу.", "Учту это изменение."],
+    uz: ["Ishga kirishaman.", "Bu o‘zgarishni hisobga olaman."],
   }[language];
-  // Use an actual owner excerpt when the classifier only returned labels.
-  const action = summary && historyText(summary) === summary ? summary : null;
-  const subject = excerpt(action ?? brief, action ? 320 : 160).replace(
-    /([\\*_~\x60[\]<>])/gu,
-    "\\$1",
-  );
-  return action
-    ? copy[0] + " " + subject
-    : (revision ? copy[1] : copy[0]) + " “" + subject + "” " + copy[2];
+  // The original is already visible. Do not quote a long or sensitive brief
+  // back to its author when the router supplied only intent labels.
+  const action =
+    summary &&
+    historyText(summary) === summary &&
+    !/[\r\n]|https?:\/\//iu.test(summary) &&
+    summary.trim().toLowerCase() !== brief.trim().toLowerCase()
+      ? summary
+      : null;
+  if (!action) return copy[revision ? 1 : 0]!;
+  return excerpt(action, 320).replace(/([\\*_~\x60[\]<>])/gu, "\\$1");
 }
 export const clarifications = {
   en: "Which assignment do you mean? Reply to the original message with your change. I’ve left the work unchanged.",
@@ -157,12 +151,11 @@ export const attentionReason: Record<string, keyof typeof attention> = {
 export async function blocker(tx: Tx, runId: string, code: string) {
   if (!Object.hasOwn(attentionReason, code)) return;
   const reason = attentionReason[code]!;
-  const route = await tx.employeeWork.findUnique({
-    where: { runId_key: { runId, key: "_route" } },
-    select: { target: true },
+  const run = await tx.employeeRun.findUniqueOrThrow({
+    where: { id: runId },
+    select: { message: { select: { language: true } } },
   });
-  const language =
-    (route?.target as { language?: Language } | null)?.language ?? "en";
+  const language = run.message.language as Language;
   return { reason, text: attention[reason][language] };
 }
 
@@ -270,7 +263,10 @@ export async function conversation(
       where: {
         ...eligible,
         status: "completed",
-        ...(!focused && !anchor ? { updatedAt: { gte: since } } : {}),
+        // Quiet background receipts must not displace actionable owner briefs.
+        ...(!focused && !anchor
+          ? { updatedAt: { gte: since }, message: { ...before, role: "owner" } }
+          : {}),
       },
       orderBy: { updatedAt: "desc" },
       select: captureConversation,
@@ -282,7 +278,18 @@ export async function conversation(
         ...before,
         ...(anchor
           ? { topicId: anchor.topicId }
-          : { createdAt: { gte: since } }),
+          : {
+              createdAt: { gte: since },
+              // A later scheduled check is not an answer to a chat question.
+              // Quoting its message still selects that exact topic.
+              topic: {
+                employeeId: e.id,
+                OR: [
+                  { messages: { none: { role: "schedule" } } },
+                  { messages: { some: { role: "owner", ...before } } },
+                ],
+              },
+            }),
         NOT: [
           { requestKey: { endsWith: ":ack" } },
           { requestKey: { endsWith: ":routing-delay" } },

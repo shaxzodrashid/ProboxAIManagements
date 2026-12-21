@@ -1,5 +1,20 @@
 # Backend changelog
 
+## 0.12.0 — Agent task watches, run history and Spaces article reviews
+
+- Check open, due today or overdue tasks for the project or the agent's
+  owner. Scheduled watches send an initial report and then report changes
+  only. Checks run without a model call and support English, Uzbek and Russian.
+- Browse background runs by schedule or status and inspect recent milestones,
+  retries and decisions. Access to evidence is checked again on each read.
+- Submit a saved Spaces draft for review in one browser request. Owners can
+  select reviewers and reviewers can vote on the frozen changes. Later private
+  edits stay out of the version that gets published.
+- Follow the [app2 rollout](Docs/release-0.12.0-rollout.md) before enabling
+  watches. Upgrade the API and all schedule consumers together. The upgrade
+  adds one migration from 0.11.0 or 0.10.0. From 0.9.1 it also requires the
+  two model input migrations and the shared Codex 0.179.0 package.
+
 ## 0.11.0 — One Codex runtime for AI Sessions
 
 - Run GPT-6.3 Astra audio and Persistent reasoning on the same ProboxAI

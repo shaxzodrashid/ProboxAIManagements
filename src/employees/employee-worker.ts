@@ -20,7 +20,6 @@ import { employeeAccess, ownerOf, Tx } from "./employee-access";
 import { EmployeeQueue, type Claim } from "./employee-queue";
 import {
   conversation,
-  clarifications,
   chatGreeting,
   blocker,
   type Conversation,
@@ -76,7 +75,8 @@ import { approveAssignment, sessionProposal } from "./employee-delegation";
 import { LibraryAssets } from "../library/library-assets.service";
 import { availableRevision } from "../library/library-policy";
 import { designTarget, ownerLinkedDesign } from "./employee-design-review";
-import { workProgress } from "./employee-chat";
+import { workProgress, type Language } from "./employee-chat";
+import { checkTasks, taskCheckTarget, watchTitle } from "./employee-task-check";
 import {
   recallAnswers,
   recallMemories,
@@ -340,6 +340,14 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       where: { id: s.runId },
       data: { calls: { increment: 1 }, status: "running" },
     });
+    await tx.employeeRunEvent.create({
+      data: {
+        runId: s.runId,
+        workId: s.id,
+        event: "review_attempt",
+        model: planner.key,
+      },
+    });
     return { review: true, model: planner, request, refs };
   }
   private async resolveReview(
@@ -561,23 +569,22 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       )
         throw new ConflictException("SCHEDULE_REQUIRES_OWNER");
       const rule = scheduleRule(s.target);
+      if (rule.watch && !e.capabilities.includes("search"))
+        throw new ConflictException("CAPABILITY_NOT_DELEGATED");
       let first: string;
       try {
         first = firstOccurrence(rule, new Date()).toISOString();
       } catch {
         throw new ConflictException("SCHEDULE_EXPIRED");
       }
-      const route = await tx.employeeWork.findUnique({
-        where: { runId_key: { runId: s.runId, key: "_route" } },
-        select: { target: true },
-      });
-      const language = (
-        route?.target as { language?: "en" | "uz" | "ru" } | null
-      )?.language;
+      const language = s.run.message.language as Language;
+      rule.language = language;
+      if (rule.watch) rule.brief = watchTitle(rule.watch, language);
       const result = scheduleDescription(rule, first, language);
       await this.settle(tx, s, e, {
         state: "review",
         result,
+        ...(rule.watch ? { title: rule.brief } : {}),
         sourceRefs: refsJson(refs),
         target: { rule, first },
         digest: fingerprint([s.run.revision, scheduleHash(rule), first]),
@@ -619,6 +626,40 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         sourceRefs: refsJson(refs),
         digest: fingerprint([s.target, result]),
       });
+      return;
+    }
+    if (s.kind === "task_check") {
+      const { filter } = taskCheckTarget(s.target);
+      const report = await checkTasks(
+        tx,
+        e,
+        filter,
+        s.run.message.language as Language,
+        s.run.message.timezone,
+        new Date(),
+      );
+      const terminal = !(await tx.employeeWork.count({
+        where: {
+          runId: s.runId,
+          OR: [{ kind: "summary" }, { dependencies: { has: s.key } }],
+        },
+      }));
+      await this.settle(tx, s, e, {
+        state: "done",
+        result: report.text,
+        digest: report.digest,
+        sourceRefs: refsJson([...refs, ...report.refs]),
+      });
+      if (terminal)
+        await notice(
+          tx,
+          e,
+          s.run,
+          "result:" + s.id,
+          "Task report available.",
+          "employee",
+          s.id,
+        );
       return;
     }
     if (s.kind === "search") {
@@ -1004,6 +1045,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
                   ? ["schedule"]
                   : []),
                 ...(capabilities.includes("analysis") ? ["document"] : []),
+                ...(capabilities.includes("search") ? ["task_check"] : []),
                 ...(files.length ? ["read_file"] : []),
               ],
         ...(s.kind === "document"
@@ -1016,6 +1058,8 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         ...(pastDecisions.length ? { pastDecisions } : {}),
         now: new Date().toISOString(),
         timezone: s.run.message.timezone,
+        language: s.run.message.language,
+        origin: s.run.message.role,
         revision: s.run.revision,
         message: s.run.message.text,
         topic: transcript,
@@ -1027,6 +1071,11 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           kind: d.kind,
           ...(d.kind === "question" ? { question: d.instruction } : {}),
           result: d.result?.slice(0, d.kind === "browser" ? 8000 : 6000),
+          state: d.state,
+          partial:
+            !!d.result &&
+            d.result.length > (d.kind === "browser" ? 8000 : 6000),
+          decision: d.decision,
           artifactId: d.artifactId,
         })),
         sources: sources
@@ -1654,7 +1703,11 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
                     ru: "Не удалось обработать запрос. Ничего не менял.",
                     uz: "So‘rovni bajara olmadim. Hech narsani o‘zgartirmadim.",
                   }[language]
-                : clarifications[language],
+                : {
+                    en: "I couldn’t work out how to handle that request. Nothing changed. Could you rephrase it or tell me what result you want?",
+                    ru: "Не получилось разобраться в запросе. Ничего не менял. Переформулируйте его или уточните, какой результат вам нужен.",
+                    uz: "So‘rovni qanday bajarishni tushuna olmadim. Hech narsani o‘zgartirmadim. Boshqacha yozib bera olasizmi yoki qanday natija kerakligini aytasizmi?",
+                  }[language],
             );
             await this.settle(tx, s, e, { state: "done", result: failure });
             return;

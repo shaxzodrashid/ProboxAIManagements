@@ -5,8 +5,16 @@ import {
   admittedBrowserPage,
 } from "../src/employees/employee-browser";
 import { validatePlan } from "../src/employees/employee-contract";
-import { chatGreeting } from "../src/employees/employee-conversation";
-import { activityText, messageMode } from "../src/employees/employee-chat";
+import {
+  chatGreeting,
+  understood,
+} from "../src/employees/employee-conversation";
+import {
+  activityText,
+  messageMode,
+  nextRetry,
+  progressText,
+} from "../src/employees/employee-chat";
 import { validEmbedding, searchMode } from "../src/employees/employee-encoder";
 import {
   lexicalKey,
@@ -23,6 +31,114 @@ import {
 import { lookup } from "../src/employees/employee-search";
 
 describe("Employee chat, retrieval and tool contracts", () => {
+  it("supports exact read-only task questions without commands or arbitrary query fields", () => {
+    const lookup = {
+      action: "lookup",
+      target: "none",
+      deliverables: [],
+      language: "ru",
+      confidence: 0.95,
+      taskCheck: "my_today",
+    };
+    expect(parseDecision(lookup)).toEqual(lookup);
+    for (const input of [
+      { action: "assign" },
+      { query: "different topic" },
+      { stepKey: "a" },
+      { taskCheck: "delete" },
+    ])
+      expect(() => parseDecision({ ...lookup, ...input })).toThrow();
+    const step = {
+      key: "board",
+      title: "Deadlines",
+      instruction: "List overdue tasks",
+      kind: "task_check",
+      dependencies: [],
+      target: { filter: "my_overdue" },
+    };
+    expect(validatePlan({ steps: [step] })).toMatchObject({ steps: [step] });
+    expect(() =>
+      validatePlan({
+        steps: [{ ...step, target: { ...step.target, owner: "someone else" } }],
+      }),
+    ).toThrow();
+  });
+  it("distinguishes a future retry from routine Session checks", () => {
+    const now = new Date(1);
+    const dueAt = new Date(2000);
+    for (const result of [
+      "MODEL_RATE_LIMITED",
+      "DEPENDENCY_UNAVAILABLE",
+      "EMPLOYEE_EXECUTOR_UNAVAILABLE",
+    ]) {
+      expect(nextRetry({ result, dueAt }, now)).toBe(dueAt);
+      expect(nextRetry({ result, dueAt }, dueAt)).toBeNull();
+    }
+    for (const result of [
+      null,
+      "VERIFY_SESSION_CHECKPOINT",
+      "SAVING_SESSION_OUTPUT",
+      "an old response",
+    ])
+      expect(nextRetry({ result, dueAt }, now)).toBeNull();
+  });
+  it("describes the actual outcome and never calls a pending export a failure", () => {
+    const status = (reason: string) =>
+      progressText(
+        {
+          total: 1,
+          items: [
+            {
+              id: "run",
+              revision: 1,
+              updatedAt: new Date(0),
+              status: reason === "SAVING_SESSION_OUTPUT" ? "queued" : "blocked",
+              brief: "Export the latest draft",
+              completed: 1,
+              steps: 2,
+              review: 0,
+              question: false,
+              step: "session",
+              retryAt: null,
+              reason,
+            },
+          ],
+        },
+        "en",
+        "UTC",
+      );
+    expect(status("SAVING_SESSION_OUTPUT")).toContain("file is being saved");
+    expect(status("SAVING_SESSION_OUTPUT")).not.toMatch(/blocked|retry/i);
+    expect(status("MODEL_REFUSED")).toContain("model declined");
+    expect(status("MODEL_JSON_INVALID")).toContain("usable result");
+    expect(status("OTHER_INTERNAL_CODE")).not.toContain("OTHER_INTERNAL_CODE");
+  });
+  it("respects the owner's language, avoids echoing the brief, and distinguishes private downloads", () => {
+    const text = "Mening vazifalarimni tekshiring";
+    expect(understood(text, "uz", false, text)).not.toContain(text);
+    expect(understood(text, "uz", false, "Vazifalaringizni tekshiraman.")).toBe(
+      "Vazifalaringizni tekshiraman.",
+    );
+    expect(
+      understood(text, "uz", false, "Read https://external.example"),
+    ).not.toContain("https");
+    const recap = activityText(
+      { total: 0, items: [], paused: true },
+      [
+        {
+          kind: "download",
+          at: new Date("2026-12-21T00:00:00Z"),
+          brief: "Plan",
+        },
+      ],
+      "en",
+      "UTC",
+      true,
+    );
+    expect(recap).toContain("private download");
+    expect(recap).toContain("paused");
+    expect(recap).not.toMatch(/Project Files|free for/);
+  });
   it.each([
     ["Hi Dotcom! 👋", "Hi! 👋"],
     ["Привет, **Dotcom**! Чем помочь?", "Привет! Чем помочь?"],
@@ -185,6 +301,37 @@ describe("Employee chat, retrieval and tool contracts", () => {
     expect(() =>
       readDecisions(input, { answers: answers.concat(answers) }),
     ).toThrow();
+  });
+  it("uses a named exact task scope only on a confident lookup in the optional classifier", () => {
+    const read = (choice: string, confidence: number, action = "lookup") =>
+      readDecisions(input, {
+        answers: decisionsRequest(input).questions.map((q) =>
+          q.type === "choice"
+            ? {
+                type: q.type,
+                name: q.name,
+                choice:
+                  q.name === "action"
+                    ? action
+                    : q.name === "taskCheck"
+                      ? choice
+                      : q.name === "target"
+                        ? "none"
+                        : "uz",
+                confidence: q.name === "taskCheck" ? confidence : 0.99,
+              }
+            : { type: q.type, name: q.name, probability: 0.01 },
+        ),
+      });
+    expect(read("my_today", 0.93)).toMatchObject({
+      action: "lookup",
+      taskCheck: "my_today",
+      language: "uz",
+    });
+    expect(read("my_today", 0.71)).not.toHaveProperty("taskCheck");
+    expect(read("my_today", 1, "chat")).not.toHaveProperty("taskCheck");
+    expect(read("none", 1)).not.toHaveProperty("taskCheck");
+    expect(() => read("invalid", 1)).toThrow();
   });
   it("preserves Uzbek suffixes, normalizes Unicode and recognizes a precise feature alias", () => {
     expect(termsOf("O‘quvchi O'quvchi oʻquvchi O’quvchi gʼalaba")).toEqual([

@@ -219,6 +219,7 @@ export class ArticleProposalsService {
               ? "QUEUED_FOR_REVIEW"
               : "PRE_REVIEW",
       dispatchAvailable: false,
+      title: comparison.after.article!.title,
       sourceArticleId: c.sourceArticleId,
       sourceRevision: c.sourceRevision,
       baseVersionId: c.baseVersionId,
@@ -249,72 +250,109 @@ export class ArticleProposalsService {
           "Contribution already submitted; reread its state",
           action,
         );
-      const space = await tx.articlePublicationSpace.findUnique({
-        where: { projectId },
-      });
-      if (!space || space.nextSequence < 0 || space.nextSequence >= 2147483646)
-        throw unavailable();
-      const next = space.nextSequence + 1;
-      const pending = await this.pending(tx, projectId, r.documentId);
-      if (pending.length >= 100)
-        throw operationError(
-          409,
-          "ARTICLE_REVIEW_CAPACITY",
-          "Pending contribution history exceeds supported review capacity; all work preserved",
-          action,
-        );
-      const warning = this.warningFor(pending, actor.id);
-      await tx.articlePublicationSpace.update({
-        where: { projectId },
-        data: { nextSequence: next },
-      });
-      const submitted = await tx.articleProposalCandidate.update({
-        where: { id: r.id },
-        data: {
-          submittedAt: new Date(),
-          submittedSequence: next,
+      return this.enqueue(tx, actor, projectId, r);
+    });
+  }
+  private async enqueue(
+    tx: Prisma.TransactionClient,
+    actor: AuthenticatedUser,
+    projectId: string,
+    r: Candidate,
+  ) {
+    const space = await tx.articlePublicationSpace.findUnique({
+      where: { projectId },
+    });
+    if (!space || space.nextSequence < 0 || space.nextSequence >= 2147483646)
+      throw unavailable();
+    const next = space.nextSequence + 1;
+    const pending = await this.pending(tx, projectId, r.documentId);
+    if (pending.length >= 100)
+      throw operationError(
+        409,
+        "ARTICLE_REVIEW_CAPACITY",
+        "Pending contribution history exceeds supported review capacity; all work preserved",
+        action,
+      );
+    const warning = this.warningFor(pending, actor.id);
+    await tx.articlePublicationSpace.update({
+      where: { projectId },
+      data: { nextSequence: next },
+    });
+    const submitted = await tx.articleProposalCandidate.update({
+      where: { id: r.id },
+      data: {
+        submittedAt: new Date(),
+        submittedSequence: next,
+        revision: 1,
+      },
+      include: { contribution: true },
+    });
+    const reason = pendingBatchLimit([...pending, submitted]);
+    if (reason) {
+      const now = new Date();
+      const rejected = await tx.articleProposalCandidate.updateMany({
+        where: {
+          projectId,
+          documentId: r.documentId,
+          submittedAt: { not: null },
+          resolutionReviewId: null,
+          reachedReviewersAt: null,
+          coordinationRejectedAt: null,
           revision: 1,
         },
-        include: { contribution: true },
+        data: {
+          coordinationRejectedAt: now,
+          coordinationReason: reason,
+          revision: 3,
+        },
       });
-      const reason = pendingBatchLimit([...pending, submitted]);
-      if (reason) {
-        const now = new Date();
-        const rejected = await tx.articleProposalCandidate.updateMany({
-          where: {
-            projectId,
-            documentId: r.documentId,
-            submittedAt: { not: null },
-            resolutionReviewId: null,
-            reachedReviewersAt: null,
-            coordinationRejectedAt: null,
-            revision: 1,
-          },
-          data: {
-            coordinationRejectedAt: now,
-            coordinationReason: reason,
-            revision: 3,
-          },
-        });
-        if (rejected.count !== pending.length + 1) throw unavailable();
-        return this.detail(
-          {
-            ...submitted,
-            coordinationRejectedAt: now,
-            coordinationReason: reason,
-            revision: 3,
-          },
-          warning,
-        );
-      }
-      return this.detail(submitted, warning);
-    });
+      if (rejected.count !== pending.length + 1) throw unavailable();
+      return this.detail(
+        {
+          ...submitted,
+          coordinationRejectedAt: now,
+          coordinationReason: reason,
+          revision: 3,
+        },
+        warning,
+      );
+    }
+    return this.detail(submitted, warning);
   }
   stage(
     actor: AuthenticatedUser,
     projectId: string,
     sourceRevision: number,
     input: StageArticleProposalDto,
+  ) {
+    return this.recordProposal(
+      actor,
+      projectId,
+      sourceRevision,
+      input,
+      "stage",
+    );
+  }
+  submitDraft(
+    actor: AuthenticatedUser,
+    projectId: string,
+    sourceRevision: number,
+    input: StageArticleProposalDto,
+  ) {
+    return this.recordProposal(
+      actor,
+      projectId,
+      sourceRevision,
+      input,
+      "submit",
+    );
+  }
+  private recordProposal(
+    actor: AuthenticatedUser,
+    projectId: string,
+    sourceRevision: number,
+    input: StageArticleProposalDto,
+    mode: "stage" | "submit",
   ) {
     const dto = {
       ...input,
@@ -336,9 +374,27 @@ export class ArticleProposalsService {
         true,
         "articles.edit",
       );
-      const document = await tx.articleDocument.findFirst({
+      if (mode === "submit" && dto.documentId !== dto.sourceArticleId)
+        throw operationError(
+          400,
+          "ARTICLE_SOURCE_MISMATCH",
+          "Submit the selected document only",
+          action,
+        );
+      let document = await tx.articleDocument.findFirst({
         where: { id: dto.documentId, projectId },
       });
+      if (mode === "submit" && !document && dto.baseVersionId === null) {
+        await assertCurrentManagement(
+          tx,
+          actor.workspaceId,
+          actor.id,
+          "articles.create",
+        );
+        document = await tx.articleDocument.create({
+          data: { id: dto.documentId, projectId, creatorId: actor.id },
+        });
+      }
       if (
         !document ||
         (!document.headVersionId &&
@@ -452,7 +508,16 @@ export class ArticleProposalsService {
           forest: next,
         },
       };
-      // Each immutable contribution is staged separately. No merge/freeze/dispatch is implied.
+      if (mode === "submit") {
+        const changes = articleChanges(comparison);
+        if (!source.title.trim() || !Object.values(changes).some(Boolean))
+          throw operationError(
+            400,
+            "ARTICLE_NO_CHANGES",
+            "Submit a titled change",
+            action,
+          );
+      }
       const inputHash = createHash("sha256")
         .update(
           JSON.stringify({
@@ -506,6 +571,8 @@ export class ArticleProposalsService {
         },
         include: { contribution: true },
       });
+      if (mode === "submit")
+        return this.enqueue(tx, actor, projectId, candidate);
       return this.detail(
         candidate,
         await this.opponentWarning(tx, projectId, document.id, actor.id),
@@ -525,10 +592,13 @@ export class ArticleProposalsService {
           include: { contribution: true },
         });
         if (!r) throw missing();
-        return this.detail(
-          r,
-          await this.opponentWarning(tx, projectId, r.documentId, r.authorId),
-        );
+        return {
+          ...this.detail(
+            r,
+            await this.opponentWarning(tx, projectId, r.documentId, r.authorId),
+          ),
+          canSubmit: r.authorId === actor.id && r.revision === 0,
+        };
       }),
     );
   }
@@ -561,6 +631,7 @@ export class ArticleProposalsService {
             documentId: d.documentId,
             revision: d.revision,
             state: d.state,
+            title: d.title,
             dispatchAvailable: d.dispatchAvailable,
           };
         });

@@ -255,7 +255,21 @@ async function persistForest(
   revision: number,
   attribution?: { employeeAuthorId: string; employeeAuthorName: string },
 ) {
+  // The retained format counts UTF-16 units, including drafts written by the
+  // employee broker. Never commit a space that cannot be decoded on its next read.
   validateForest(forest);
+  if (
+    forest.articles.some(
+      ({ title, text }) =>
+        !title.length || title.length > 200 || text.length > 10000,
+    )
+  )
+    throw operationError(
+      400,
+      "ARTICLE_CONTENT_INVALID",
+      "Invalid draft length",
+      "articleDrafts",
+    );
   const json = forest as unknown as Prisma.InputJsonValue;
   await tx.articleDraftSpace.upsert({
     where: { projectId_ownerId: key },

@@ -10,7 +10,7 @@ import { ArticleProposalsService } from "../src/articles/article-proposals.servi
 import { PrismaService } from "../src/prisma/prisma.service";
 import { StageArticleProposalDto } from "../src/articles/article-proposals.dto";
 describe("private article staging explicit contracts", () => {
-  it("exposes four private foundation routes without merge, dispatch or publication writes", async () => {
+  it("supports atomic submission without merge, dispatch or publication writes", async () => {
     const module = await Test.createTestingModule({
       controllers: [ArticleProposalsController],
       providers: [
@@ -26,7 +26,12 @@ describe("private article staging explicit contracts", () => {
         new DocumentBuilder().addBearerAuth(undefined, "access-token").build(),
       );
       const ops = Object.values(d.paths).flatMap((p) => Object.values(p!));
-      expect(ops).toHaveLength(4);
+      expect(ops).toHaveLength(5);
+      expect(
+        d.paths["/projects/{projectId}/article-submissions"]!.post!.parameters,
+      ).toContainEqual(
+        expect.objectContaining({ name: "If-Match", required: true }),
+      );
       for (const op of ops) {
         expect(op.security).toEqual([{ "access-token": [] }]);
         expect(op.responses["403"]).toBeDefined();
@@ -58,7 +63,13 @@ describe("private article staging explicit contracts", () => {
     }
   });
   it("marks all foundation operations no-store", () => {
-    for (const key of ["reserve", "stage", "list", "read"] as const)
+    for (const key of [
+      "reserve",
+      "stage",
+      "submitDraft",
+      "list",
+      "read",
+    ] as const)
       expect(
         Reflect.getMetadata(
           HEADERS_METADATA,

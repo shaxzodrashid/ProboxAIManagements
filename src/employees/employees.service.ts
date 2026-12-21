@@ -27,6 +27,7 @@ import {
   EmployeeMessageDto,
   EmployeeMemoryDto,
   EmployeeRunControlDto,
+  EmployeeRunIndexDto,
   EmployeeScheduleDto,
   EmployeeSearchDto,
   EmployeeSettingsDto,
@@ -39,8 +40,13 @@ import {
   refreshRun,
   stoppedRuns,
 } from "./employee-runs";
-import { fingerprint } from "./employee-contract";
-import { scheduleRule, scheduleHash, saveSchedule } from "./employee-calendar";
+import { fingerprint, resolvedRuns } from "./employee-contract";
+import {
+  scheduleRule,
+  scheduleHash,
+  saveSchedule,
+  scheduleConfirmation,
+} from "./employee-calendar";
 import {
   searchSources,
   searchProject,
@@ -49,6 +55,7 @@ import {
   type SearchHit,
   type SourceRef,
 } from "./employee-search";
+import { activityWindow, runIndex, type RunMessage } from "./employee-activity";
 import { messageWindow, runWindow } from "./employee-inbox-window";
 import { inboxHead, type InboxView } from "./employee-inbox-cursor";
 import { EmployeeModelCatalog } from "./employee-model-catalog";
@@ -71,7 +78,12 @@ import { employeeTools } from "./employee-tools";
 import { checkedMedia } from "./employee-output";
 import { sessionTarget } from "./employee-session-policy";
 import { designTarget } from "./employee-design-review";
-import { activeState } from "./employee-chat";
+import {
+  activeState,
+  nextRetry,
+  cancellationText,
+  type Language,
+} from "./employee-chat";
 import { prepareAvatar } from "./employee-avatar";
 import { browserConfig, browserTarget } from "./employee-browser";
 import { listMemories, saveMemory, forgetMemory } from "./employee-memory";
@@ -91,7 +103,8 @@ import {
   prepareAttachments,
 } from "./employee-attachments";
 
-const messageView = (m: EmployeeMessage) => ({
+const messageView = (m: EmployeeMessage, runId: string | null) => ({
+  runId,
   id: m.id,
   topicId: m.topicId,
   sequence: m.sequence,
@@ -123,10 +136,15 @@ export class EmployeesService {
     tx: Tx,
     e: ProjectEmployee,
     grants: Set<string>,
-    runs: (EmployeeRun & { work: EmployeeWork[] })[],
+    runs: (EmployeeRun & { work: EmployeeWork[]; message: RunMessage })[],
     resolve: (refs: SourceRef[]) => SearchHit[],
   ) {
     const now = new Date();
+    const activity = await activityWindow(
+      tx,
+      runs.map((r) => r.id),
+      grants.has("sessions.manage"),
+    );
     const reviews = await tx.employeeActionReview.findMany({
       where: { workId: { in: runs.flatMap((r) => r.work.map((w) => w.id)) } },
       orderBy: { createdAt: "asc" },
@@ -157,6 +175,8 @@ export class EmployeesService {
                   : null;
               const readable =
                 refs.length === sources.length &&
+                (w.kind !== "task_check" ||
+                  e.capabilities.includes("search")) &&
                 !(w.kind === "session" && w.artifactId && !session);
               const interactions =
                 session && grants.has("sessions.manage")
@@ -211,7 +231,11 @@ export class EmployeesService {
                 state: readable ? state : "stale",
                 fence: w.fence,
                 dependencies: w.dependencies,
-                model: w.model,
+                createdAt: w.createdAt,
+                updatedAt: w.updatedAt,
+                inputTokens: readable ? w.inputTokens : null,
+                outputTokens: readable ? w.outputTokens : null,
+                model: readable ? w.model : null,
                 result: readable ? w.result : "SOURCE_CHANGED",
                 question:
                   readable && w.kind === "question"
@@ -227,9 +251,7 @@ export class EmployeesService {
                     : null,
                 attempts: w.attempts,
                 retryAt:
-                  readable && state === "queued" && w.result && w.dueAt > now
-                    ? w.dueAt
-                    : null,
+                  readable && state === "queued" ? nextRetry(w, now) : null,
                 target: readable && w.kind === "session" ? w.target : null,
                 destination:
                   readable &&
@@ -268,8 +290,8 @@ export class EmployeesService {
                 href,
                 digest: readable ? w.digest : null,
                 sources: readable ? sources : [],
-                decision: w.decision,
-                reviewedAt: w.reviewedAt,
+                decision: readable ? w.decision : null,
+                reviewedAt: readable ? w.reviewedAt : null,
                 reviews: readable
                   ? reviews.filter((v) => v.workId === w.id)
                   : [],
@@ -290,6 +312,11 @@ export class EmployeesService {
                   : r.status;
         return {
           id: r.id,
+          ...activity(
+            r,
+            items,
+            r.work.find((w) => w.kind === "route" && w.state === "done")?.id,
+          ),
           lane: r.lane,
           updatedAt: r.updatedAt,
           refreshAt:
@@ -347,6 +374,8 @@ export class EmployeesService {
           browser: !!browserConfig(),
           separateChat: true,
           semanticRouting: true,
+          taskWatches: true,
+          runIndex: true,
           autoReview: true,
           avatars: true,
           memory: true,
@@ -377,34 +406,44 @@ export class EmployeesService {
           : null;
         if (anchor && !found) throw unavailable();
         const topic = { topic: { employeeId: e.id } };
-        const [{ messages, messageIds }, { runs, runIds }, schedules] =
-          await Promise.all([
-            readMessages
-              ? messageWindow(tx, e.id, found, delta?.messageIds)
-              : { messages: [], messageIds: [] },
-            readRuns
-              ? runWindow(tx, e.id, found, delta?.runIds)
-              : { runs: [], runIds: [] },
-            !readSchedules
-              ? []
-              : tx.employeeSchedule.findMany({
-                  where: { employeeId: e.id, enabled: true },
-                  orderBy: { nextAt: "asc" },
-                  select: {
-                    id: true,
-                    brief: true,
-                    nextAt: true,
-                    intervalMinutes: true,
-                    localTime: true,
-                    weekdays: true,
-                    until: true,
-                    remaining: true,
-                    lastAt: true,
-                    lastRunId: true,
-                    timezone: true,
-                  },
-                }),
-          ]);
+        const [
+          { messages, messageIds },
+          { runs, runIds, openWorkCount },
+          schedules,
+        ] = await Promise.all([
+          readMessages
+            ? messageWindow(tx, e.id, found, delta?.messageIds)
+            : { messages: [], messageIds: [] },
+          readRuns
+            ? runWindow(tx, e.id, found, delta?.runIds)
+            : { runs: [], runIds: [], openWorkCount: undefined },
+          !readSchedules
+            ? []
+            : tx.employeeSchedule.findMany({
+                where: { employeeId: e.id, enabled: true },
+                orderBy: { nextAt: "asc" },
+                select: {
+                  id: true,
+                  brief: true,
+                  nextAt: true,
+                  intervalMinutes: true,
+                  localTime: true,
+                  weekdays: true,
+                  until: true,
+                  remaining: true,
+                  lastAt: true,
+                  lastRunId: true,
+                  watch: true,
+                  checkedAt: true,
+                  quietChecks: true,
+                  failedAt: true,
+                  retryAt: true,
+                  failureCount: true,
+                  matchCount: true,
+                  timezone: true,
+                },
+              }),
+        ]);
         const results = new Map<
           string,
           Pick<
@@ -448,7 +487,56 @@ export class EmployeesService {
           ...results.values(),
           { sourceRefs: files.filter((f) => f.libraryRevisionId).map(fileRef) },
         ]);
+        // Resolve reply links even when their run has left the live work window.
+        // Never trust a request-key prefix or accept a foreign message id.
+        const replyIds = messages.flatMap((m) =>
+          m.role === "employee" && m.replyToId ? [m.replyToId] : [],
+        );
+        const lastIds = schedules.flatMap((s) =>
+          s.lastRunId ? [s.lastRunId] : [],
+        );
+        const links =
+          replyIds.length || lastIds.length
+            ? await tx.employeeRun.findMany({
+                where: {
+                  ...topic,
+                  OR: [
+                    {
+                      messageId: { in: replyIds },
+                      OR: [
+                        { lane: "work" },
+                        { work: { some: { kind: "task_check" } } },
+                      ],
+                    },
+                    { id: { in: lastIds } },
+                  ],
+                },
+                select: {
+                  messageId: true,
+                  id: true,
+                  status: true,
+                  createdAt: true,
+                },
+              })
+            : [];
+        const reports = new Map(links.map((l) => [l.id, l]));
+        const replies = new Map(links.map((l) => [l.messageId, l.id]));
+        const projectedSchedules = schedules.map((s) => {
+          const last = s.lastRunId ? reports.get(s.lastRunId) : undefined;
+          return {
+            ...s,
+            lastMessageId: last?.messageId ?? null,
+            lastStartedAt: last?.createdAt ?? null,
+            previousOpen: !!last && !resolvedRuns.includes(last.status),
+          };
+        });
         const projectedMessages = messages.map((m) => {
+          const message = messageView(
+            m,
+            m.role === "employee" && m.replyToId
+              ? (replies.get(m.replyToId) ?? null)
+              : null,
+          );
           const attachments = files
             .filter(
               (f) =>
@@ -465,12 +553,15 @@ export class EmployeesService {
                   "/download"
                 : attachmentPath(p, f.id),
             }));
-          if (!m.resultWorkId)
-            return { ...messageView(m), attachments, sources: [] };
+          if (!m.resultWorkId) return { ...message, attachments, sources: [] };
           const work = results.get(m.resultWorkId);
-          if (!work)
+          if (
+            !work ||
+            (work.kind === "task_check" && !e.capabilities.includes("search"))
+          )
             return {
-              ...messageView(m),
+              ...message,
+              kind: "source_unavailable",
               text: "Source unavailable",
               attachments: [],
               sources: [],
@@ -480,7 +571,11 @@ export class EmployeesService {
             (a, b) => b.at.localeCompare(a.at) || a.id.localeCompare(b.id),
           );
           return {
-            ...messageView(m),
+            ...message,
+            kind:
+              refs.length === sources.length
+                ? message.kind
+                : "source_unavailable",
             attachments: refs.length === sources.length ? attachments : [],
             text:
               refs.length === sources.length
@@ -509,8 +604,10 @@ export class EmployeesService {
                   messageIds,
                 }
               : {}),
-            ...(delta.runs ? { runs: projectedRuns, runIds } : {}),
-            ...(delta.schedules ? { schedules } : {}),
+            ...(delta.runs
+              ? { runs: projectedRuns, runIds, openWorkCount }
+              : {}),
+            ...(delta.schedules ? { schedules: projectedSchedules } : {}),
           };
         return {
           cursor,
@@ -518,7 +615,8 @@ export class EmployeesService {
           runtime,
           messages: projectedMessages,
           runs: projectedRuns,
-          schedules,
+          openWorkCount,
+          schedules: projectedSchedules,
         };
       },
       { isolationLevel: "RepeatableRead", timeout: 14000 },
@@ -626,6 +724,15 @@ export class EmployeesService {
         await tx.employeePortrait.deleteMany({ where: { employeeId: e.id } });
       }
       if (old) {
+        if (
+          old.capabilities.includes("search") &&
+          !e.capabilities.includes("search")
+        ) {
+          await tx.employeeSchedule.updateMany({
+            where: { employeeId: e.id, enabled: true, watch: { not: null } },
+            data: { enabled: false },
+          });
+        }
         const changed =
           old.mandate !== e.mandate ||
           old.capabilities.join() !== e.capabilities.join();
@@ -814,6 +921,15 @@ export class EmployeesService {
       return { id, removed: true };
     });
   }
+  runs(actor: Scope, p: string, query: EmployeeRunIndexDto) {
+    return this.db.$transaction(
+      async (tx) => {
+        const { employee } = await ownedEmployee(tx, actor, p);
+        return runIndex(tx, employee.id, query);
+      },
+      { isolationLevel: "RepeatableRead" },
+    );
+  }
   memories(actor: Scope, p: string, q?: string, after?: string) {
     return this.db.$transaction(async (tx) => {
       const { employee } = await ownedEmployee(tx, actor, p);
@@ -882,7 +998,13 @@ export class EmployeesService {
         )
           throw new ConflictException("Schedule proposal changed");
         await saveSchedule(tx, e, s.id, normalized, first);
-        await notice(tx, e, s.run, "scheduled", "Scheduled · " + first);
+        await notice(
+          tx,
+          e,
+          s.run,
+          "scheduled",
+          scheduleConfirmation(normalized, first),
+        );
       }
       if (
         dto.decision === "approve" &&
@@ -1037,6 +1159,7 @@ export class EmployeesService {
       const { employee: e } = await ownedEmployee(tx, actor, p, true);
       const run = await tx.employeeRun.findFirst({
         where: { id, topic: { employeeId: e.id } },
+        include: { message: { select: { language: true } } },
       });
       if (!run) throw unavailable();
       if (run.revision !== dto.expectedRevision)
@@ -1052,7 +1175,7 @@ export class EmployeesService {
           e,
           run,
           "cancel",
-          "Cancelled pending work. Previously accepted effects remain in work details.",
+          cancellationText(status, run.message.language as Language),
         );
         return { id, status };
       }

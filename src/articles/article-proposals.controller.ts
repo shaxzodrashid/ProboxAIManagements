@@ -73,7 +73,7 @@ export class ArticleProposalsController {
     summary:
       "Stage one immutable private contribution and reserve FIFO order; does not submit to reviewers",
     description:
-      "Exact private source and published version/forest base required. Only selected text and explicitly supplied published placement/order are captured. Creator/owner-only access to unpublished identities. Separate contributions remain private to their author and current project owner. No automatic merge, voter selection, reviewer disclosure, dispatch or publication; dispatchAvailable is false. Reviewer visibility must later freeze the combined snapshot atomically with selection; conflict authority is unresolved. No automatic retries.",
+      "Exact private source and published version/forest base required. Only selected text and explicitly supplied published placement/order are captured. Creator/owner-only access to unpublished identities. Separate contributions remain private to their author and current project owner. No automatic merge, voter selection, reviewer disclosure, dispatch or publication; dispatchAvailable is false. The owner freezes submitted contributions when selecting reviewers. No automatic retries.",
   })
   stage(
     @CurrentUser() actor: AuthenticatedUser,
@@ -83,6 +83,32 @@ export class ArticleProposalsController {
     @Query() _query: ArticleFoundationEmptyQueryDto,
   ) {
     return this.proposals.stage(actor, projectId.toLowerCase(), revision, dto);
+  }
+  @Post("article-submissions")
+  @Header("Cache-Control", "no-store")
+  @RequirePermissions("articles.edit")
+  @ApiRevision("own private draft space")
+  @ApiOperationErrors()
+  @ApiCreatedResponse({ type: ArticleCandidateDetailDto })
+  @ApiOperation({
+    summary:
+      "Submit one saved draft and its explicit publication placement for owner review",
+    description:
+      "Source and document IDs must match. A new document additionally requires articles.create. Reservation, immutable comparison and queue admission commit together. This does not select reviewers or publish. On a lost response, read the candidate by the supplied submission ID.",
+  })
+  submitDraft(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Param("projectId", new ParseUUIDPipe({ version: "4" })) projectId: string,
+    @ExpectedRevision() revision: number,
+    @Body() dto: StageArticleProposalDto,
+    @Query() _query: ArticleFoundationEmptyQueryDto,
+  ) {
+    return this.proposals.submitDraft(
+      actor,
+      projectId.toLowerCase(),
+      revision,
+      dto,
+    );
   }
   @Get("article-proposal-candidates")
   @Header("Cache-Control", "no-store")
@@ -111,7 +137,7 @@ export class ArticleProposalsController {
     summary:
       "Read your own or the project owner's exact immutable before/after contribution",
     description:
-      "Backend comparison data only; no change UI, merge, dispatch, votes, published-version write or version restore is implemented.",
+      "Returns the exact comparison. Reading a proposal never votes, publishes or restores content.",
   })
   read(
     @CurrentUser() actor: AuthenticatedUser,

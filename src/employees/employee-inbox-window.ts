@@ -1,6 +1,7 @@
 import type { EmployeeMessage } from "@prisma/client";
 import { type Tx } from "./employee-access";
-import { stoppedRuns } from "./employee-runs";
+import { runMessage } from "./employee-activity";
+import { resolvedRuns } from "./employee-contract";
 
 type Anchor = Pick<
   EmployeeMessage,
@@ -87,13 +88,50 @@ export async function runWindow(
       orderBy,
       take,
     });
-  const window = (
-    await Promise.all([
-      list("work", { notIn: stoppedRuns }, 40),
-      list("chat", { notIn: stoppedRuns }, 10),
-      list("work", { in: stoppedRuns }, 10),
-    ])
-  ).flat();
+  const limit = 40;
+  const [work, chat, history] = await Promise.all([
+    list("work", { notIn: resolvedRuns }, limit + 1),
+    list("chat", { notIn: resolvedRuns }, 10),
+    list("work", { in: resolvedRuns }, 10),
+  ]);
+  let openWorkCount = work.length;
+  let selected = work;
+  if (openWorkCount > limit) {
+    // New intake must never crowd an older approval out of the live queue.
+    // Spend the extra queries only when this owner's active window is full.
+    const open = { ...where, lane: "work", status: { notIn: resolvedRuns } };
+    openWorkCount = await tx.employeeRun.count({ where: open });
+    const urgent = await tx.employeeRun.findMany({
+      where: {
+        ...open,
+        OR: [
+          { status: { in: ["waiting", "needs_verification"] } },
+          {
+            work: {
+              some: {
+                OR: [
+                  { state: "review" },
+                  {
+                    interactions: {
+                      some: {
+                        state: { in: ["pending", "needs_verification"] },
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        ],
+      },
+      select,
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      take: limit,
+    });
+    const seen = new Set(urgent.map((r) => r.id));
+    selected = [...urgent, ...work.filter((r) => !seen.has(r.id))];
+  }
+  const window = [...selected.slice(0, limit), ...chat, ...history];
   if (anchor && !window.some((r) => r.messageId === anchor.id)) {
     const anchored = await tx.employeeRun.findFirst({
       where: {
@@ -113,9 +151,12 @@ export async function runWindow(
   const runs = ids.length
     ? await tx.employeeRun.findMany({
         where: { ...where, id: { in: ids } },
-        include: { work: { orderBy: [{ createdAt: "asc" }, { key: "asc" }] } },
+        include: {
+          message: { select: runMessage },
+          work: { orderBy: [{ createdAt: "asc" }, { key: "asc" }] },
+        },
       })
     : [];
   runs.sort((a, b) => runIds.indexOf(a.id) - runIds.indexOf(b.id));
-  return { runs, runIds };
+  return { runs, runIds, openWorkCount };
 }

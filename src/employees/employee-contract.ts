@@ -11,6 +11,7 @@ import {
 } from "./employee-documents";
 import { questionTarget, type QuestionTarget } from "./employee-questions";
 import { scheduleRule, type ScheduleRule } from "./employee-calendar";
+import { taskCheckTarget, type TaskFilter } from "./employee-task-check";
 
 export const capabilities = [
   "search",
@@ -23,7 +24,12 @@ export const capabilities = [
 ] as const;
 export type Capability = (typeof capabilities)[number];
 export type StepKind =
-  Capability | "question" | "document" | "read_file" | "schedule";
+  | Capability
+  | "question"
+  | "document"
+  | "read_file"
+  | "schedule"
+  | "task_check";
 export function delegatedStep(kind: string, grants: string[]) {
   return (
     [
@@ -34,7 +40,14 @@ export function delegatedStep(kind: string, grants: string[]) {
       "route",
       "read_file",
       "schedule",
-    ].includes(kind) || grants.includes(kind === "document" ? "analysis" : kind)
+    ].includes(kind) ||
+    grants.includes(
+      kind === "document"
+        ? "analysis"
+        : kind === "task_check"
+          ? "search"
+          : kind,
+    )
   );
 }
 export interface PlanStep {
@@ -49,6 +62,7 @@ export interface PlanStep {
     | BrowserTarget
     | QuestionTarget
     | DocumentTarget
+    | { filter: TaskFilter }
     | ScheduleRule
     | ReadTarget;
 }
@@ -99,6 +113,7 @@ export function validatePlan(value: unknown): Plan {
         "document",
         "read_file",
         "schedule",
+        "task_check",
         "question",
       ].includes(s.kind) &&
         s.target !== undefined) ||
@@ -113,6 +128,7 @@ export function validatePlan(value: unknown): Plan {
         "document",
         "read_file",
         "schedule",
+        "task_check",
       ].includes(s.kind) ||
       !plain(s.title, 160) ||
       !plain(s.instruction, 6000) ||
@@ -140,6 +156,7 @@ export function validatePlan(value: unknown): Plan {
       ...(s.kind === "document" ? { target: documentTarget(s.target) } : {}),
       ...(s.kind === "read_file" ? { target: readTarget(s.target) } : {}),
       ...(s.kind === "schedule" ? { target: scheduleRule(s.target) } : {}),
+      ...(s.kind === "task_check" ? { target: taskCheckTarget(s.target) } : {}),
       ...(s.kind === "question" && s.target !== undefined
         ? { target: questionTarget(s.target) }
         : {}),
@@ -148,12 +165,18 @@ export function validatePlan(value: unknown): Plan {
   if (
     p.resume === true &&
     steps.some(
-      (s) => !["question", "search", "browser", "read_file"].includes(s.kind),
+      (s) =>
+        !["question", "search", "browser", "read_file", "task_check"].includes(
+          s.kind,
+        ),
     )
   )
     throw invalid();
   return { steps, ...(p.resume === true ? { resume: true as const } : {}) };
 }
+// A stop in progress or an uncertain result still needs attention.
+export const resolvedRuns = ["completed", "cancelled", "superseded"];
+
 export function topicWindowMs() {
   const n = Number(process.env.PROBOXAI_EMPLOYEE_TOPIC_MINUTES ?? 60);
   return (Number.isInteger(n) && n >= 1 && n <= 1440 ? n : 60) * 60000;

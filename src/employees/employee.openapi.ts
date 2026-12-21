@@ -2,6 +2,7 @@ import {
   PERMISSION_MODES,
   SANDBOX_MODES,
 } from "../sessions/session-permissions";
+import { taskFilters } from "./employee-task-check";
 import type { SchemaObject } from "@nestjs/swagger/dist/interfaces/open-api-spec.interface";
 const string: SchemaObject = { type: "string" },
   integer: SchemaObject = { type: "integer" },
@@ -31,6 +32,7 @@ const source = object(
   ["id", "type", "title", "excerpt", "at", "href", "version"],
 );
 const message = object({
+  runId: nullable(id),
   id,
   topicId: id,
   sequence: integer,
@@ -101,6 +103,7 @@ const target = object(
   },
   ["taskId", "inputRevisionIds"],
 );
+const watch: SchemaObject = { type: "string", enum: [...taskFilters] };
 const work = object({
   id,
   key: string,
@@ -109,6 +112,10 @@ const work = object({
   state: string,
   fence: integer,
   dependencies: array(string),
+  createdAt: date,
+  updatedAt: date,
+  inputTokens: nullable(integer),
+  outputTokens: nullable(integer),
   model: nullable(string),
   result: nullable(string),
   question: nullable(question),
@@ -117,6 +124,8 @@ const work = object({
       rule: object(
         {
           brief: string,
+          watch,
+          language: { type: "string", enum: ["en", "uz", "ru"] },
           timezone: string,
           nextAt: date,
           weekdays: array(integer),
@@ -155,9 +164,46 @@ const work = object({
     }),
   ),
 });
+const origin: SchemaObject = {
+  type: "string",
+  enum: ["owner", "revision", "conversation", "schedule"],
+};
+export const runIndexResponse = object({
+  items: array(
+    object({
+      id,
+      messageId: id,
+      brief: string,
+      createdAt: date,
+      origin,
+      revision: integer,
+    }),
+  ),
+  nextBefore: nullable(id),
+});
 const run = object({
   id,
   lane: string,
+  brief: string,
+  origin,
+  scheduleId: nullable(id),
+  scheduledFor: nullable(date),
+  timezone: string,
+  policyRevision: integer,
+  createdAt: date,
+  activityTruncated: bool,
+  activity: array(
+    object({
+      id: string,
+      workId: nullable(id),
+      event: string,
+      at: date,
+      reason: nullable(string),
+      retryAt: nullable(date),
+      attempt: nullable(integer),
+      model: nullable(string),
+    }),
+  ),
   updatedAt: date,
   refreshAt: nullable(integer),
   topicId: id,
@@ -180,6 +226,16 @@ const schedule = object({
   until: nullable(date),
   lastAt: nullable(date),
   lastRunId: nullable(id),
+  lastMessageId: nullable(id),
+  lastStartedAt: nullable(date),
+  watch: nullable(watch),
+  checkedAt: nullable(date),
+  matchCount: nullable(integer),
+  quietChecks: integer,
+  failedAt: nullable(date),
+  retryAt: nullable(date),
+  failureCount: integer,
+  previousOpen: bool,
   timezone: string,
 });
 const runtime = object({
@@ -187,6 +243,8 @@ const runtime = object({
   sessions: bool,
   imageSessions: bool,
   alwaysOn: bool,
+  taskWatches: bool,
+  runIndex: bool,
   browser: bool,
   separateChat: bool,
   semanticRouting: bool,
@@ -220,6 +278,7 @@ export const inboxResponse = object(
     runtime,
     messages: array(message),
     runs: array(run),
+    openWorkCount: integer,
     schedules: array(schedule),
   },
   ["cursor", "version", "employee", "runtime", "messages", "runs", "schedules"],
@@ -237,6 +296,7 @@ export const conditionalInboxResponse: SchemaObject = {
         messages: array(message),
         messageIds: array(id),
         runs: array(run),
+        openWorkCount: integer,
         runIds: array(id),
         schedules: array(schedule),
       },

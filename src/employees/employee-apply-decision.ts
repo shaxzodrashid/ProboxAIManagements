@@ -1,7 +1,12 @@
 import type { ProjectEmployee } from "@prisma/client";
 import type { Tx } from "./employee-access";
 import { historyText } from "../sessions/session-history";
-import { activityText, recentCompletions, workProgress } from "./employee-chat";
+import {
+  activityText,
+  cancellationText,
+  recentCompletions,
+  workProgress,
+} from "./employee-chat";
 import { sourceRefs, searchSources, refsJson } from "./employee-search";
 import { checkedDecision, type Decision } from "./employee-routing";
 import {
@@ -15,6 +20,7 @@ import {
 } from "./employee-conversation";
 import {
   cancelPending,
+  deliverTaskCheck,
   notice,
   queueBrief,
   refreshRun,
@@ -23,6 +29,7 @@ import {
 import { authorizedAssignment, sessionTarget } from "./employee-session-policy";
 import { replyAnswer, displayQuestion } from "./employee-questions";
 import { scheduleList } from "./employee-calendar";
+import { checkTasks } from "./employee-task-check";
 
 type Result = {
   value: Decision;
@@ -117,7 +124,13 @@ export async function applyDecision(
       "clarify",
       options.length > 1
         ? [prompt, ...choices].join("\n")
-        : clarifications[d.language],
+        : options.length || context.anchor || context.missingAnchor
+          ? clarifications[d.language]
+          : {
+              en: "What would you like me to do? If you mean an earlier request, reply to that message so I can pick it up.",
+              uz: "Nima qilishimni xohlaysiz? Avvalgi so‘rovni nazarda tutgan bo‘lsangiz, o‘sha xabarga javob yozing.",
+              ru: "Что мне нужно сделать? Если речь о прошлом поручении, ответьте на то сообщение.",
+            }[d.language],
     );
     await refreshRun(tx, e, s.run);
   }
@@ -267,9 +280,14 @@ export async function applyDecision(
         role: "employee",
         sequence: { lt: message.sequence },
       },
-      select: { resultWork: { select: { sourceRefs: true } } },
+      select: { resultWork: { select: { kind: true, sourceRefs: true } } },
     });
-    if (!source) return clarify();
+    if (
+      !source ||
+      (source.resultWork?.kind === "task_check" &&
+        !e.capabilities.includes("search"))
+    )
+      return clarify();
     const evidence = sourceRefs(source.resultWork?.sourceRefs);
     if (
       evidence.length &&
@@ -283,15 +301,20 @@ export async function applyDecision(
     related?.topicId ??
     context.anchor?.topicId ??
     inferred?.topicId ??
-    (["chat", "status", "recap"].includes(d.action)
+    (["chat", "lookup", "status", "recap"].includes(d.action)
       ? context.chatTopic
       : undefined) ??
     s.run.topicId;
-  if (topicId !== s.run.topicId || (related && !message.replyToId)) {
+  if (
+    topicId !== s.run.topicId ||
+    (related && !message.replyToId) ||
+    message.language !== d.language
+  ) {
     await tx.employeeMessage.update({
       where: { id: message.id },
       data: {
         topicId,
+        language: d.language,
         ...(inferred ? { replyToId: inferred.id } : {}),
         ...(!message.replyToId && related
           ? { replyToId: related.messageId }
@@ -356,6 +379,36 @@ export async function applyDecision(
     }
     case "chat":
     case "lookup": {
+      if (
+        d.action === "lookup" &&
+        d.taskCheck &&
+        !context.input.attachmentCount
+      ) {
+        if (!e.capabilities.includes("search")) {
+          await notice(
+            tx,
+            e,
+            run,
+            "reply",
+            {
+              en: "I can’t check the board until you enable project search in the agent settings.",
+              ru: "Чтобы я мог проверить доску, включите поиск по проекту в настройках агента.",
+              uz: "Doskani tekshirishim uchun agent sozlamalarida loyiha bo‘yicha qidiruvni yoqing.",
+            }[d.language],
+          );
+          break;
+        }
+        const report = await checkTasks(
+          tx,
+          e,
+          d.taskCheck,
+          d.language,
+          message.timezone,
+          new Date(),
+        );
+        await deliverTaskCheck(tx, e, run, d.taskCheck, report);
+        return;
+      }
       // A shortcut is for standalone small talk. A status follow-up needs
       // the actual previous turn, and a greeting must not name the owner after us.
       const reply = d.reply && chatGreeting(historyText(d.reply), e.name);
@@ -394,19 +447,7 @@ export async function applyDecision(
     }
     case "cancel": {
       const status = await cancelPending(tx, prior!.id);
-      const copy =
-        status === "stopping"
-          ? {
-              en: "I’ve requested a stop. I’m waiting for the running Session to exit.",
-              uz: "Ishni to‘xtatish so‘rovini yubordim. Seans yakunlanishini kutyapman.",
-              ru: "Запросил остановку. Жду завершения сеанса.",
-            }
-          : {
-              en: "I cancelled pending work on that assignment. Completed changes remain in place.",
-              uz: "Shu topshiriqning qolgan ishlarini bekor qildim. Oldingi natijalar saqlandi.",
-              ru: "Отменил оставшуюся работу по этому заданию. Готовые результаты сохранены.",
-            };
-      await notice(tx, e, run, "cancel", copy[d.language]);
+      await notice(tx, e, run, "cancel", cancellationText(status, d.language));
       break;
     }
     case "answer": {

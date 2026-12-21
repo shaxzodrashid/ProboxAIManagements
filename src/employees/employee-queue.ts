@@ -4,9 +4,18 @@ import { lockWorkspace } from "../prisma/workspace-lock";
 import { employeeAccess, ownerOf } from "./employee-access";
 import { EmployeeWakeup } from "./employee-wakeup";
 import { admit } from "./employee-runs";
+import { sourceRefs } from "./employee-search";
 import { nextOccurrence } from "./employee-calendar";
+import { checkTasks, taskFilter } from "./employee-task-check";
+import type { Language } from "./employee-chat";
 
 export type Claim = { id: string; fence: number; workspaceId: string };
+type DueSchedule = {
+  id: string;
+  workspaceId: string;
+  nextAt: Date;
+  failureCount: number;
+};
 type Slot = "route" | "chat" | "work";
 const logger = new Logger("EmployeeQueue");
 
@@ -144,12 +153,11 @@ export class EmployeeQueue {
   }
   private async wakeSchedules() {
     // Coalesce missed occurrences, never duplicate the same schedule's live run.
-    const candidates = await this.db.$queryRaw<
-      { id: string; workspaceId: string; nextAt: Date }[]
-    >`
-      SELECT s.id,e."workspaceId",s."nextAt"
+    const candidates = await this.db.$queryRaw<DueSchedule[]>`
+      SELECT s.id,e."workspaceId",s."nextAt",s."failureCount"
       FROM "EmployeeSchedule" s JOIN "ProjectEmployee" e ON e.id=s."employeeId"
       WHERE s.enabled AND NOT e.paused AND s."nextAt" <= statement_timestamp()
+        AND (s."retryAt" IS NULL OR s."retryAt" <= statement_timestamp())
         AND NOT EXISTS (
           SELECT 1 FROM "EmployeeMessage" m JOIN "EmployeeRun" r ON r."messageId"=m.id
           WHERE m.role='schedule' AND split_part(m."requestKey",':',3)=s.id
@@ -160,16 +168,39 @@ export class EmployeeQueue {
     // workspace cannot starve already due work in another.
     for (const candidate of candidates) {
       if (this.closing) return;
-      await this.admitSchedule(candidate).catch(() =>
-        logger.warn("Employee schedule will be checked again"),
-      );
+      try {
+        await this.admitSchedule(candidate);
+      } catch {
+        // The receipt and baseline rolled back together. Keep the original
+        // occurrence key, and compete only for this failed generation.
+        const failedAt = new Date();
+        const delay = Math.min(
+          900000,
+          30000 * 2 ** Math.min(candidate.failureCount, 5),
+        );
+        await this.db.employeeSchedule
+          .updateMany({
+            where: {
+              id: candidate.id,
+              enabled: true,
+              nextAt: candidate.nextAt,
+              failureCount: candidate.failureCount,
+              employee: { workspaceId: candidate.workspaceId, paused: false },
+            },
+            data: {
+              failedAt,
+              retryAt: new Date(+failedAt + delay),
+              failureCount: { increment: 1 },
+            },
+          })
+          .catch(() =>
+            logger.warn("Employee schedule retry could not be recorded"),
+          );
+        logger.warn("Employee schedule will be checked again");
+      }
     }
   }
-  private async admitSchedule(candidate: {
-    id: string;
-    workspaceId: string;
-    nextAt: Date;
-  }) {
+  private async admitSchedule(candidate: DueSchedule) {
     await this.db.$transaction(async (tx) => {
       await lockWorkspace(tx, candidate.workspaceId);
       const s = await tx.employeeSchedule.findUnique({
@@ -181,6 +212,8 @@ export class EmployeeQueue {
         !s ||
         !s.enabled ||
         s.employee.paused ||
+        s.failureCount !== candidate.failureCount ||
+        (s.retryAt && s.retryAt.getTime() > now) ||
         s.nextAt.getTime() > now ||
         s.nextAt.getTime() !== candidate.nextAt.getTime()
       )
@@ -200,26 +233,74 @@ export class EmployeeQueue {
         });
         return;
       }
-      if ((s.until && s.until.getTime() < now) || s.remaining === 0) {
+      if (
+        (s.until && s.until.getTime() < now) ||
+        s.remaining === 0 ||
+        (s.watch && !s.employee.capabilities.includes("search"))
+      ) {
         await tx.employeeSchedule.update({
           where: { id: s.id },
           data: { enabled: false },
         });
         return;
       }
-      const receipt = await admit(
-        tx,
-        s.employee,
-        { requestId: s.id, text: s.brief, timezone: s.timezone },
-        "schedule",
-        "schedule:" + s.id + ":" + s.nextAt.toISOString(),
-      );
+      // Compare and advance the baseline with the receipt under the same
+      // workspace lock. A failed or racing check cannot swallow an update.
+      const language = s.language as Language;
+      const filter = s.watch ? taskFilter(s.watch) : null;
+      const last =
+        filter && s.lastRunId && s.matchCount !== null
+          ? await tx.employeeWork.findFirst({
+              where: {
+                runId: s.lastRunId,
+                kind: "task_check",
+                key: "_tasks",
+                run: { topic: { employeeId: s.employeeId } },
+              },
+              select: { sourceRefs: true },
+            })
+          : null;
+      const report = filter
+        ? await checkTasks(
+            tx,
+            s.employee,
+            filter,
+            language,
+            s.timezone,
+            new Date(now),
+            last && s.matchCount !== null
+              ? { total: s.matchCount, refs: sourceRefs(last.sourceRefs) }
+              : undefined,
+          )
+        : null;
+      const quiet = report !== null && s.watchDigest === report.digest;
+      const receipt = quiet
+        ? null
+        : await admit(
+            tx,
+            s.employee,
+            { requestId: s.id, text: s.brief, timezone: s.timezone, language },
+            "schedule",
+            "schedule:" + s.id + ":" + s.nextAt.toISOString(),
+            [],
+            filter && report ? { filter, report } : undefined,
+          );
       const nextAt = nextOccurrence(s, new Date(now));
       await tx.employeeSchedule.update({
         where: { id: s.id },
         data: {
-          lastRunId: receipt.runId,
-          lastAt: s.nextAt,
+          failureCount: 0,
+          failedAt: null,
+          retryAt: null,
+          ...(receipt ? { lastRunId: receipt.runId, lastAt: s.nextAt } : {}),
+          ...(report
+            ? {
+                checkedAt: new Date(now),
+                watchDigest: report.digest,
+                matchCount: report.total,
+                quietChecks: quiet ? { increment: 1 } : 0,
+              }
+            : {}),
           remaining: s.remaining === null ? null : s.remaining - 1,
           ...(nextAt ? { nextAt } : { enabled: false }),
         },

@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.12.0",
+      "gitRef": "refs/tags/v0.12.0",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.11.0",
       "gitRef": "refs/tags/v0.11.0",
       "channel": "production",
@@ -373,6 +379,27 @@
     }
   ],
   "features": [
+    {
+      "id": "employee-task-watches",
+      "title": "Read-only board checks and scheduled task reports when matches change",
+      "since": "0.12.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "employee-run-history",
+      "title": "Owner-scoped background run history, schedule filters and activity details",
+      "since": "0.12.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "browser-article-reviews",
+      "title": "Browser submission of saved drafts, reviewer selection, ballots and publication",
+      "since": "0.12.0",
+      "state": "supported",
+      "contract": "Docs/browser-article-reviews.md"
+    },
     {
       "id": "managed-model-input-policies",
       "title": "Configured, supported and effective Session inputs per model",

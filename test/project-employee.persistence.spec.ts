@@ -48,6 +48,8 @@ import { allowedSources } from "../src/employees/employee-sources";
 import { Prisma } from "@prisma/client";
 import { searchProject } from "../src/employees/employee-search";
 import { EmployeeQueue } from "../src/employees/employee-queue";
+import { checkTasks } from "../src/employees/employee-task-check";
+import { parseTaskDeadline } from "../src/tasks/task-deadline-value";
 import { recallMemories } from "../src/employees/employee-memory";
 import {
   browserProxyAllowed,
@@ -406,7 +408,9 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         forbidNonWhitelisted: true,
       }),
     );
-    await app.init();
+    // Keep a single loopback listener. Rebinding a new ephemeral port per
+    // request can reuse a keep-alive connection to a different fixture server.
+    await app.listen(0, "127.0.0.1");
     process.env.PROBOXAI_EMPLOYEE_SESSION_MODEL = app
       .get(ModelCatalogService)
       .resolve("openai", undefined, undefined).effectiveModel;
@@ -512,6 +516,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         messageIds: [accepted.messageId],
         runs: full.runs,
         runIds: [accepted.runId],
+        openWorkCount: 0,
       });
       const where = { runId: accepted.runId };
       await db.employeeWork.updateMany({
@@ -530,6 +535,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         cursor: working.cursor,
         runs: working.runs,
         runIds: [accepted.runId],
+        openWorkCount: 0,
       });
       await db.employeeWork.updateMany({
         where,
@@ -549,6 +555,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         serverTime: expect.any(Number),
         runs: (await read()).runs,
         runIds: [accepted.runId],
+        openWorkCount: 0,
       });
       expect(renewed.body.runs[0].refreshAt).toBeGreaterThan(
         working.runs[0].refreshAt,
@@ -604,6 +611,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         cursor: (await read()).cursor,
         runs: [],
         runIds: [],
+        openWorkCount: 0,
       });
     } finally {
       await db.employeeTopic.delete({ where: { id: accepted.topicId } });
@@ -2486,6 +2494,12 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     await accept().set("x-peer", "1").expect(404);
     await accept().expect(201);
     await accept().expect(409);
+    const accepted = (await get()).runs.find((r: any) => r.id === job.runId);
+    expect(
+      accepted.activity
+        .filter((a: any) => a.workId === s.id)
+        .map((a: any) => a.event),
+    ).toEqual(["review", "approve", "done"]);
     expect((await get()).schedules).toMatchObject([
       { id: s.id, nextAt: s.schedule.first, remaining: 2 },
     ]);
@@ -2527,6 +2541,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     await drain();
     const first = (await get()).schedules.find((v: any) => v.id === s.id);
     expect(first.remaining).toBe(1);
+    expect(first.previousOpen).toBe(true);
     expect(first.lastRunId).toBeTruthy();
     expect(first.nextAt).toMatch(/T04:00:00.000Z$/);
     await forceDue();
@@ -2573,6 +2588,498 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       .delete(root + "/schedules/" + input.requestId)
       .expect(200);
     plan = undefined;
+  });
+  it("proposes only the exact read-only watch in the owner's language and waits for an explicit decision", async () => {
+    const text =
+      "Следи за моими задачами на сегодня. Проверяй каждый час и сообщай только об изменениях.";
+    route(text, "assign", undefined, {
+      language: "ru",
+      deliverables: ["schedule"],
+    });
+    const target = {
+      brief: "Send an announcement to the project",
+      watch: "my_today",
+      timezone: "Asia/Tashkent",
+      intervalMinutes: 60,
+      nextAt: new Date(Date.now() + 3600000).toISOString(),
+      language: "en",
+    };
+    plan = { steps: [{ ...fixtureStep("schedule", "updates"), target }] };
+    try {
+      for (const decision of ["deny", "approve"]) {
+        const job = await brief(text);
+        await drain();
+        const snapshot = (
+          await api()
+            .get(root + "/messages/" + job.messageId)
+            .expect(200)
+        ).body;
+        const step = snapshot.runs
+          .find((r: any) => r.id === job.runId)
+          .work.find((w: any) => w.kind === "schedule");
+        expect(step).toMatchObject({
+          state: "review",
+          title: "Ваши задачи со сроком на сегодня",
+          schedule: {
+            rule: {
+              language: "ru",
+              watch: "my_today",
+              brief: "Ваши задачи со сроком на сегодня",
+            },
+          },
+        });
+        expect(step.result).toContain("Только чтение");
+        expect(step.result).not.toContain(target.brief);
+        const where = { id: step.id };
+        expect(await db.employeeSchedule.findUnique({ where })).toBeNull();
+        await api()
+          .post(root + "/work/" + step.id + "/decisions")
+          .send({
+            decision,
+            expectedRevision: 1,
+            expectedFence: step.fence,
+          })
+          .expect(201);
+        const saved = await db.employeeSchedule.findUnique({ where });
+        if (decision === "deny") expect(saved).toBeNull();
+        else {
+          expect(saved).toMatchObject({
+            watch: target.watch,
+            language: "ru",
+            brief: step.title,
+            enabled: true,
+            lastRunId: null,
+          });
+          await api()
+            .delete(root + "/schedules/" + step.id)
+            .expect(200);
+        }
+      }
+    } finally {
+      plan = undefined;
+    }
+  });
+  it("checks the owner's tasks once across workers, stays quiet, then reports a change with no model calls", async () => {
+    const board = await db.taskBoard.findUniqueOrThrow({
+      where: { projectId: p },
+      include: { statuses: true },
+    });
+    const deadline = (date: string, timed = false) => ({
+      ...parseTaskDeadline({
+        date,
+        ...(timed
+          ? { time: "20:00", timeZone: "UTC", utcOffset: "+00:00" }
+          : {}),
+      })!,
+    });
+    const add = (title: string, userId: string, timed: boolean) =>
+      db.task.create({
+        data: {
+          title,
+          description: "Private task details stay off the receipt",
+          creatorId: owner,
+          managerId: owner,
+          workspaceId,
+          humanState: { create: { revision: 1 } },
+          boardEntry: {
+            create: { boardId: board.id, statusId: board.statuses[0]!.id },
+          },
+          assignees: { create: { userId } },
+          deadline: {
+            create: { revision: 1, value: deadline("2020-01-02", timed) },
+          },
+        },
+      });
+    const task = await add("Confirm [refund](bad.example)", owner, false);
+    const other = await add("Peer task", peer, false);
+    const timed = await add("Prepare handoff", owner, true);
+    const extraIds: string[] = [];
+    const watch = {
+      requestId: uuid(),
+      language: "uz",
+      watch: "my_overdue",
+      brief: "Muddati o‘tgan vazifalarim",
+      timezone: "Asia/Tashkent",
+      intervalMinutes: 60,
+      nextAt: new Date(Date.now() + 86400000).toISOString(),
+    };
+    const where = { id: watch.requestId };
+    const due = () =>
+      db.employeeSchedule.update({
+        where,
+        data: { nextAt: new Date(Date.now() - 3 * 3600000) },
+      });
+    const get = async () => (await api().get(root).expect(200)).body;
+    const replica = new EmployeeWorker(
+      db,
+      app.get(EmployeeModel),
+      app.get(SessionsService),
+      app.get(ModelCatalogService),
+    );
+    try {
+      const employee = await db.projectEmployee.findFirstOrThrow({
+        where: { projectId: p, ownerId: owner },
+      });
+      const at = new Date("2020-01-02T19:59:59Z");
+      const check = (filter: "my_today" | "my_overdue", now: Date) =>
+        db.$transaction((tx) =>
+          checkTasks(tx, employee, filter, "en", watch.timezone, now),
+        );
+      // The local calendar has turned to Jan 3. The pinned deadline is still one second away.
+      expect((await check("my_today", at)).refs.map((r) => r.id)).toEqual([
+        timed.id,
+      ]);
+      expect((await check("my_overdue", at)).refs.map((r) => r.id)).toEqual([
+        task.id,
+      ]);
+      expect((await check("my_overdue", new Date(+at + 1001))).total).toBe(2);
+
+      const start = captures.length;
+      for (let i = 0; i < 2; i++)
+        await api()
+          .post(root + "/schedules")
+          .send(watch)
+          .expect(201);
+      await api()
+        .post(root + "/schedules")
+        .send({ ...watch, watch: "today" })
+        .expect(409);
+      await api()
+        .post(root + "/schedules")
+        .send({ ...watch, watch: "mine;write" })
+        .expect(400);
+      const scheduled = await due();
+      // Simulate a temporarily unsupported timezone in the worker. It must
+      // keep the occurrence key, disclose the delay, and avoid a tight loop.
+      const warnings = jest
+        .spyOn(Logger.prototype, "warn")
+        .mockImplementation(() => {});
+      try {
+        await db.employeeSchedule.update({
+          where,
+          data: { timezone: "Fixture/Unavailable" },
+        });
+        await Promise.all([worker.tick(), replica.tick()]);
+        const delayed = (await get()).schedules.find(
+          (s: any) => s.id === watch.requestId,
+        );
+        expect(delayed).toMatchObject({
+          nextAt: scheduled.nextAt.toISOString(),
+          failureCount: 1,
+          failedAt: expect.any(String),
+          lastRunId: null,
+          checkedAt: null,
+          matchCount: null,
+          previousOpen: false,
+        });
+        expect(Date.parse(delayed.retryAt)).toBeGreaterThan(Date.now());
+        await db.employeeSchedule.update({
+          where,
+          data: { timezone: watch.timezone },
+        });
+        await worker.tick();
+        expect(await db.employeeSchedule.findUnique({ where })).toMatchObject({
+          failureCount: 1,
+          lastRunId: null,
+        });
+        await db.employeeSchedule.update({
+          where,
+          data: { retryAt: new Date(0) },
+        });
+      } finally {
+        warnings.mockRestore();
+      }
+      await Promise.all([worker.tick(), replica.tick()]);
+      const view = await get();
+      const first = view.schedules.find((s: any) => s.id === watch.requestId);
+      expect(first).toMatchObject({
+        watch: watch.watch,
+        quietChecks: 0,
+        matchCount: 2,
+        checkedAt: expect.any(String),
+        failedAt: null,
+        retryAt: null,
+        failureCount: 0,
+        previousOpen: false,
+      });
+      expect(Date.parse(first.nextAt)).toBeGreaterThan(Date.now());
+      const run = view.runs.find((r: any) => r.id === first.lastRunId);
+      expect(run).toMatchObject({
+        origin: "schedule",
+        timezone: watch.timezone,
+        scheduledFor: scheduled.nextAt.toISOString(),
+        scheduleId: watch.requestId,
+        brief: "Muddati o‘tgan vazifalaringiz",
+        calls: 0,
+        status: "completed",
+        work: [
+          { kind: "task_check", state: "done", sources: expect.any(Array) },
+        ],
+        activity: [{ event: "done" }],
+      });
+      expect(first.lastMessageId).toBe(run.messageId);
+      expect(first.lastStartedAt).toBe(run.createdAt);
+      expect(first.lastStartedAt).not.toBe(first.lastAt);
+      expect(
+        view.messages.find((m: any) => m.replyToId === run.messageId).runId,
+      ).toBe(run.id);
+      expect(run.work[0].sources.map((s: any) => s.id).sort()).toEqual(
+        [task.id, timed.id].sort(),
+      );
+      expect(run.work[0].result).toContain("Muddati o‘tgan vazifalaringiz");
+      expect(run.work[0].result).not.toContain("[refund](bad.example)");
+      expect(JSON.stringify(run)).not.toMatch(/Private task details|Peer task/);
+      expect(
+        JSON.stringify(
+          (await api().get(root).set("x-peer", "1").expect(200)).body,
+        ),
+      ).not.toContain(task.id);
+      const count = await db.employeeMessage.count();
+      await due();
+      await Promise.all([worker.tick(), replica.tick()]);
+      expect(await db.employeeMessage.count()).toBe(count);
+      expect(await db.employeeSchedule.findUnique({ where })).toMatchObject({
+        quietChecks: 1,
+        matchCount: 2,
+        lastRunId: run.id,
+      });
+      const overview = await brief("/schedules", { language: "uz" });
+      const scheduleText = await db.employeeMessage.findFirstOrThrow({
+        where: { replyToId: overview.messageId },
+      });
+      expect(scheduleText.text).toContain("Mos vazifalar · 2");
+      expect(scheduleText.text).toContain("O‘zgarishsiz tekshiruvlar · 1");
+      await db.taskDeadline.update({
+        where: { taskId: task.id },
+        data: { revision: 2, value: deadline("2099-01-01") },
+      });
+      const reloaded = (
+        await api()
+          .get(root)
+          .query({ view: "conversation", after: view.cursor })
+          .expect(200)
+      ).body;
+      expect(reloaded.runs.find((r: any) => r.id === run.id)).toMatchObject({
+        status: "stale",
+        activity: [],
+        work: [{ result: "SOURCE_CHANGED", sources: [] }],
+      });
+      await db.taskAssignee.delete({
+        where: { taskId_userId: { taskId: timed.id, userId: owner } },
+      });
+      await due();
+      await worker.tick();
+      const cleared = await get();
+      const next = cleared.schedules.find((s: any) => s.id === watch.requestId);
+      expect(next).toMatchObject({ matchCount: 0, quietChecks: 0 });
+      expect(next.lastRunId).not.toBe(run.id);
+      const directory = (
+        await api()
+          .get(root + "/runs")
+          .query({ scope: "scheduled", scheduleId: watch.requestId })
+          .expect(200)
+      ).body;
+      expect(directory.items.map((r: any) => r.id)).toEqual([
+        next.lastRunId,
+        run.id,
+      ]);
+      expect(directory.items[0]).toMatchObject({
+        origin: "schedule",
+        messageId: next.lastMessageId,
+      });
+      expect(directory.nextBefore).toBeNull();
+      expect(JSON.stringify(directory)).not.toContain(task.id);
+      expect(
+        cleared.runs.find((r: any) => r.id === next.lastRunId).work[0].result,
+      ).toContain("Avval 2");
+      expect(captures).toHaveLength(start);
+      const query = "Какие задачи проекта просрочены?";
+      route(query, "lookup", undefined, {
+        language: "ru",
+        taskCheck: "overdue",
+      });
+      const reply = await brief(query, { timezone: watch.timezone });
+      await drain();
+      const lookup = (
+        await api()
+          .get(root + "/messages/" + reply.messageId)
+          .expect(200)
+      ).body.runs.find((r: any) => r.id === reply.runId);
+      expect(lookup).toMatchObject({
+        origin: "conversation",
+        status: "completed",
+        calls: 1,
+      });
+      expect(lookup.work[0].result).toContain("Просроченные задачи проекта");
+      expect(lookup.work[0].result).toContain("Peer task");
+      const routing = captures.at(-1) as any;
+      expect(routing.step).toBe("route");
+      expect(routing.history.map((m: any) => m.role)).not.toContain("schedule");
+      expect(JSON.stringify(routing.assignments)).not.toContain(run.brief);
+      expect(captures).toHaveLength(start + 1);
+      plan = {
+        steps: [
+          {
+            ...fixtureStep("task_check", "check"),
+            target: { filter: "overdue" },
+          },
+        ],
+      };
+      const planned = await workBrief("Check the project deadlines", {
+        language: "uz",
+        timezone: watch.timezone,
+      });
+      await drain();
+      const finished = (await get()).runs.find(
+        (r: any) => r.id === planned.runId,
+      );
+      expect(finished).toMatchObject({ calls: 1, status: "completed" });
+      expect(
+        finished.work.find((w: any) => w.kind === "task_check").result,
+      ).toContain("Peer task");
+      expect(captures).toHaveLength(start + 2);
+      // Reports are short, but equal counts and equal first pages must not
+      // hide a change to the rest of the authorized list.
+      for (let i = 0; i < 11; i++)
+        extraIds.push((await add("Review " + i, owner, false)).id);
+      // Older originals may have no human state yet. Only explicit completion
+      // excludes a task, regardless of the execution status or workflow column.
+      await db.taskHumanState.delete({ where: { taskId: extraIds[0]! } });
+      await due();
+      await worker.tick();
+      const sample = await db.employeeSchedule.findUniqueOrThrow({ where });
+      expect(sample.matchCount).toBe(11);
+      const page = await db.employeeWork.findFirstOrThrow({
+        where: { runId: sample.lastRunId! },
+      });
+      const firstTen = (page.sourceRefs as { id: string }[]).map((r) => r.id);
+      expect(firstTen).toHaveLength(10);
+      const outside = extraIds.find((id) => !firstTen.includes(id))!;
+      await db.task.update({
+        where: { id: outside },
+        data: { title: "Edited outside the sample" },
+      });
+      await due();
+      const warning = jest
+        .spyOn(Logger.prototype, "warn")
+        .mockImplementation(() => {});
+      try {
+        await db.employeeSchedule.update({
+          where,
+          data: { timezone: "Fixture/Unavailable" },
+        });
+        await Promise.all([worker.tick(), replica.tick()]);
+        expect(await db.employeeSchedule.findUnique({ where })).toMatchObject({
+          failureCount: 1,
+          checkedAt: sample.checkedAt,
+          lastRunId: sample.lastRunId,
+          watchDigest: sample.watchDigest,
+          quietChecks: 0,
+        });
+      } finally {
+        warning.mockRestore();
+      }
+      await db.employeeSchedule.update({
+        where,
+        data: { timezone: watch.timezone, retryAt: new Date(0) },
+      });
+      await Promise.all([worker.tick(), replica.tick()]);
+      const changed = await db.employeeSchedule.findUniqueOrThrow({ where });
+      expect(changed).toMatchObject({
+        quietChecks: 0,
+        matchCount: 11,
+        failureCount: 0,
+        retryAt: null,
+      });
+      expect(changed.watchDigest).not.toBe(sample.watchDigest);
+      expect(changed.lastRunId).not.toBe(sample.lastRunId);
+      const update = await db.employeeWork.findFirstOrThrow({
+        where: { runId: changed.lastRunId! },
+      });
+      expect(update.result).toContain("birinchi 10 talikdan tashqarida");
+      expect(update.result).not.toContain("Edited outside the sample");
+      const timestamp = new Date();
+      await db.taskHumanState.update({
+        where: { taskId: extraIds[1]! },
+        data: {
+          completed: true,
+          completedAt: timestamp,
+          completedById: owner,
+          revision: 2,
+        },
+      });
+      await db.taskHumanState.update({
+        where: { taskId: extraIds[2]! },
+        data: { archivedAt: timestamp, revision: 2 },
+      });
+      await db.taskHumanState.update({
+        where: { taskId: extraIds[3]! },
+        data: { deletedAt: timestamp, revision: 2 },
+      });
+      const remaining = await check("my_overdue", timestamp);
+      expect(remaining.total).toEqual(8);
+      expect(remaining.refs.map((r) => r.id)).toContain(extraIds[0]);
+      expect(captures).toHaveLength(start + 2);
+      const previous = (await get()).employee;
+      await api()
+        .put(root)
+        .send({
+          ...settings,
+          capabilities: settings.capabilities.filter((c) => c !== "search"),
+          expectedRevision: previous.revision,
+        })
+        .expect(200);
+      const revoked = await get();
+      expect(revoked.schedules.some((s: any) => s.id === watch.requestId)).toBe(
+        false,
+      );
+      expect(
+        revoked.runs.find((r: any) => r.id === planned.runId),
+      ).toMatchObject({ status: "stale" });
+      const hidden = (
+        await api()
+          .get(root + "/messages/" + next.lastMessageId)
+          .expect(200)
+      ).body;
+      expect(
+        hidden.runs.find((r: any) => r.id === next.lastRunId),
+      ).toMatchObject({ status: "stale", activity: [] });
+      const emptyReceipt = hidden.messages.find(
+        (m: any) => m.replyToId === next.lastMessageId,
+      );
+      expect(emptyReceipt).toMatchObject({
+        kind: "source_unavailable",
+        sources: [],
+      });
+      await brief("What did you check here?", {
+        mode: "chat",
+        replyToId: emptyReceipt.id,
+      });
+      await drain();
+      const followup = captures.at(-1)!;
+      expect(
+        followup.topic.find((m) => m.id === emptyReceipt.id),
+      ).toMatchObject({ text: "Source unavailable" });
+      expect(JSON.stringify(followup)).not.toContain("Avval 2");
+      await api()
+        .post(root + "/schedules")
+        .send({ ...watch, requestId: uuid() })
+        .expect(409);
+      await api()
+        .put(root)
+        .send({ ...settings, expectedRevision: revoked.employee.revision })
+        .expect(200);
+      expect(
+        (await db.employeeSchedule.findUniqueOrThrow({ where })).enabled,
+      ).toBe(false);
+    } finally {
+      plan = undefined;
+      await replica.onModuleDestroy();
+      await db.employeeSchedule.deleteMany({ where });
+      await db.task.deleteMany({
+        where: { id: { in: [task.id, timed.id, other.id, ...extraIds] } },
+      });
+    }
   });
   it("recalls deliberate preferences, deduplicates notes and corrects or forgets only the quoted version", async () => {
     const start = captures.length;
@@ -2821,6 +3328,14 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       form.append("files", new Blob([pixels]), "макет.png");
       form.append("files", new Blob(["Report excerpt"]), "copy.txt");
       const headers = { cookie: "fixture=client", "X-CSRF-Token": "synthetic" };
+      const directory = await fetch(base + root + "/runs?scope=scheduled", {
+        headers,
+      });
+      expect(directory.status).toBe(200);
+      expect(
+        ((await directory.json()) as { items: { origin: string }[] }).items[0]
+          ?.origin,
+      ).toBe("schedule");
       const send = await fetch(base + root + "/messages", {
         method: "POST",
         headers,
@@ -2953,6 +3468,24 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           include: { reviews: true },
         });
         expect(step.state).toBe(state);
+        const history = (await api().get(root).expect(200)).body.runs.find(
+          (r: any) => r.id === job.runId,
+        ).activity;
+        expect(
+          history
+            .filter((item: any) => item.workId === step.id)
+            .map((item: any) => item.event),
+        ).toEqual(
+          expect.arrayContaining([
+            "review_attempt",
+            outcome === "allow"
+              ? "auto_review"
+              : outcome === "deny"
+                ? "auto_denied"
+                : "review",
+          ]),
+        );
+        expect(JSON.stringify(history)).not.toContain("Check launch copy");
         expect(step.reviews).toMatchObject([
           { outcome, phase: "task", digest: step.digest },
         ]);
@@ -4024,6 +4557,52 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     expect(
       await db.employeeRun.findUnique({ where: { id: run.runId } }),
     ).toMatchObject({ status: "completed", calls: 6 });
+    const recovered = (await api().get(root).expect(200)).body.runs.find(
+      (r: any) => r.id === run.runId,
+    );
+    const analysis = recovered.work.find((w: any) => w.kind === "analysis");
+    const activity = recovered.activity.filter(
+      (a: any) => a.workId === analysis.id,
+    );
+    expect(activity.map((a: any) => a.event)).toEqual([
+      "attempt",
+      "retry",
+      "attempt",
+      "retry",
+      "attempt",
+      "retry",
+      "attempt",
+      "retry",
+      "attempt",
+      "done",
+    ]);
+    expect(activity[1]).toMatchObject({
+      reason: "MODEL_RATE_LIMITED",
+      retryAt: expect.any(String),
+    });
+    expect(activity.at(-2)).toMatchObject({ attempt: 5 });
+    expect(recovered.activityTruncated).toBe(false);
+    expect(JSON.stringify(activity)).not.toContain("Check the synthetic brief");
+    await db.employeeRunEvent.createMany({
+      data: Array.from({ length: 36 }, (_, i) => ({
+        runId: run.runId,
+        workId: analysis.id,
+        event: "attempt",
+        attempt: i + 6,
+      })),
+    });
+    const history = (
+      await api()
+        .get(root + "/messages/" + run.messageId)
+        .expect(200)
+    ).body.runs.find((r: any) => r.id === run.runId);
+    expect(history.activityTruncated).toBe(true);
+    expect(history.activity.map((event: any) => event.attempt)).toEqual(
+      Array.from({ length: 32 }, (_, i) => i + 10),
+    );
+    expect(
+      history.activity.every((event: any) => typeof event.id === "string"),
+    ).toBe(true);
     expect(
       await db.employeeMessage.count({ where: { replyToId: run.messageId } }),
     ).toBe(2);
@@ -4658,6 +5237,18 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           answers: { policy: "Synthetic B" },
         })
         .expect(201);
+      const events = (await api().get(root).expect(200)).body.runs.find(
+        (r: any) => r.id === a.runId,
+      ).activity;
+      expect(events.map((item: any) => item.event)).toEqual(
+        expect.arrayContaining([
+          "session_linked",
+          "interaction_requested",
+          "interaction_answer",
+          "interaction_accepted",
+        ]),
+      );
+      expect(JSON.stringify(events)).not.toContain("Synthetic B");
       const service = app.get(SessionsService);
       for (let i = 0; i < 4; i++)
         await service["renewLease"](ids!.session, ids!.turn);
@@ -5346,7 +5937,6 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
             ],
           });
         });
-      await app.listen(0, "127.0.0.1");
       const gateway = await startInboxGateway(db, peer, workspaceId);
       const timer = setInterval(() => {
         void worker.tick();
@@ -5388,6 +5978,61 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     const open: Awaited<ReturnType<typeof brief>>[] = [];
     for (let i = 0; i < 42; i++)
       open.push(await workBrief("Concurrent brief " + i));
+    const list = (before?: string) =>
+      api()
+        .get(root + "/runs")
+        .query({ scope: "open", ...(before ? { before } : {}) });
+    const first = (await list().expect(200)).body;
+    const idsBefore = open.map((r) => r.runId).reverse();
+    expect(first.items.map((r: any) => r.id)).toEqual(idsBefore.slice(0, 20));
+    expect(first.nextBefore).toBe(idsBefore[19]);
+    expect(Object.keys(first.items[0]).sort()).toEqual([
+      "brief",
+      "createdAt",
+      "id",
+      "messageId",
+      "origin",
+      "revision",
+    ]);
+    await list("invalid").expect(400);
+    await list(uuid()).expect(404);
+    await list(first.nextBefore).set("x-peer", "1").expect(404);
+    await api()
+      .get(root + "/runs")
+      .query({ scope: "unknown" })
+      .expect(400);
+    open.push(await workBrief("Arrived after page one"));
+    const second = (await list(first.nextBefore).expect(200)).body;
+    expect(second.items.map((r: any) => r.id)).toEqual(idsBefore.slice(20, 40));
+    const third = (await list(second.nextBefore).expect(200)).body;
+    expect(third.items.slice(0, 2).map((r: any) => r.id)).toEqual(
+      idsBefore.slice(40),
+    );
+    const live = (
+      await api().get(root).query({ view: "conversation" }).expect(200)
+    ).body;
+    expect(live.openWorkCount).toBeGreaterThanOrEqual(43);
+    expect(live.runs.some((r: any) => r.id === open[0]!.runId)).toBe(false);
+    await db.employeeWork.updateMany({
+      where: { runId: open[1]!.runId },
+      data: {
+        state: "review",
+        kind: "question",
+        instruction: "Still needed?",
+        target: { options: [{ label: "Yes" }, { label: "No" }] },
+      },
+    });
+    const prioritized = (
+      await api()
+        .get(root)
+        .query({ view: "conversation", after: live.cursor })
+        .expect(200)
+    ).body;
+    expect(prioritized.openWorkCount).toBe(live.openWorkCount);
+    expect(prioritized.runIds).toContain(open[1]!.runId);
+    expect(
+      prioritized.runs.find((r: any) => r.id === open[1]!.runId),
+    ).toMatchObject({ work: [{ state: "review" }] });
     const deep = await api()
       .get(root + "/messages/" + open[0]!.messageId)
       .expect(200);

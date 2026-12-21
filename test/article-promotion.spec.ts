@@ -96,11 +96,16 @@ describe("exact reviewed canonical promotion and authorized reads without databa
       articleDocument: {
         findFirst: jest.fn().mockResolvedValue(document),
         count: jest.fn().mockResolvedValue(0),
-        findMany: jest
-          .fn()
-          .mockImplementation(async () =>
-            version ? [{ ...document, head: version }] : [],
-          ),
+        findMany: jest.fn().mockImplementation(async () =>
+          version
+            ? [
+                {
+                  ...document,
+                  head: { ...version, review: null, resolutionReview: r },
+                },
+              ]
+            : [],
+        ),
         update: jest
           .fn()
           .mockImplementation(async ({ data }: any) =>
@@ -236,6 +241,7 @@ describe("exact reviewed canonical promotion and authorized reads without databa
     const legacyId = randomUUID(),
       comparison = r.materialization.comparison;
     tx.articleReview.findUnique.mockResolvedValue({
+      id: legacyId,
       projectId,
       state: "APPROVED",
       snapshot: {
@@ -288,6 +294,53 @@ describe("exact reviewed canonical promotion and authorized reads without databa
     await expect(
       canonical.read(actor, projectId, randomUUID()),
     ).rejects.toMatchObject({ status: 404 });
+  });
+  it("validates a full tree without one origin lookup per document and fails closed on inconsistent evidence", async () => {
+    await promoteReviewedArticle(tx, r);
+    const canonical = new ArticleCanonicalService(db);
+    const ids = Array.from({ length: 100 }, () => randomUUID());
+    space.forest = {
+      format: 1,
+      articles: ids.map((id) => ({ id, parentId: null })),
+      readingOrder: ids,
+    };
+    const rows = ids.map((id) => {
+      const reviewId = randomUUID(),
+        article = { id, title: "Reviewed " + id, text: "Content" };
+      return {
+        id,
+        head: {
+          id: randomUUID(),
+          documentId: id,
+          number: 1,
+          reviewId,
+          resolutionReviewId: null,
+          review: {
+            id: reviewId,
+            projectId,
+            state: "APPROVED",
+            snapshot: { format: 1, title: article.title, text: article.text },
+          },
+          resolutionReview: null,
+          provenance: { format: 1, reviewId, contributionIds: [randomUUID()] },
+          comparison: {
+            format: 1,
+            before: r.before,
+            after: { format: 1, article, forest: space.forest },
+          },
+        },
+      };
+    });
+    tx.articleDocument.findMany.mockResolvedValue(rows);
+    expect((await canonical.tree(actor, projectId)).documents).toHaveLength(
+      100,
+    );
+    expect(tx.articleReview.findUnique).not.toHaveBeenCalled();
+    expect(tx.articleResolutionReview.findUnique).not.toHaveBeenCalled();
+    rows[99]!.head.review.snapshot.text = "Changed";
+    await expect(canonical.tree(actor, projectId)).rejects.toMatchObject({
+      status: 409,
+    });
   });
   it("reauthorizes revoked scope and preserves sanitized dependency failures", async () => {
     const canonical = new ArticleCanonicalService(db);

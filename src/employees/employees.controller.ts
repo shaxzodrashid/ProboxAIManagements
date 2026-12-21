@@ -38,6 +38,7 @@ import {
   acceptanceResponse,
   memoryResponse,
   memoriesResponse,
+  runIndexResponse,
   forgottenResponse,
   searchResponse,
   decisionResponse,
@@ -61,6 +62,7 @@ import {
   EmployeeMessageDto,
   EmployeeMemoryDto,
   EmployeeMemoriesQueryDto,
+  EmployeeRunIndexDto,
   EmployeeRunControlDto,
   EmployeeScheduleDto,
   EmployeeSearchDto,
@@ -283,6 +285,16 @@ export class EmployeesController {
       await this.service.avatar(a, p.toLowerCase(), digest),
       { type: "image/png" },
     );
+  }
+  @Get("runs")
+  @ApiOkResponse({ schema: runIndexResponse })
+  @Header("Cache-Control", "private, no-store")
+  runs(
+    @CurrentUser() a: AuthenticatedUser,
+    @Param("projectId", uuid) p: string,
+    @Query() query: EmployeeRunIndexDto,
+  ) {
+    return this.service.runs(a, p.toLowerCase(), query);
   }
   @Get("memories")
   @ApiOkResponse({ schema: memoriesResponse })

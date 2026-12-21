@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.11.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.12.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -20,6 +20,7 @@ Available since refers to the first tracked Git release containing this bounded 
 | Article reviewer resolution                                                                 | 0.3.0           | foundation | [Contract](../Docs/article-reviewer-resolution-contracts.md)   |
 | Atomic human Profile Save with stale-draft protection and whole-operation receipts          | 0.3.0-dev.9     | supported  | [Contract](../Docs/atomic-profile-save-contracts.md)           |
 | Credential rejection versus authentication availability                                     | 0.2.0-dev.1     | supported  | [Contract](../Docs/authentication-availability-contracts.md)   |
+| Browser submission of saved drafts, reviewer selection, ballots and publication             | 0.12.0          | supported  | [Contract](../Docs/browser-article-reviews.md)                 |
 | Browser registration, recovery and keyed project creation transport                         | 0.3.3           | foundation | [Contract](../Docs/browser-auth-creation-transport.md)         |
 | Browser live session controls and native goal startup                                       | 0.4.1           | supported  | [Contract](../Docs/session-app-server.md)                      |
 | Operator Model Catalog and saved model selection repair through the browser gateway         | 0.3.9           | supported  | [Contract](../Docs/MODEL_PROVIDER_SESSION_MANAGEMENT.md)       |
@@ -44,8 +45,10 @@ Available since refers to the first tracked Git release containing this bounded 
 | Sponsor-owned memory, source-linked retrieval and optional project-scoped semantic search   | 0.5.0           | supported  | [Contract](../Docs/project-employee.md)                        |
 | Coding delegation in the owner's project with the normal Session runner and plugins         | 0.8.0           | supported  | [Contract](../Docs/project-employee.md)                        |
 | Numbered answers and file replies to pending employee questions                             | 0.7.0           | supported  | [Contract](../Docs/project-employee.md)                        |
+| Owner-scoped background run history, schedule filters and activity details                  | 0.12.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Owner inbox decisions for eligible live Session tool requests                               | 0.8.0           | supported  | [Contract](../Docs/project-employee.md)                        |
 | Per-task Session model, thinking effort and permission choices with owner review            | 0.8.0           | supported  | [Contract](../Docs/project-employee.md)                        |
+| Read-only board checks and scheduled task reports when matches change                       | 0.12.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Priority, deadlines and bounded human task queries                                          | 0.2.0-dev.1     | supported  | [Contract](../Docs/exact-deadline-sort-contracts.md)           |
 | Deletion identity/readback and recoverable local boundaries                                 | 0.2.0-dev.1     | foundation | [Contract](../Docs/file-deletion-journal-contracts.md)         |
 | Durable file Trash restore and expiry coordination                                          | 0.3.0           | foundation | [Contract](../Docs/file-trash-recovery-contracts.md)           |
@@ -121,6 +124,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.12.0**: `refs/tags/v0.12.0`, production, not-deployed.
 - **0.11.0**: `refs/tags/v0.11.0`, production, not-deployed.
 - **0.10.0**: `refs/tags/v0.10.0`, production, not-deployed.
 - **0.9.1**: `refs/tags/v0.9.1`, production, not-deployed.

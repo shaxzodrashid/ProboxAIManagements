@@ -2163,6 +2163,7 @@ model EmployeeTopic {
 }
 
 model EmployeeMessage {
+  language     String               @default("en")
   resultWorkId String?
   resultWork   EmployeeWork?        @relation(fields: [resultWorkId], references: [id], onDelete: SetNull)
   timezone     String               @default("UTC")
@@ -2206,24 +2207,42 @@ model EmployeeAttachment {
 }
 
 model EmployeeRun {
-  lane           String          @default("work")
-  id             String          @id @default(uuid())
+  events         EmployeeRunEvent[]
+  lane           String             @default("work")
+  id             String             @id @default(uuid())
   topicId        String
-  messageId      String          @unique
+  messageId      String             @unique
   initiativeId   String
   revision       Int
   policyRevision Int
-  status         String          @default("queued")
-  calls          Int             @default(0)
+  status         String             @default("queued")
+  calls          Int                @default(0)
   limit          Int
-  createdAt      DateTime        @default(now()) @db.Timestamptz(3)
-  updatedAt      DateTime        @updatedAt @db.Timestamptz(3)
-  topic          EmployeeTopic   @relation(fields: [topicId], references: [id], onDelete: Cascade)
-  message        EmployeeMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  createdAt      DateTime           @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime           @updatedAt @db.Timestamptz(3)
+  topic          EmployeeTopic      @relation(fields: [topicId], references: [id], onDelete: Cascade)
+  message        EmployeeMessage    @relation(fields: [messageId], references: [id], onDelete: Cascade)
   work           EmployeeWork[]
 
   @@unique([initiativeId, revision])
   @@index([topicId, createdAt])
+}
+
+// Only structured milestones. Resolve labels and evidence through the current
+// authorized work projection, including after a revision moves a step.
+model EmployeeRunEvent {
+  id      BigInt      @id @default(autoincrement())
+  runId   String
+  workId  String
+  event   String
+  at      DateTime    @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(3)
+  reason  String?
+  retryAt DateTime?   @db.Timestamptz(3)
+  attempt Int?
+  model   String?
+  run     EmployeeRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([runId, id])
 }
 
 model EmployeeWork {
@@ -2262,6 +2281,7 @@ model EmployeeWork {
 
   @@unique([runId, key])
   @@index([state, dueAt, leaseUntil])
+  @@index([sourceRefs(ops: JsonbPathOps)], type: Gin, map: "employee_task_check_refs")
 }
 
 // A recommendation only applies to the reviewed revision, audience and content.
@@ -2289,6 +2309,15 @@ model EmployeeSchedule {
   id              String          @id @default(uuid())
   employeeId      String
   brief           String
+  language        String          @default("en")
+  watch           String?
+  watchDigest     String?
+  matchCount      Int?
+  checkedAt       DateTime?       @db.Timestamptz(3)
+  quietChecks     Int             @default(0)
+  failedAt        DateTime?       @db.Timestamptz(3)
+  retryAt         DateTime?       @db.Timestamptz(3)
+  failureCount    Int             @default(0)
   nextAt          DateTime        @db.Timestamptz(3)
   intervalMinutes Int?
   timezone        String

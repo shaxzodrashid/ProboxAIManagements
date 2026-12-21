@@ -6,6 +6,7 @@ import {
   IsArray,
   IsDefined,
   IsInt,
+  IsObject,
   IsOptional,
   IsUUID,
   Max,
@@ -53,6 +54,7 @@ export class StageArticleProposalDto {
   })
   @IsArray()
   @ArrayMaxSize(100)
+  @IsObject({ each: true })
   @ValidateNested({ each: true })
   @Type(() => PublishedArticlePositionDto)
   positions!: PublishedArticlePositionDto[];
@@ -120,6 +122,7 @@ export class ArticleChangeFlagsDto {
   @ApiProperty() readingOrder!: boolean;
 }
 export class ArticleCandidateSummaryDto {
+  @ApiProperty({ maxLength: 200 }) title!: string;
   @ApiProperty({ format: "uuid" }) id!: string;
   @ApiProperty({ format: "uuid" }) documentId!: string;
   @ApiProperty({ enum: [0, 1, 2, 3] }) revision!: number;
@@ -145,6 +148,11 @@ export class ArticleCoordinationDto {
   @ApiProperty() instruction!: string;
 }
 export class ArticleCandidateDetailDto extends ArticleCandidateSummaryDto {
+  @ApiPropertyOptional({
+    description:
+      "On detail reads, whether the caller owns this unsubmitted stage. Editing authority is checked separately.",
+  })
+  canSubmit?: boolean;
   @ApiProperty({ type: () => ArticleOpponentWarningDto })
   opponentWarning!: ArticleOpponentWarningDto;
   @ApiProperty({ type: () => ArticleCoordinationDto, nullable: true })

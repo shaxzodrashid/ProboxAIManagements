@@ -5,6 +5,8 @@ import {
   IsString,
   IsUUID,
   MaxLength,
+  Matches,
+  NotContains,
   MinLength,
   ValidateIf,
   ValidateNested,
@@ -15,6 +17,8 @@ export class EditArticleDraftDto {
   @ApiProperty({ maxLength: 200 })
   @IsString()
   @MinLength(1)
+  @Matches(/^(?=.*\S)[^\r\n]{1,200}$/)
+  @NotContains("\0")
   @MaxLength(200)
   title!: string;
   @ApiProperty({
@@ -23,6 +27,8 @@ export class EditArticleDraftDto {
   })
   @IsString()
   @MaxLength(10000)
+  @Matches(/^[\s\S]{0,10000}$/)
+  @NotContains("\0")
   text!: string;
 }
 export class CreateArticleDraftDto extends EditArticleDraftDto {

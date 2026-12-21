@@ -10,8 +10,11 @@ import {
   decodePublishedForest,
   emptyPublishedForest,
 } from "./article-comparison";
-import { validatePublishedVersion } from "./article-version-validation";
-import { resolutionUnavailable } from "./article-resolution-state";
+import { validateLoadedVersion } from "./article-version-validation";
+import {
+  resolutionInclude,
+  resolutionUnavailable,
+} from "./article-resolution-state";
 const missing = () =>
   operationError(
     404,
@@ -59,27 +62,53 @@ export class ArticleCanonicalService {
       : emptyPublishedForest();
     const documents = await tx.articleDocument.findMany({
       where: { projectId, id: { in: forest.readingOrder } },
-      include: { head: true },
+      select: {
+        id: true,
+        head: {
+          include: {
+            review: {
+              select: {
+                id: true,
+                projectId: true,
+                state: true,
+                snapshot: true,
+              },
+            },
+            resolutionReview: { include: resolutionInclude },
+          },
+        },
+      },
     });
     if (documents.length !== forest.readingOrder.length)
       throw resolutionUnavailable();
-    const titles = [];
-    for (const d of documents) {
+    const heads = documents.map((d) => {
       if (!d.head || d.head.documentId !== d.id) throw resolutionUnavailable();
-      const comparison = await validatePublishedVersion(tx, d.head, projectId);
-      titles.push({ id: d.id, title: comparison.after.article!.title });
-    }
-    return { revision: space?.revision ?? 0, forest, documents, titles };
+      const comparison = validateLoadedVersion(d.head, projectId, d.head);
+      return {
+        id: d.id,
+        versionId: d.head.id,
+        number: d.head.number,
+        article: comparison.after.article!,
+      };
+    });
+    return { revision: space?.revision ?? 0, forest, heads };
   }
   tree(actor: AuthenticatedUser, projectId: string) {
     return readDependency("readPublishedArticleTree", () =>
       this.prisma.$transaction(async (tx) => {
         await this.scope(tx, actor, projectId);
-        const { revision, forest, titles } = await this.publishedTree(
+        const { revision, forest, heads } = await this.publishedTree(
           tx,
           projectId,
         );
-        return { revision, forest, documents: titles };
+        return {
+          revision,
+          forest,
+          documents: heads.map(({ id, article }) => ({
+            id,
+            title: article.title,
+          })),
+        };
       }),
     );
   }
@@ -87,25 +116,20 @@ export class ArticleCanonicalService {
     return readDependency("readCanonicalArticle", () =>
       this.prisma.$transaction(async (tx) => {
         await this.scope(tx, actor, projectId);
-        const { revision, forest, documents } = await this.publishedTree(
+        const { revision, forest, heads } = await this.publishedTree(
             tx,
             projectId,
           ),
           index = forest.readingOrder.indexOf(id.toLowerCase());
         if (index < 0) throw missing();
-        const document = documents.find((d) => d.id === id.toLowerCase());
-        if (!document?.head) throw missing();
-        const comparison = await validatePublishedVersion(
-          tx,
-          document.head,
-          projectId,
-        );
+        const document = heads.find((d) => d.id === id.toLowerCase());
+        if (!document) throw missing();
         return {
           documentId: document.id,
-          versionId: document.head.id,
-          number: document.head.number,
+          versionId: document.versionId,
+          number: document.number,
           forestRevision: revision,
-          article: comparison.after.article!,
+          article: document.article,
           previousId: forest.readingOrder[index - 1] ?? null,
           nextId: forest.readingOrder[index + 1] ?? null,
         };

@@ -4,10 +4,18 @@ import type { EmployeeSchedule, ProjectEmployee } from "@prisma/client";
 import { historyText } from "../sessions/session-history";
 import type { Tx } from "./employee-access";
 import { createHash } from "node:crypto";
+import {
+  taskFilter,
+  type TaskFilter,
+  watchDescription,
+  watchTitle,
+} from "./employee-task-check";
 
 export type ScheduleRule = {
   brief: string;
   timezone: string;
+  language?: Language;
+  watch?: TaskFilter;
   nextAt?: string;
   intervalMinutes?: number;
   weekdays?: number[];
@@ -65,6 +73,8 @@ export function scheduleRule(input: unknown): ScheduleRule {
         ![
           "brief",
           "timezone",
+          "language",
+          "watch",
           "nextAt",
           "intervalMinutes",
           "localTime",
@@ -85,6 +95,11 @@ export function scheduleRule(input: unknown): ScheduleRule {
     throw invalid();
   calendar(r.timezone);
   const rule: ScheduleRule = { brief: r.brief.trim(), timezone: r.timezone };
+  if (r.language !== undefined) {
+    if (!["en", "uz", "ru"].includes(r.language)) throw invalid();
+    rule.language = r.language;
+  }
+  if (r.watch !== undefined) rule.watch = taskFilter(r.watch);
   if (r.localTime !== undefined || r.weekdays !== undefined) {
     if (
       typeof r.localTime !== "string" ||
@@ -206,6 +221,9 @@ export function scheduleHash(r: ScheduleRule) {
               r.remaining ?? null,
             ]
           : []),
+        ...(r.watch || r.language
+          ? [{ watch: r.watch ?? null, language: r.language ?? null }]
+          : []),
       ]),
     )
     .digest("hex");
@@ -225,6 +243,8 @@ export async function saveSchedule(
     return { id };
   }
   if (e.paused) throw new ConflictException("Employee is paused");
+  if (r.watch && !e.capabilities.includes("search"))
+    throw new ConflictException("CAPABILITY_NOT_DELEGATED");
   const nextAt = firstOccurrence(r, new Date());
   if (expectedFirst && expectedFirst !== nextAt.toISOString())
     throw new ConflictException(
@@ -233,6 +253,7 @@ export async function saveSchedule(
   await tx.employeeSchedule.create({
     data: {
       ...r,
+      brief: r.watch ? watchTitle(r.watch, r.language ?? "en") : r.brief,
       employeeId: e.id,
       id,
       inputHash,
@@ -246,6 +267,10 @@ type Language = "en" | "uz" | "ru";
 const labels = {
   en: {
     once: "Once",
+    checked: "Last checked",
+    quiet: "Unchanged checks",
+    matches: "Matching tasks",
+    retry: "Start delayed. Retry scheduled for",
     minutes: "Every {n} minutes",
     first: "First run",
     remaining: "Runs left",
@@ -259,6 +284,10 @@ const labels = {
   },
   uz: {
     once: "Bir marta",
+    checked: "Oxirgi tekshiruv",
+    quiet: "O‘zgarishsiz tekshiruvlar",
+    matches: "Mos vazifalar",
+    retry: "Ish kechikdi. Qayta urinish vaqti",
     minutes: "Har {n} daqiqada",
     first: "Birinchi ishga tushirish",
     remaining: "Qolgan takrorlar",
@@ -272,6 +301,10 @@ const labels = {
   },
   ru: {
     once: "Один раз",
+    checked: "Последняя проверка",
+    quiet: "Проверок без изменений",
+    matches: "Подходящих задач",
+    retry: "Запуск отложен. Следующая попытка",
     minutes: "Каждые {n} мин.",
     first: "Первый запуск",
     remaining: "Осталось запусков",
@@ -292,6 +325,27 @@ function localDate(date: Date, zone: string, language: Language) {
     hourCycle: "h23",
   }).format(date);
 }
+export function scheduleConfirmation(rule: ScheduleRule, first: string) {
+  const language = rule.language ?? "en";
+  return (
+    {
+      en: rule.watch
+        ? "I’ll send the first task report on"
+        : "I’ve scheduled the first run for",
+      uz: rule.watch
+        ? "Birinchi hisobotni yuborish vaqtini belgiladim"
+        : "Birinchi ishga tushirish vaqtini belgiladim",
+      ru: rule.watch
+        ? "Первый отчёт по задачам пришлю"
+        : "Первый запуск запланирован на",
+    }[language] +
+    (language === "uz" ? " · " : " ") +
+    localDate(new Date(first), rule.timezone, language) +
+    " (" +
+    rule.timezone +
+    ")."
+  );
+}
 export function scheduleDescription(
   r: ScheduleRule,
   first: string,
@@ -311,7 +365,7 @@ export function scheduleDescription(
         ? copy.minutes.replace("{n}", String(r.intervalMinutes))
         : copy.once;
   return [
-    r.brief,
+    r.watch ? watchDescription(r.watch, language) : r.brief,
     when + " (" + r.timezone + ")",
     copy.first + " · " + localDate(new Date(first), r.timezone, language),
     ...(r.remaining ? [copy.remaining + " · " + r.remaining] : []),
@@ -333,23 +387,46 @@ export async function scheduleList(
     where: { employeeId: e.id, enabled: true },
     orderBy: [{ nextAt: "asc" }, { id: "asc" }],
     take: 11,
-    select: { brief: true, nextAt: true, timezone: true },
+    select: {
+      brief: true,
+      nextAt: true,
+      timezone: true,
+      checkedAt: true,
+      matchCount: true,
+      quietChecks: true,
+      retryAt: true,
+    },
   });
   const copy = labels[language];
   if (!list.length) return copy.empty;
   return [
     copy.list + (e.paused ? " · " + copy.paused : ""),
-    ...list
-      .slice(0, 10)
-      .map(
-        (s) =>
-          "• " +
-          localDate(s.nextAt, s.timezone, language) +
-          " (" +
-          s.timezone +
-          ") · " +
-          historyText(s.brief).replace(/\s+/gu, " ").slice(0, 180),
-      ),
+    ...list.slice(0, 10).map((s) => {
+      const stamp = (at: Date) => {
+        try {
+          return localDate(at, s.timezone, language) + " (" + s.timezone + ")";
+        } catch {
+          return at.toISOString();
+        }
+      };
+      const title = historyText(s.brief)
+        .replace(/\s+/gu, " ")
+        .slice(0, 180)
+        .replace(/([\\*_~\x60[\]<>])/gu, "\\$1");
+      return [
+        "• " + stamp(s.nextAt) + " · " + title,
+        s.checkedAt ? copy.checked + " · " + stamp(s.checkedAt) : null,
+        s.matchCount != null
+          ? copy.matches + " · " + s.matchCount.toLocaleString(language)
+          : null,
+        s.quietChecks
+          ? copy.quiet + " · " + s.quietChecks.toLocaleString(language)
+          : null,
+        !e.paused && s.retryAt ? copy.retry + " · " + stamp(s.retryAt) : null,
+      ]
+        .filter(Boolean)
+        .join("  \n");
+    }),
     ...(list.length > 10 ? ["…"] : []),
   ].join("\n");
 }

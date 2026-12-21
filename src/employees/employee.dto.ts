@@ -17,6 +17,7 @@ import {
   ValidateIf,
 } from "class-validator";
 import { capabilities, Capability } from "./employee-contract";
+import { taskFilters, type TaskFilter } from "./employee-task-check";
 import { nativeModelPattern } from "./employee-model-catalog";
 import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
 import { Type } from "class-transformer";
@@ -185,6 +186,27 @@ export const memoryCategories = [
   "fact",
   "procedure",
 ] as const;
+export class EmployeeRunIndexDto {
+  @IsOptional()
+  @IsUUID("4")
+  @ApiPropertyOptional({
+    format: "uuid",
+    description: "Exclusive run cursor from the preceding page.",
+  })
+  before?: string;
+  @IsOptional()
+  @IsIn(["all", "open", "scheduled"])
+  @ApiPropertyOptional({ enum: ["all", "open", "scheduled"] })
+  scope?: "all" | "open" | "scheduled";
+  @IsOptional()
+  @IsUUID("4")
+  @ApiPropertyOptional({
+    format: "uuid",
+    description: "Limit scheduled occurrences to this schedule.",
+  })
+  scheduleId?: string;
+}
+
 export class EmployeeMemoriesQueryDto {
   @IsOptional()
   @IsString()
@@ -313,6 +335,18 @@ export class EmployeeSearchDto {
   until?: string;
 }
 export class EmployeeScheduleDto {
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsIn(["en", "uz", "ru"])
+  @ApiPropertyOptional({ enum: ["en", "uz", "ru"] })
+  language?: "en" | "uz" | "ru";
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsIn(taskFilters)
+  @ApiPropertyOptional({
+    enum: [...taskFilters],
+    description:
+      "Read-only task check. Sends an initial report and only changes thereafter. The brief is a label, never executed.",
+  })
+  watch?: TaskFilter;
   @IsUUID("4")
   @ApiProperty({ format: "uuid", description: "Stable UUIDv4 for this intent" })
   requestId!: string;

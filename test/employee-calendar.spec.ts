@@ -13,6 +13,27 @@ const daily = {
   localTime: "09:00",
   weekdays: days,
 };
+it("binds the reviewed watch filter and language, rejects extra operations, and preserves legacy keys", () => {
+  const rule = scheduleRule(daily);
+  expect(scheduleHash(rule)).toBe(
+    scheduleHash({ ...rule, watch: undefined, language: undefined }),
+  );
+  const watch = scheduleRule({ ...daily, watch: "my_overdue", language: "uz" });
+  expect(scheduleHash(watch)).not.toBe(scheduleHash(rule));
+  expect(scheduleHash(watch)).not.toBe(
+    scheduleHash({ ...watch, language: "ru" }),
+  );
+  expect(scheduleHash(watch)).not.toBe(
+    scheduleHash({ ...watch, watch: "overdue" }),
+  );
+  for (const input of [
+    { watch: "anything" },
+    { language: "invalid" },
+    { watch: { filter: "all" } },
+    { send: "outside" },
+  ])
+    expect(() => scheduleRule({ ...daily, ...input })).toThrow();
+});
 it.each([
   [
     "America/New_York",

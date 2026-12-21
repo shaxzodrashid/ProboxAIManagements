@@ -42,7 +42,9 @@ export function missingOutputs(plan: Plan, required: Output[]) {
   if (
     plan.resume ||
     plan.steps.every((s) =>
-      ["question", "search", "browser", "read_file"].includes(s.kind),
+      ["question", "search", "browser", "read_file", "task_check"].includes(
+        s.kind,
+      ),
     )
   )
     return [];
@@ -64,7 +66,9 @@ export function planningRows(
 ) {
   const required = requiredOutputs(step);
   const gatherOnly = plan.steps.every((s) =>
-    ["search", "browser", "question", "read_file"].includes(s.kind),
+    ["search", "browser", "question", "read_file", "task_check"].includes(
+      s.kind,
+    ),
   );
   const resume =
     plan.resume ||
@@ -108,7 +112,9 @@ export function planningRows(
             w.kind === p.kind &&
             (p.kind === "read_file"
               ? sameRead(w.target, p.target)
-              : w.instruction === p.instruction),
+              : p.kind === "task_check"
+                ? JSON.stringify(w.target) === JSON.stringify(p.target)
+                : w.instruction === p.instruction),
         ),
       )
     )
@@ -132,9 +138,14 @@ export function planningRows(
       sinks.length === 1 &&
       sinks[0]!.kind === "analysis" &&
       plan.steps.every((p) =>
-        ["analysis", "search", "browser", "question", "read_file"].includes(
-          p.kind,
-        ),
+        [
+          "analysis",
+          "search",
+          "browser",
+          "question",
+          "read_file",
+          "task_check",
+        ].includes(p.kind),
       );
     if (
       !finalWriter &&

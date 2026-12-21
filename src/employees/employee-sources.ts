@@ -7,6 +7,7 @@ import { libraryAccess } from "../library/library-policy";
 import { historyText } from "../sessions/session-history";
 import { Tx } from "./employee-access";
 import { fingerprint } from "./employee-contract";
+import { taskCheckRows } from "./employee-task-check";
 
 export type SourceRow = {
   type: string;
@@ -84,6 +85,10 @@ export async function allowedSources(
     FROM "EmployeeMemory" m WHERE m."employeeId"=${e.id}`);
   // Human project tasks use current project membership. Execution metadata,
   // private audit entries and cross-project associations are excluded.
+  if (types?.has("task_check") && e.capabilities?.includes("search"))
+    queries.push(
+      Prisma.sql`SELECT type,id,title,body,at,revision,parent,role FROM (${taskCheckRows(e)}) checks`,
+    );
   if (want("task"))
     queries.push(Prisma.sql`
     SELECT 'task'::text AS type,t.id,t.title,t.description AS body,h."updatedAt" AT TIME ZONE 'UTC' AS at,h.revision::text AS revision,NULL::text AS parent,NULL::text AS role
@@ -240,6 +245,7 @@ export const sourcePaths: Record<string, string> = {
   message: "employee?message=",
   memory: "employee?memory=",
   task: "tasks?task=",
+  task_check: "tasks?task=",
   article: "spaces?article=",
   draft: "spaces?draft=",
   file: "library?entry=",

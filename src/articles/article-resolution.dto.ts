@@ -178,10 +178,18 @@ export class ReviewerChoiceResponseDto {
   choices!: ReviewerAlternativeChoiceDto[];
 }
 export class ArticleResolutionSummaryDto {
+  @ApiProperty({ type: String, nullable: true, maxLength: 200 }) title!:
+    string | null;
   @ApiProperty({ format: "uuid" }) id!: string;
   @ApiProperty({ format: "uuid" }) documentId!: string;
   @ApiProperty({
-    enum: ["RESOLVING", "DECIDED", "RETURNED_FOR_REVISION", "REJECTED"],
+    enum: [
+      "RESOLVING",
+      "DECIDED",
+      "RETURNED_FOR_REVISION",
+      "REJECTED",
+      "APPROVED",
+    ],
   })
   phase!: string;
   @ApiProperty({ enum: [false] }) finalVotingAvailable!: false;

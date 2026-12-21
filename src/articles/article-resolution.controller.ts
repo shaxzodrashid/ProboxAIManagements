@@ -96,7 +96,7 @@ export class ArticleResolutionController {
     summary:
       "Reconcile only an already approved immutable resolution publication",
     description:
-      "Current selected reviewer or owner only. No supplied content, vote override, rebase or permission grant. Identical successful retries reuse the same version. Keep-both, multiway and incompatible bases remain closed.",
+      "Current selected reviewer or owner only. No supplied content, vote override, rebase or permission grant. Identical successful retries reuse the same version. Only an exact compatible published base can advance.",
   })
   promote(
     @CurrentUser() actor: AuthenticatedUser,
@@ -187,7 +187,7 @@ export class ArticleResolutionController {
     summary:
       "Owner selects fixed reviewers and atomically freezes submitted alternatives",
     description:
-      "Oldest submitted candidate for this document only. All currently submitted same-document contributions before this commit join the immutable reviewer bundle; unsubmitted private stages are excluded. Later submissions queue behind the active review. Same eligible reviewer selection rules as existing article review. Distinct authors' conflicting values remain alternatives; owner cannot select the winning content. Immutable four-option ballots and one top-two runoff are separate explicit actions; published promotion remains disabled.",
+      "Oldest submitted candidate for this document only. All currently submitted same-document contributions before this commit join the immutable reviewer bundle; unsubmitted private stages are excluded. Later submissions queue behind the active review. Same eligible reviewer selection rules as existing article review. Distinct authors' conflicting values remain alternatives; owner cannot select the winning content. Immutable four-option ballots and one top-two runoff are separate explicit actions. Only a compatible approved snapshot is published.",
   })
   dispatch(
     @CurrentUser() actor: AuthenticatedUser,
@@ -214,7 +214,7 @@ export class ArticleResolutionController {
     summary:
       "Read frozen alternatives as current owner or explicitly selected reviewer",
     description:
-      "No other authors' private drafts, raw queue ordinals, profiles or other reviewers' choice history are exposed. Only your own preferences and immutable round ballots are returned. Frozen complete A/B alternatives and the derived all-voters-complete60% decision retain provenance; publication promotion remains disabled.",
+      "No other authors' private drafts, raw queue ordinals, profiles or other reviewers' choice history are exposed. Only your own preferences and immutable round ballots are returned. Frozen complete A/B alternatives and the derived all-voters-complete60% decision retain provenance. Publication status is returned separately.",
   })
   read(
     @CurrentUser() actor: AuthenticatedUser,
