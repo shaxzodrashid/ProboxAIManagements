@@ -18,6 +18,7 @@ Required: PROBOX_DEPLOY_STATE (absolute directory outside the source checkout),
           PROBOX_DEPLOY_ENV_FILES (newline-separated files in systemd order).
 Optional: PROBOX_DEPLOY_REPO (this script's checkout),
           PROBOX_DEPLOY_SERVICE=proboxai.service, PROBOX_DEPLOY_REMOTE=origin,
+          PROBOX_DEPLOY_CODEX_BUNDLE (verified static package for host and worker Sessions),
           PROBOX_DEPLOY_EXPECTED_COMMIT (full commit required for this update),
           PROBOX_DEPLOY_REQUIRE_EMPLOYEE_IDLE=1 (check turns and employee leases before and after stop),
           PROBOX_DEPLOY_NODE=/usr/bin/node, PROBOX_DEPLOY_USE_SUDO=0,
@@ -205,13 +206,6 @@ case "$command_name" in
     env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test COREPACK_ENABLE_DOWNLOAD_PROMPT=0 COREPACK_DEFAULT_TO_LATEST=0 COREPACK_ENABLE_AUTO_PIN=0 DATABASE_URL='postgresql://build_only@127.0.0.1:1/build_only' bash -e -c '
       cd -- "$1"
       pnpm install --frozen-lockfile --prod=false
-      # The rootless worker runs as a different UID. Only the immutable Linux
-      # platform bundle is mounted, never the rest of the package tree.
-      for bundle in node_modules/@openai/codex-linux-*/vendor/*-unknown-linux-musl; do
-        if [[ -d "$bundle" ]]; then
-          chmod -R a+rX -- "$bundle"
-        fi
-      done
       pnpm prisma:generate
       pnpm release:check -- --artifact
       pnpm deploy:check
@@ -222,6 +216,22 @@ case "$command_name" in
       pnpm build
     ' _ "$candidate" >>"$operation_log" 2>&1 || die "Preparation failed; existing service untouched. Inspect private log $operation_log"
     [[ -f "$candidate/dist/main.js" ]] || die 'Build did not produce dist/main.js'
+    bundle=${PROBOX_DEPLOY_CODEX_BUNDLE:-}
+    if [[ -z $bundle && -n $previous && -L $previous/.codex-runtime ]]; then
+      bundle=$(readlink -e -- "$previous/.codex-runtime") || die 'Previous CLI bundle is missing'
+    fi
+    if [[ -n $bundle ]]; then
+      [[ $bundle == /* && $bundle != *,* && -x $bundle/bin/codex ]] || die 'Invalid CLI package'
+      (
+        cd -- "$candidate"
+        env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
+          PROBOXAI_APP_SERVER_TEST_BIN="$bundle/bin/codex" \
+          pnpm exec jest --runInBand --runTestsByPath test/app-server-real.integration.spec.ts \
+          -t 'Astra audio and persistent reasoning'
+      ) >>"$operation_log" 2>&1 || die "Astra CLI verification failed. Inspect private log $operation_log"
+      ln -s -- "$bundle" "$candidate/.codex-runtime"
+      log "Selected Session CLI from $bundle"
+    fi
     # Read-only schema readiness. Never applies migrations, resets or bootstrap seeds.
     [[ -f "$candidate/prisma/schema.prisma" && -d "$candidate/prisma/migrations" && -f "$candidate/node_modules/prisma/build/index.js" ]] || die 'Candidate schema, migrations or Prisma CLI is missing'
     (

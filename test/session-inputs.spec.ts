@@ -2,7 +2,7 @@ import { mkdtemp, realpath, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PluginWorker } from "../src/plugins/plugin-worker";
-import * as codex from "../src/sessions/official-codex";
+import * as codex from "../src/sessions/codex-runtime";
 import { nativeAttachments } from "../src/sessions/session-attachments";
 import { modelInputs } from "../src/sessions/model-input";
 import {
@@ -156,49 +156,40 @@ describe("native Session inputs", () => {
     }
   });
 
-  it("keeps the fork for management and mounts only the Linux bundle for Astra sessions", () => {
+  it("mounts one read-only package for all Sessions without replacing plugin management", () => {
     jest.replaceProperty(process, "env", {
       ...process.env,
       PROBOXAI_PLUGIN_IMAGE: "fixture",
     });
-    const cli = jest.spyOn(codex, "officialCodex").mockReturnValue({
-      root: resolve("linux-bundle"),
-      bin: resolve("linux-bundle/bin/codex"),
-    });
+    jest
+      .spyOn(codex, "sessionCodexBundle")
+      .mockReturnValue(resolve("linux-bundle"));
     const worker = new PluginWorker();
     const actor = { userId: "owner", projectId: "project" };
     const args = ["app-server", "--listen", "stdio://"];
-    const regular = worker.command(actor, args, { cwd: root });
+    const regular = worker.command(actor, ["plugin", "list"]);
     expect(regular.args[regular.args.indexOf("--entrypoint") + 1]).toBe(
       "codex",
     );
-    expect(cli).not.toHaveBeenCalled();
     const cmd = worker.command(actor, args, {
-      astra: true,
       cwd: root,
       contextSocket: resolve("socket"),
     });
-    expect(cli).toHaveBeenCalledWith("linux");
     expect(cmd.args).toContain(
       "type=bind,source=" +
         resolve("linux-bundle") +
-        ",target=/opt/proboxai/codex-astra,readonly",
+        ",target=/opt/proboxai/codex,readonly",
     );
     expect(cmd.args[cmd.args.indexOf("--entrypoint") + 1]).toBe(
-      "/opt/proboxai/codex-astra/bin/codex",
+      "/opt/proboxai/codex/bin/codex",
     );
     expect(cmd.args.join(" ")).toContain(
       "target=/run/proboxai-context.sock,readonly",
     );
-    expect(() =>
-      worker.command(actor, ["plugin", "list"], { astra: true, cwd: root }),
-    ).toThrow();
-    expect(() =>
-      worker.command(actor, args, {
-        astra: true,
-        cwd: root,
-        employee: { image: "fixture", network: "fixture" },
-      }),
-    ).toThrow();
+    const employee = worker.command(actor, args, {
+      cwd: root,
+      employee: { image: "fixture", network: "fixture" },
+    });
+    expect(employee.args.join(" ")).not.toContain("linux-bundle");
   });
 });

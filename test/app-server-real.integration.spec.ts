@@ -474,7 +474,7 @@ integration.each([
               audio_url: "data:audio/wav;base64," + wav.toString("base64"),
             }),
           ]);
-          // 0.178.0 maps the App Server effort to disabled on the wire and
+          // The fork maps the App Server effort to disabled on the wire and
           // supplies the persistent instructions through its own runtime.
           expect(request.reasoning?.effort).toBe("disabled");
           expect(bodies.at(-1)).toContain("<persistent_mode>");

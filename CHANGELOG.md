@@ -1,5 +1,14 @@
 # Backend changelog
 
+## 0.11.0 — One Codex runtime for AI Sessions
+
+- Run GPT-6.3 Astra audio and Persistent reasoning on the same ProboxAI
+  Codex 0.179.0 fork as Gemini and Claude. Remove the separate npm binaries.
+- Select one immutable package for host and project worker Sessions. See
+  the [Session deployment guide](Docs/session-app-server.md#gpt-63-astra).
+- This release adds no migrations. Upgrades from 0.9.1 also require the two
+  model input migrations introduced in 0.10.0.
+
 ## 0.10.0 — Native media and model input settings for AI Sessions
 
 - Configure native inputs per model and see which choices the runner supports.

@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { PluginActor, profileId, RuntimeSettings } from "./plugin-types";
-import { officialCodex } from "../sessions/official-codex";
+import { sessionCodexBundle } from "../sessions/codex-runtime";
 
 export const workerUnavailable = () =>
   operationError(
@@ -39,7 +39,6 @@ export function workerInputPath(host: string) {
     : host;
 }
 export interface LaunchOptions {
-  astra?: boolean;
   employee?: { image: string; network: string };
   cwd?: string;
   writable?: boolean;
@@ -285,24 +284,22 @@ export class PluginWorker {
       }
     }
     let entrypoint = options.entrypoint ?? "codex";
-    if (options.astra) {
-      if (
-        options.employee ||
-        options.entrypoint ||
-        !options.cwd ||
-        args[0] !== "app-server"
-      )
-        throw workerUnavailable();
-      // Mount only the immutable platform bundle, including the sibling
-      // sandbox and code-mode helpers. Keep the same isolated profile and cwd.
-      const { root } = officialCodex("linux");
-      if (root.includes(",")) throw workerUnavailable();
-      const target = "/opt/proboxai/codex-astra";
-      flags.push(
-        "--mount",
-        `type=bind,source=${root},target=${target},readonly`,
-      );
-      entrypoint = target + "/bin/codex";
+    if (
+      !options.employee &&
+      !options.entrypoint &&
+      options.cwd &&
+      args[0] === "app-server"
+    ) {
+      const root = sessionCodexBundle();
+      if (root) {
+        if (root.includes(",")) throw workerUnavailable();
+        const target = "/opt/proboxai/codex";
+        flags.push(
+          "--mount",
+          `type=bind,source=${root},target=${target},readonly`,
+        );
+        entrypoint = target + "/bin/codex";
+      }
     }
     flags.push("--entrypoint", entrypoint, image, ...args);
     return { bin: "docker", args: flags, env, container: name };

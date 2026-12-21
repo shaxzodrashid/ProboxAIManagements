@@ -4,8 +4,8 @@ import { isAbsolute, posix, resolve } from "node:path";
 import { isWithin } from "../storage/workspace-path-policy.service";
 import { StringDecoder } from "node:string_decoder";
 import { backendReleaseVersion } from "../release-version";
-import { GeminiRuntimeError, usesAstraCli } from "./model-input";
-import { AstraRuntimeError, OFFICIAL_CODEX_VERSION } from "./official-codex";
+import { GeminiRuntimeError, isAstraModel } from "./model-input";
+import { AstraRuntimeError } from "./codex-runtime";
 import type { RunnerEvent, RunnerOptions } from "./proboxai-runner.service";
 import {
   imageEditorSelector,
@@ -329,14 +329,14 @@ export class AppServerSession {
           requiredHumanApproval: this.allowSandboxEscalation,
         },
       });
-      if (
-        usesAstraCli(providerId, model) &&
-        (typeof initialized.userAgent !== "string" ||
-          !initialized.userAgent
-            .split(" ", 1)[0]
-            ?.endsWith("/" + OFFICIAL_CODEX_VERSION))
-      )
-        throw new AstraRuntimeError();
+      if (isAstraModel(providerId, model)) {
+        const version =
+          typeof initialized.userAgent === "string"
+            ? /^[^ /]+\/(\d+)\.(\d+)\.\d+(?: |$)/.exec(initialized.userAgent)
+            : null;
+        if (!version || (Number(version[1]) === 0 && Number(version[2]) < 179))
+          throw new AstraRuntimeError();
+      }
       this.write({ method: "initialized" });
       // Older forks accept localAudio in the schema but discard it for Gemini.
       // Probe before dispatch, including a text turn that can later be steered.

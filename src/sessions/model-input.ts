@@ -20,7 +20,7 @@ const geminiModels = new Set(
     .map((row) => row.id),
 );
 
-export function usesAstraCli(provider: string, model?: string | null) {
+export function isAstraModel(provider: string, model?: string | null) {
   return provider === "openai" && model === "gpt-6.3-astra";
 }
 
@@ -28,7 +28,7 @@ export function supportedInputs(
   provider: string,
   model?: string | null,
 ): readonly InputModality[] {
-  if (usesAstraCli(provider, model)) return ["text", "image", "audio"];
+  if (isAstraModel(provider, model)) return ["text", "image", "audio"];
   if (provider === "deepmind" && model && geminiModels.has(model))
     return INPUT_MODALITIES;
   return LEGACY_INPUTS;

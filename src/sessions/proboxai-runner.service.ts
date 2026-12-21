@@ -40,8 +40,8 @@ import {
 } from "../storage/workspace-path-policy.service";
 import { archiveRunnerEvent, historyText } from "./session-history";
 import { AppServerSession } from "./app-server-session";
-import { usesAstraCli, type InputModality } from "./model-input";
-import { officialCodex } from "./official-codex";
+import type { InputModality } from "./model-input";
+import { sessionCodexBundle } from "./codex-runtime";
 import { catalogFilePath } from "./model-catalog.service";
 import {
   imageEditorPilotOverride,
@@ -205,7 +205,6 @@ export class ProboxAiRunner implements OnModuleDestroy {
       )
         throw new Error("Invalid managed workspace");
     } else this.assertSafeCwd(options.cwd);
-    const astra = !employee && usesAstraCli(options.providerId, options.model);
     const selectedSandbox = resolveSessionSandbox(options.sandbox);
     const sandbox = options.mode === "plan" ? "read-only" : selectedSandbox;
     const isolated = hasIndependentRunnerIsolation();
@@ -384,7 +383,6 @@ export class ProboxAiRunner implements OnModuleDestroy {
           actor,
           [...args, ...configArgs(pluginConfig)],
           {
-            ...(astra ? { astra: true } : {}),
             cwd: options.cwd,
             writable: sandbox !== "read-only",
             imageEditorWorkspace: mediaWorkspace,
@@ -484,7 +482,10 @@ export class ProboxAiRunner implements OnModuleDestroy {
       }
       // Preserve any independent isolation supplied by the operator's launcher.
       // The bundled proboxai wrapper honors this per-process binary selection.
-      if (astra && !command) env.PROBOXAI_CODEX_BIN = officialCodex().bin;
+      if (!command && !employee) {
+        const bundle = sessionCodexBundle();
+        if (bundle) env.PROBOXAI_CODEX_BIN = bundle + "/bin/codex";
+      }
       const bin = command?.bin ?? process.env.PROBOXAI_BIN ?? "proboxai";
       child = spawn(bin, command?.args ?? args, {
         stdio: "pipe",

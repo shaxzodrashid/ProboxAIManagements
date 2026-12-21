@@ -8,23 +8,15 @@ and SSE cursors are unchanged. `PROBOXAI_RUNNER_TRANSPORT` is obsolete.
 
 ## GPT-6.3 Astra
 
-OpenAI `gpt-6.3-astra` Sessions use the [official Codex 0.178.0 release](https://github.com/openai/codex/releases/tag/rust-v0.178.0).
-The backend pins the native npm packages so the other managed models can keep
-using the multi-provider fork. Employee gateway runs keep their separate runtime.
-Install optional dependencies with `pnpm install --frozen-lockfile`, regenerate
-Prisma and apply the `20261216090000_model_input_modalities` migration before
-starting the updated backend. The migration updates the existing Astra row
-without changing its priority, default effort or availability.
-
-On the host, the configured `PROBOXAI_BIN` launcher must honor the per-process
-`PROBOXAI_CODEX_BIN` path, as `bin/proboxai.mjs` does. Docker Session workers
-mount the matching Linux platform bundle read-only at `/opt/proboxai/codex-astra`.
-The daemon must be able to read that directory on the same host. A non-Linux
-development host running Linux workers also needs the Linux package for the
-worker architecture. The backend verifies the App Server version before login
-or thread dispatch. If `CODEX_ASTRA_RUNTIME_UNAVAILABLE` appears, check that
-the package is installed and that the launcher honors the override. Keep
-plugin management and the other providers on the fork.
+All Session providers use the same ProboxAI fork based on [Codex 0.179.0](https://github.com/openai/codex/releases/tag/rust-v0.179.0).
+Install the static package on the Docker host. Set `PROBOX_DEPLOY_CODEX_BUNDLE`
+to its absolute directory when deploying the API. The release keeps a
+`.codex-runtime` link to this package. Later updates inherit the previous
+selection and rollback restores the previous release. The host launcher must
+honor `PROBOXAI_CODEX_BIN`. Project Session workers mount the same package
+read-only. Plugin management and the isolated employee gateway keep their
+existing launchers. Without a deployed bundle, development uses the configured
+host CLI or the worker image. Astra rejects older versions before login.
 
 To opt in to Persistent, select `providerId: "openai"`, `model: "gpt-6.3-astra"`
 and `reasoningEffort: "persistent"` on creation or a follow-up. Like other
@@ -116,7 +108,7 @@ workspace file access or remove earlier inputs from the Codex thread.
 
 Apply `20261216120000_gemini_and_claude_input_policies` after the Astra
 migration. Build the host and project plugin worker binaries from the
-[matching fork commit](https://github.com/shaxzodrashid/ProboxAI/commit/5f4e8e3b5a641768901cd32962e3c401c0c8b9da)
+upgraded fork
 on `codex/proboxai` before enabling Gemini media. A text-only turn can still run on
 an older worker. ProboxAI checks `model/list` before forwarding media and
 reports `CODEX_GEMINI_MEDIA_UNAVAILABLE` if the fork lacks the requested inputs.
@@ -176,8 +168,7 @@ also apply. The provider can reject a recording over 20 minutes or a request
 exceeding 64 MiB of decoded audio across the conversation.
 
 For Astra, video files remain workspace references. The
-[App Server input schema](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server-protocol/schema/typescript/v2/UserInput.ts)
-has no native video item. The [Responses API video tool](https://developers.openai.com/api/docs/guides/tools-video-understanding)
+OpenAI adapter does not send video inline. The [Responses API video tool](https://developers.openai.com/api/docs/guides/tools-video-understanding)
 requires a separate video reference and tool execution flow.
 
 ## Session composer mentions

@@ -13,7 +13,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { PrismaService } from "../prisma/prisma.service";
-import { modelInputs, supportedInputs, usesAstraCli } from "./model-input";
+import { modelInputs, supportedInputs, isAstraModel } from "./model-input";
 import {
   catalogFilePath,
   defaultMaxTokens,
@@ -187,7 +187,7 @@ export class ManagedModelService implements OnModuleInit, OnModuleDestroy {
         "Include text and choose valid input modalities for this provider and model.",
       );
     }
-    if (efforts.includes("persistent") && !usesAstraCli(providerId, m.id))
+    if (efforts.includes("persistent") && !isAstraModel(providerId, m.id))
       throw new BadRequestException(
         "Persistent reasoning requires OpenAI gpt-6.3-astra.",
       );

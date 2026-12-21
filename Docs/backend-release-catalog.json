@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.11.0",
+      "gitRef": "refs/tags/v0.11.0",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.10.0",
       "gitRef": "refs/tags/v0.10.0",
       "channel": "production",

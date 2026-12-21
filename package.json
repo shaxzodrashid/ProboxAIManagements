@@ -1,6 +1,6 @@
 {
   "name": "proboxai",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "packageManager": "pnpm@10.13.1",
   "private": true,
   "description": "ProboxAI programmatic coding-session control plane",
@@ -60,14 +60,6 @@
     "sharp": "0.35.5",
     "ws": "^8.23.3",
     "yauzl": "3.4.0"
-  },
-  "optionalDependencies": {
-    "@openai/codex-darwin-arm64": "npm:@openai/codex@0.178.0-darwin-arm64",
-    "@openai/codex-darwin-x64": "npm:@openai/codex@0.178.0-darwin-x64",
-    "@openai/codex-linux-arm64": "npm:@openai/codex@0.178.0-linux-arm64",
-    "@openai/codex-linux-x64": "npm:@openai/codex@0.178.0-linux-x64",
-    "@openai/codex-win32-arm64": "npm:@openai/codex@0.178.0-win32-arm64",
-    "@openai/codex-win32-x64": "npm:@openai/codex@0.178.0-win32-x64"
   },
   "devDependencies": {
     "@eslint/js": "^9.16.0",

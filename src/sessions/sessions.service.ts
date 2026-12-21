@@ -89,7 +89,7 @@ import {
 } from "./session-permissions";
 import { modelDisplayName, sessionModelChanges } from "./session-model-history";
 import { GeminiRuntimeError, modelInputs } from "./model-input";
-import { AstraRuntimeError } from "./official-codex";
+import { AstraRuntimeError } from "./codex-runtime";
 import {
   attachmentPrompt,
   nativeAttachments,

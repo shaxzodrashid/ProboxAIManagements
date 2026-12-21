@@ -19,7 +19,6 @@ import {
 } from "../src/plugins/plugin-worker";
 import { imageEditorPilotOverride } from "../src/sessions/image-editor-pilot";
 import { AppServerSession } from "../src/sessions/app-server-session";
-import { officialCodex } from "../src/sessions/official-codex";
 import { ProboxAiRunner } from "../src/sessions/proboxai-runner.service";
 import { prepareEditorWorkspace } from "../src/plugins/worker-workspace";
 
@@ -553,7 +552,7 @@ describe("ProboxAiRunner start", () => {
         if (request.method === "initialize") {
           frame({
             id: request.id,
-            result: { userAgent: "proboxai/0.178.0 (fixture)" },
+            result: { userAgent: "proboxai/0.179.0 (fixture)" },
           });
           return;
         }
@@ -673,9 +672,7 @@ describe("ProboxAiRunner start", () => {
       );
       const login = frames.filter((f) => f.method === "account/login/start");
       expect(spawnMock.mock.calls[0]?.[2]?.env?.PROBOXAI_CODEX_BIN).toBe(
-        provider === "openai"
-          ? officialCodex().bin
-          : process.env.PROBOXAI_CODEX_BIN,
+        process.env.PROBOXAI_CODEX_BIN,
       );
       expect(login).toHaveLength(useKey ? 1 : 0);
       if (useKey) {

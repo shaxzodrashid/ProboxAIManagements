@@ -180,14 +180,16 @@ describe("Astra Session inputs", () => {
       async () => {},
       async (item) => item,
     );
-    await expect(session.run("fixture-only")).rejects.toThrow("pinned Codex");
+    await expect(session.run("fixture-only")).rejects.toThrow(
+      "multi-provider Codex",
+    );
     expect(f.requests.map((r) => r.method)).toEqual(["initialize"]);
     f.child.stdout.end();
   });
 
   it("uses the mounted worker paths and file order on resume and live steering", async () => {
     const f = fixture({
-      initialize: { userAgent: "proboxai/0.178.0 (fixture)" },
+      initialize: { userAgent: "proboxai/0.179.0 (fixture)" },
     });
     const paths = ["clip.wav", "movie.mp4", "photo.png"].map(
       (name) => ".proboxai-attachments-sample/" + name,
