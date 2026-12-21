@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.12.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.12.1**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -11,6 +11,8 @@ Available since refers to the first tracked Git release containing this bounded 
 | Feature / bounded contract                                                                  | Available since | Scope      | Evidence                                                       |
 | ------------------------------------------------------------------------------------------- | --------------- | ---------- | -------------------------------------------------------------- |
 | Atomic account lifecycle and role changes                                                   | 0.2.0-dev.1     | supported  | [Contract](../Docs/admin-atomicity-contracts.md)               |
+| Project agent notifications, account subscriptions, display and read receipts               | 0.12.1          | supported  | [Contract](../Docs/notifications.md)                           |
+| Localized Telegram fallback for unconfirmed project agent alerts                            | 0.12.1          | supported  | [Contract](../Docs/notifications.md)                           |
 | Canonical article publication                                                               | 0.3.0           | foundation | [Contract](../Docs/article-canonical-publication-contracts.md) |
 | Article conflict ballots                                                                    | 0.3.0           | foundation | [Contract](../Docs/article-conflict-ballot-contracts.md)       |
 | Frozen keep-both comparison and bounded pending article coordination                        | 0.3.3           | foundation | [Contract](../Docs/article-keep-both-coordination.md)          |
@@ -124,6 +126,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.12.1**: `refs/tags/v0.12.1`, production, not-deployed.
 - **0.12.0**: `refs/tags/v0.12.0`, production, not-deployed.
 - **0.11.0**: `refs/tags/v0.11.0`, production, not-deployed.
 - **0.10.0**: `refs/tags/v0.10.0`, production, not-deployed.

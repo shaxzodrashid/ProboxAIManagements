@@ -1,6 +1,7 @@
 import { ConflictException } from "@nestjs/common";
 import { Prisma, type EmployeeInteraction } from "@prisma/client";
 import { Tx } from "./employee-access";
+import { notifyAgentOwner } from "./employee-notifications";
 import { fingerprint } from "./employee-contract";
 import type { Interaction } from "../sessions/app-server-session";
 import {
@@ -150,6 +151,16 @@ export async function captureInteraction(
       actorId: pending ? null : step.run.topic.employeeId,
     },
   });
+  if (pending)
+    await notifyAgentOwner(
+      tx,
+      step.run.topic.employee,
+      step.runId,
+      "agent.session",
+      {
+        interactionId: v.id,
+      },
+    );
 }
 export function validateAnswers(
   questions: WorkerQuestion[],

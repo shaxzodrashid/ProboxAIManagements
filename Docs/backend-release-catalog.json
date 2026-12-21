@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.12.1",
+      "gitRef": "refs/tags/v0.12.1",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.12.0",
       "gitRef": "refs/tags/v0.12.0",
       "channel": "production",
@@ -379,6 +385,20 @@
     }
   ],
   "features": [
+    {
+      "id": "agent-browser-notifications",
+      "title": "Project agent notifications, account subscriptions, display and read receipts",
+      "since": "0.12.1",
+      "state": "supported",
+      "contract": "Docs/notifications.md"
+    },
+    {
+      "id": "agent-telegram-notifications",
+      "title": "Localized Telegram fallback for unconfirmed project agent alerts",
+      "since": "0.12.1",
+      "state": "supported",
+      "contract": "Docs/notifications.md"
+    },
     {
       "id": "employee-task-watches",
       "title": "Read-only board checks and scheduled task reports when matches change",

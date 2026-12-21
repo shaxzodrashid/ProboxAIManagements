@@ -167,6 +167,31 @@ export class TelegramService {
     );
   }
 
+  // The durable dispatcher owns retries. Recheck the recipient *after* waiting
+  // behind other bot messages, immediately before the actual outbound call.
+  async sendNotification(
+    chatId: bigint,
+    text: string,
+    keyboard: InlineKeyboardMarkup | undefined,
+    stillCurrent: () => Promise<boolean>,
+  ) {
+    const bot = this.bot;
+    if (!bot)
+      throw new ServiceUnavailableException("Telegram bot is not configured");
+    return this.queued(
+      chatId,
+      async () => {
+        if (!(await stillCurrent())) return false;
+        await bot.api.sendMessage(chatId.toString(), text, {
+          reply_markup: keyboard,
+          link_preview_options: { is_disabled: true },
+        });
+        return true;
+      },
+      0,
+    );
+  }
+
   async sendMessage(
     chatId: bigint,
     text: string,

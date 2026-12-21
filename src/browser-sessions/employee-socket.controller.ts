@@ -55,6 +55,20 @@ export class EmployeeSocketController {
     @Param("projectId", new ParseUUIDPipe({ version: "4" })) id: string,
     @Query("view") view?: string,
   ) {
+    return this.issue(req, id.toLowerCase(), inboxView(view));
+  }
+
+  @Post("notifications/socket-ticket")
+  @HttpCode(200)
+  @Header("Cache-Control", "private, no-store")
+  @ApiOperation({
+    summary: "Subscribe to the signed-in account's notification changes",
+  })
+  notifications(@Req() req: Request) {
+    return this.issue(req, null, "notifications");
+  }
+
+  private async issue(req: Request, projectId: string | null, view: string) {
     const { browserId, actor, deadline } = await this.sessions.authorize(
       req,
       false,
@@ -67,11 +81,10 @@ export class EmployeeSocketController {
         new URL(origin).origin !== origin)
     )
       throw new ServiceUnavailableException("Invalid employee socket origin");
-    const projectId = id.toLowerCase(),
-      ticket = browserSecret();
+    const ticket = browserSecret();
     await this.db.$transaction(async (tx) => {
       try {
-        await employeeAccess(tx, actor, projectId);
+        if (projectId) await employeeAccess(tx, actor, projectId);
       } catch (err) {
         // Distinguish a denied subscription from an older deployment where
         // the entire ticket route is missing and HTTP fallback is appropriate.
@@ -86,7 +99,7 @@ export class EmployeeSocketController {
           digest: browserDigest(ticket),
           browserId,
           projectId,
-          view: inboxView(view),
+          view,
           origin: req.headers.origin!,
           expiresAt: new Date(Math.min(deadline, Date.now() + 30_000)),
         },

@@ -16,6 +16,7 @@ import { ConfigurationTemplatesModule } from "./configuration-templates/configur
 import { AuthorizationModule } from "./authorization/authorization.module";
 import { GroupsModule } from "./groups/groups.module";
 import { BrowserSessionModule } from "./browser-sessions/browser-session.module";
+import { NotificationDispatcher } from "./notifications/notification-dispatcher";
 
 @Module({
   imports: [
@@ -37,5 +38,6 @@ import { BrowserSessionModule } from "./browser-sessions/browser-session.module"
     GroupsModule,
   ],
   controllers: [HealthController],
+  providers: [NotificationDispatcher],
 })
 export class AppModule {}

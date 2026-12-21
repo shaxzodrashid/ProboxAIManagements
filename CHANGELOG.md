@@ -1,5 +1,20 @@
 # Backend changelog
 
+## 0.12.1 — Web and Telegram notifications for project agents
+
+- Show the signed-in owner's recent agent reports, completed assignments,
+  questions, review requests, blockers and Session requests. Recheck project
+  access and hide obsolete requests on every read.
+- Deliver live updates through the existing browser socket. A focused browser
+  can confirm display without marking an alert read or extending sign-in.
+- After 20 seconds without confirmation, the API can notify a verified private
+  Telegram chat in English, Uzbek or Russian. Messages omit the brief and
+  result. Uncertain sends require investigation before any retry.
+- Follow the [app2 rollout](Docs/release-0.12.1-rollout.md) for a direct
+  upgrade from 0.9.1 through 0.12.0. The new migration adds notification
+  delivery records and account-scoped socket tickets. Upgrade the backend
+  before releasing the browser notification center.
+
 ## 0.12.0 — Agent task watches, run history and Spaces article reviews
 
 - Check open, due today or overdue tasks for the project or the agent's

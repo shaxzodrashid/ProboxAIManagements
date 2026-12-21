@@ -17,16 +17,19 @@ import { browserDigest } from "./browser-session.config";
 import { BrowserSessionService } from "./browser-session.service";
 
 const path = "/api/v1/browser/employee/socket";
-type Subscription = { browserId: string; projectId: string; view: InboxView };
+type Subscription = { browserId: string } & (
+  | { projectId: string; view: InboxView }
+  | { projectId: null; view: "notifications" }
+);
 type Watch = {
   userId?: string;
   employeeId?: string;
-  view?: InboxView;
+  view?: Subscription["view"];
   refresh: () => void;
 };
 
-// Each tab has one active project employee. The authenticated socket itself
-// identifies the subscription. It has no command or transcript channel.
+// One authenticated subscription per socket. Account hints and project
+// cursors share the upgrade route, never a command or transcript channel.
 @Injectable()
 export class EmployeeSockets
   implements OnApplicationBootstrap, OnModuleDestroy
@@ -109,8 +112,16 @@ export class EmployeeSockets
     };
     client.on("error", disconnect);
     client.on("end", disconnect);
-    client.on("notification", ({ payload }) => {
-      for (const watch of this.watches.values())
+    client.on("notification", ({ channel, payload }) => {
+      for (const watch of this.watches.values()) {
+        if (channel === "probox_notifications") {
+          if (
+            watch.view === "notifications" &&
+            (!watch.userId || payload === watch.userId)
+          )
+            watch.refresh();
+          continue;
+        }
         if (
           !watch.userId ||
           payload === "scope" ||
@@ -123,10 +134,12 @@ export class EmployeeSockets
                 payload === "settings:" + watch.employeeId)))
         )
           watch.refresh();
+      }
     });
     try {
       await client.connect();
       await client.query("LISTEN probox_employee_inbox");
+      await client.query("LISTEN probox_notifications");
       if (this.listener !== client) return;
       this.listening = true;
       this.heartbeat = setInterval(() => {
@@ -147,7 +160,7 @@ export class EmployeeSockets
   private accept(ws: WebSocket, origin: string) {
     const timeout = setTimeout(() => ws.close(4408), 5000);
     let subscription: Subscription | undefined;
-    let last: string | undefined,
+    let last: string | null | undefined,
       reading = false,
       pending = false;
     let scheduled: NodeJS.Timeout | undefined,
@@ -171,8 +184,13 @@ export class EmployeeSockets
         watch.userId = userId;
         watch.view = subscription.view;
         watch.employeeId = employeeId;
-        if (last !== cursor) {
-          ws.send(JSON.stringify({ type: last ? "changed" : "ready", cursor }));
+        if (cursor === null || last !== cursor) {
+          ws.send(
+            JSON.stringify({
+              type: last === undefined ? "ready" : "changed",
+              cursor: cursor ?? undefined,
+            }),
+          );
           last = cursor;
         }
         clearTimeout(expiry);
@@ -200,7 +218,7 @@ export class EmployeeSockets
     const pulse = setInterval(() => {
       if (!alive) return ws.terminate();
       alive = false;
-      if (last && ws.readyState === WebSocket.OPEN)
+      if (last !== undefined && ws.readyState === WebSocket.OPEN)
         ws.send('{"type":"heartbeat"}');
     }, 30000);
     ws.once("close", () => {
@@ -226,6 +244,7 @@ export class EmployeeSockets
           if (!scope) return ws.close(4408);
           clearTimeout(timeout);
           subscription = scope;
+          watch.view = scope.view;
           this.watches.set(ws, watch);
           void read();
         })
@@ -287,6 +306,14 @@ export class EmployeeSockets
           +token.expiresAt,
           browser.rolling ? Infinity : +browser.absoluteExpiresAt,
         );
+        if (deadline <= Date.now()) throw new UnauthorizedException();
+        if (view === "notifications")
+          return {
+            employeeId: undefined,
+            userId: user.id,
+            cursor: null,
+            deadline,
+          };
         const { e, cursor } = await inboxHead(tx, user, projectId, view);
         if (deadline <= Date.now()) throw new UnauthorizedException();
         return { employeeId: e?.id, userId: user.id, cursor, deadline };

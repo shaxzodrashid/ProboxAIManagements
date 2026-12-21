@@ -36,6 +36,7 @@ import type { Output } from "./employee-routing";
 import { scheduleList } from "./employee-calendar";
 import type { TaskReport, TaskFilter } from "./employee-task-check";
 import { attach, fileRef, type PreparedFile } from "./employee-attachments";
+import { notifyAgentOwner } from "./employee-notifications";
 
 export const stoppedRuns = [...resolvedRuns, "stopping", "needs_verification"];
 export const openWork = ["queued", "leased", "review", "blocked"];
@@ -103,7 +104,14 @@ export async function refreshRun(
   if (stoppedRuns.includes(r.status)) return;
   const steps = await tx.employeeWork.findMany({
     where: { runId: r.id },
-    select: { key: true, kind: true, state: true, dependencies: true },
+    select: {
+      id: true,
+      fence: true,
+      key: true,
+      kind: true,
+      state: true,
+      dependencies: true,
+    },
   });
   const active = steps.some((s) => s.state === "leased");
   const done = new Set(
@@ -124,6 +132,34 @@ export async function refreshRun(
           ? "waiting"
           : "blocked";
   await tx.employeeRun.update({ where: { id: r.id }, data: { status } });
+  if (r.lane === "work") {
+    // Parallel work can still be running when another step needs a decision.
+    for (const step of steps) {
+      if (step.state === "review") {
+        await notifyAgentOwner(
+          tx,
+          e,
+          r.id,
+          step.kind === "question" ? "agent.question" : "agent.review",
+          { workId: step.id, fence: step.fence },
+        );
+      }
+    }
+    if (status === "blocked")
+      await notifyAgentOwner(tx, e, r.id, "agent.blocked");
+    if (completed) {
+      const message = await tx.employeeMessage.findUniqueOrThrow({
+        where: { id: r.messageId },
+        select: { role: true },
+      });
+      await notifyAgentOwner(
+        tx,
+        e,
+        r.id,
+        message.role === "schedule" ? "agent.report" : "agent.completed",
+      );
+    }
+  }
   if (
     completed &&
     r.lane === "work" &&

@@ -1750,17 +1750,26 @@ model ApprovalRequest {
 }
 
 model NotificationDelivery {
-  id        String             @id @default(uuid())
-  userId    String
-  user      User               @relation(fields: [userId], references: [id], onDelete: Cascade)
-  eventType String
-  payload   Json
-  status    NotificationStatus @default(PENDING)
-  attempts  Int                @default(0)
-  sentAt    DateTime?
-  createdAt DateTime           @default(now())
+  id          String             @id @default(uuid())
+  userId      String
+  user        User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspaceId String?
+  dedupeKey   String?
+  eventType   String
+  payload     Json
+  status      NotificationStatus @default(PENDING)
+  attempts    Int                @default(0)
+  channel     String?
+  dueAt       DateTime?          @db.Timestamptz(3)
+  readAt      DateTime?          @db.Timestamptz(3)
+  failureCode String?
+  sentAt      DateTime?
+  createdAt   DateTime           @default(now())
 
+  @@unique([userId, eventType, dedupeKey])
   @@index([status, createdAt])
+  @@index([userId, workspaceId, createdAt, id])
+  @@index([status, dueAt])
 }
 
 model ProfileAudiencePolicy {
@@ -2097,7 +2106,7 @@ model EmployeeInboxClock {
 model EmployeeSocketTicket {
   digest    String   @id
   browserId String
-  projectId String
+  projectId String?
   view      String
   origin    String
   expiresAt DateTime @db.Timestamptz(3)

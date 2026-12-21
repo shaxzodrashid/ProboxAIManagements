@@ -30,6 +30,8 @@ import { PrismaService } from "../src/prisma/prisma.service";
 import { JwtAuthGuard, PermissionsGuard } from "../src/auth/auth.guards";
 import { EmployeesController } from "../src/employees/employees.controller";
 import { startInboxGateway, verifyInboxSocket } from "./employee-inbox-socket";
+import { verifyNotifications } from "./notifications";
+import { notificationInbox } from "../src/notifications/notification-inbox";
 import { EmployeesService } from "../src/employees/employees.service";
 import { ProjectsService } from "../src/projects/projects.service";
 import { EmployeeModel } from "../src/employees/employee-model";
@@ -472,6 +474,9 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
   });
   it("authorizes one-use sockets and catches worker commits and revoked access", async () => {
     await verifyInboxSocket(db, owner, workspaceId, p);
+  });
+  it("delivers private notifications to a foreground receipt or a single Telegram worker", async () => {
+    await verifyNotifications(db, owner, peer, workspaceId, p);
   });
   it("serves only changed inbox rows and resets stale or foreign cursors", async () => {
     const read = async (after?: string) =>
@@ -2835,9 +2840,19 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         ),
       ).not.toContain(task.id);
       const count = await db.employeeMessage.count();
+      const reportCount = () =>
+        db.notificationDelivery.count({
+          where: {
+            userId: owner,
+            eventType: "agent.report",
+            dedupeKey: first.lastRunId,
+          },
+        });
+      expect(await reportCount()).toBe(1);
       await due();
       await Promise.all([worker.tick(), replica.tick()]);
       expect(await db.employeeMessage.count()).toBe(count);
+      expect(await reportCount()).toBe(1);
       expect(await db.employeeSchedule.findUnique({ where })).toMatchObject({
         quietChecks: 1,
         matchCount: 2,
@@ -5205,6 +5220,18 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       });
       expect(approval.state).toBe("pending");
       expect(JSON.stringify(approval)).not.toContain("demo");
+      const sessionAlerts = async () =>
+        (
+          await notificationInbox(db, { id: owner, workspaceId }, "en")
+        ).items.filter(
+          (item) =>
+            item.eventType === "agent.session" &&
+            item.path.endsWith(a.messageId),
+        );
+      expect(await sessionAlerts()).toHaveLength(2);
+      expect(JSON.stringify(await sessionAlerts())).not.toMatch(
+        /demo|synthetic policy/,
+      );
       const inbox = (await api().get(root).expect(200)).body;
       expect(
         inbox.runs
@@ -5237,6 +5264,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           answers: { policy: "Synthetic B" },
         })
         .expect(201);
+      expect(await sessionAlerts()).toEqual([]);
       const events = (await api().get(root).expect(200)).body.runs.find(
         (r: any) => r.id === a.runId,
       ).activity;
