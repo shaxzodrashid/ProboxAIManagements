@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Archive-only recovery for app2. Never fetch or recompile the private CLI.
-# --check tests the package and launchers without changing the selected release.
+# --check tests the package, launchers and available v0.12.1 test dependencies.
 # --deploy also performs the pinned 0.12.1 rollout, with its original safety checks.
 set -Eeuo pipefail
 umask 077
@@ -8,6 +8,8 @@ fail() { echo "STOP: $*" >&2; exit 1; }
 [[ $EUID == 0 && $# == 1 && ( $1 == --check || $1 == --deploy ) ]] || fail "Expected root and --check or --deploy"
 mode=$1
 release=2464162570e33d27ca0b6044491906bca72399a6
+# The operator gate and its corrected fixture are separate from the API tag.
+checks=96f1c5f32d418ea2a049ed14cc98c09d5427f91b
 digest=8b148f1da02b766cf6fe9600c1472cde0e3c3553726084844383176fd59eabff
 phase=initialization
 progress() { phase=$1; printf '==> %s\n' "$phase" >&2; }
@@ -159,11 +161,41 @@ else
   echo "No project worker image configured. Only the host launcher was checked."
 fi
 echo "CLI CHECK OK: $expected at $fork"
+ref cat-file -e "$checks^{commit}" || fail "Fetch the full codex/app2-codex-resume branch before retrying"
+stage=$(api mktemp -d "$state/cli-stage.XXXXXXXX")
+# Catch CLI incompatibilities in seconds on a retry. Only borrow installed
+# packages from a completed preparation of this exact API. Never activate it.
+tested=no
+for prior in "$state/releases/$release".*; do
+  [[ -d $prior && ! -L $prior && -f $prior/.deployment-commit &&
+     -f $prior/dist/main.js && -x $prior/node_modules/.bin/jest &&
+     $(cat "$prior/.deployment-commit") == "$release" ]] || continue
+  progress "Checking Astra audio and Persistent before preparing the API"
+  smoke=$stage/astra
+  api mkdir "$smoke"
+  ref archive "$release" package.json tsconfig.json src deploy/proboxai-context | api tar -x -C "$smoke"
+  ref archive "$checks" test/app-server-real.integration.spec.ts | api tar -x -C "$smoke"
+  api ln -s "$prior/node_modules" "$smoke/node_modules"
+  api bash -euo pipefail -c '
+    source /srv/proboxai/operator/config.sh
+    cd -- "$1"
+    exec env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
+      PROBOXAI_APP_SERVER_TEST_BIN="$2/bin/codex" \
+      pnpm exec jest --runInBand --runTestsByPath test/app-server-real.integration.spec.ts \
+      -t "Astra audio and persistent reasoning"
+  ' _ "$smoke" "$bundle"
+  echo "ASTRA CHECK OK: verified native WAV and Persistent against the packaged CLI"
+  tested=yes
+  break
+done
+if [[ $tested != yes ]]; then
+  echo "No previously prepared 0.12.1 dependencies. The required Astra test runs during deployment."
+fi
 if [[ $mode == --check ]]; then exit 0; fi
 if [[ $before == "$release" ]]; then verify; exit 0; fi
 progress "Staging API 0.12.1 and checking the current release"
-stage=$(api mktemp -d "$state/cli-stage.XXXXXXXX")
-ref archive "$release" deploy.sh prisma scripts/inspect-employee-rollout.mjs | api tar -x -C "$stage"
+ref archive "$release" prisma scripts/inspect-employee-rollout.mjs | api tar -x -C "$stage"
+ref archive "$checks" deploy.sh | api tar -x -C "$stage"
 api ln -s "$previous/node_modules" "$stage/node_modules"
 api ln -s "$previous/dist" "$stage/dist"
 exec 8>/run/lock/proboxai-app2-cutover.lock
