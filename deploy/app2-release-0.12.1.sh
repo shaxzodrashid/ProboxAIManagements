@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
-# Run on app2 as root with the independently verified backend commit.
+# Archive-only recovery for app2. Never fetch or recompile the private CLI.
+# --check tests the package and launchers without changing the selected release.
+# --deploy also performs the pinned 0.12.1 rollout, with its original safety checks.
 set -Eeuo pipefail
 umask 077
 fail() { echo "STOP: $*" >&2; exit 1; }
-[[ $EUID == 0 && $# == 1 && $1 =~ ^[a-f0-9]{40}$ ]] || fail "Expected root and the full v0.12.1 commit"
-release=$1
+[[ $EUID == 0 && $# == 1 && ( $1 == --check || $1 == --deploy ) ]] || fail "Expected root and --check or --deploy"
+mode=$1
+release=2464162570e33d27ca0b6044491906bca72399a6
+digest=8b148f1da02b766cf6fe9600c1472cde0e3c3553726084844383176fd59eabff
+phase=initialization
+progress() { phase=$1; printf '==> %s\n' "$phase" >&2; }
+trap 'echo "STOP during $phase (line $LINENO, exit $?). No CLI rebuild was requested." >&2' ERR
 fork=9b7255d0941f579890f03f9339a2fb57b03e5454
 repo=/srv/proboxai/api
 state=/srv/proboxai/deploy
@@ -19,14 +26,20 @@ runtime() {
     --env-file=/etc/proboxai/anthropic.env --env-file=/etc/proboxai/telegram.env "$@"
 }
 cd /
+# Relay the service user's diagnostics through this unit on hosts with separate journals.
+exec > >(cat) 2>&1
+progress "Checking the selected API and deployment lock"
 exec 9>/run/lock/proboxai-codex-overnight.lock
 flock -n 9 || fail "A CLI rollout is already running"
 tag=refs/tags/v0.12.1
-ref fetch --quiet origin refs/heads/main:refs/remotes/origin/main "$tag:$tag"
-[[ $(ref cat-file -t "$tag") == tag && $(ref rev-parse "$tag^{commit}") == "$release" &&
-   $(ref rev-parse origin/main) == "$release" ]] || fail "Unexpected API release"
-[[ $(ref branch --show-current) = main && -z $(ref status --porcelain) ]] || fail "Preserve API checkout changes first"
-ref merge-base --is-ancestor HEAD "$release" || fail "API checkout diverged"
+if [[ $mode == --deploy ]]; then
+  progress "Checking API v0.12.1 against origin/main and the annotated release tag"
+  ref fetch --quiet origin refs/heads/main:refs/remotes/origin/main "$tag:$tag"
+  [[ $(ref cat-file -t "$tag") == tag && $(ref rev-parse "$tag^{commit}") == "$release" &&
+     $(ref rev-parse origin/main) == "$release" ]] || fail "API main or tag changed. Review the new release first."
+  [[ $(ref branch --show-current) = main && -z $(ref status --porcelain) ]] || fail "Preserve API checkout changes first"
+  ref merge-base --is-ancestor HEAD "$release" || fail "API checkout diverged"
+fi
 before=$(cat "$state/current/.deployment-commit")
 case $before in
   f115eb5a53faddcb5e4d82f4c91269dfe80ad302|1ede4d1b8c3c86b9e0b7ca08b801379b8205de53|a0525edc6e919f0036b39e85f3d50af7671bd117|c33daf3e8ec9ef4a4d47469bb4a83b63dc6c22df|"$release") ;;
@@ -38,6 +51,7 @@ bundle=$base/0.179.0-$fork
 
 verify() {
   local url browser code
+  progress "Verifying the selected API, CLI, readiness and notification routes"
   cd "$state/current"
   [[ $(cat .deployment-commit) == "$release" && $(readlink -e .codex-runtime) == "$bundle" ]] || fail "Unexpected active API or CLI"
   runtime scripts/inspect-employee-rollout.mjs ready
@@ -67,8 +81,8 @@ verify() {
   done
   echo "APP2 OK: API 0.12.1 at $release, Session CLI 0.179.0 at $fork"
 }
-if [[ $before == "$release" ]]; then verify; exit 0; fi
 
+progress "Reading the service environment and checking employee lanes"
 cd "$state/current"
 previous=$(pwd -P)
 [[ $previous == "$state/releases/"* ]] || fail "Unexpected active release"
@@ -76,78 +90,86 @@ runtime -e '
   if (process.env.PROBOXAI_EMPLOYEE_WORKER==="off" || (process.env.PROBOXAI_EMPLOYEE_LANE ?? "both")!=="both")
     throw Error("Separate employee consumers must be drained and upgraded together");
 '
-stage=$(api mktemp -d "$state/cli-stage.XXXXXXXX")
-build_stage=
+stage=
+tmp=
 cleanup() {
-  if [[ -n $build_stage ]]; then rm -rf -- "$build_stage"; fi
-  api rm -rf -- "$stage"
+  if [[ -n $tmp ]]; then rm -rf -- "$tmp"; fi
+  if [[ -n $stage ]]; then api rm -rf -- "$stage"; fi
 }
 trap cleanup EXIT
+
+progress "Verifying the completed Codex 0.179.0 archive (no compilation)"
+work=/srv/proboxai-codex-build/$fork/work
+archive=codex-0.179.0-${fork:0:12}-static.tar.gz
+[[ -f $work/$archive && ! -L $work/$archive ]] || fail "Missing $work/$archive. Restore the completed archive before retrying."
+printf '%s  %s\n' "$digest" "$work/$archive" | sha256sum -c - || fail "Archive differs from the completed build"
+if [[ $mode == --deploy && ! -d $base ]]; then install -d -m 0755 "$base"; fi
+if [[ -e $base || -L $base ]]; then
+  [[ -d $base && ! -L $base && $(stat -c %u "$base") == 0 ]] || fail "Expected root-owned CLI releases"
+fi
+if [[ ! -e $bundle && ! -L $bundle ]]; then
+  if [[ $mode == --check ]]; then
+    tmp=$(mktemp -d /srv/proboxai-cli-check.XXXXXXXX)
+  else
+    tmp=$(mktemp -d "$base/.stage.XXXXXXXX")
+  fi
+  tar xzf "$work/$archive" --no-same-owner -C "$tmp"
+  printf '%s  %s\n' "$digest" "$archive" > "$tmp/.archive-sha256"
+  chmod -R a+rX,go-w "$tmp"
+  if [[ $mode == --check ]]; then
+    bundle=$tmp
+  else
+    mv -T "$tmp" "$bundle"
+    tmp=
+  fi
+fi
+[[ -d $bundle && ! -L $bundle && $(stat -c %u "$bundle") == 0 ]] || fail "Expected a root-owned CLI package"
+printf '%s  %s\n' "$digest" "$archive" | cmp - "$bundle/.archive-sha256" || fail "Installed CLI receipt mismatch"
+tar xOzf "$work/$archive" bin/codex | cmp - "$bundle/bin/codex" || fail "Installed CLI does not match the archive"
+expected="codex-cli 0.179.0"
+progress "Testing the packaged CLI as proboxai"
+[[ $(api "$bundle/bin/codex" --version) == "$expected" ]] || fail "Packaged CLI did not report $expected"
+progress "Testing the configured host launcher"
+launcher=$(runtime -p 'process.env.PROBOXAI_BIN || "proboxai"')
+host_version=$(api env -i PATH="$PATH" HOME="$home" PROBOXAI_CODEX_BIN="$bundle/bin/codex" "$launcher" --version) ||
+  fail "Host launcher failed. Check PROBOXAI_BIN and access to the release directory."
+[[ $host_version == "$expected" ]] || fail "PROBOXAI_BIN must honor PROBOXAI_CODEX_BIN and report $expected"
+
+# Match PluginWorker.dockerEnvironment and the rootless daemon used on app2.
+image=$(runtime -p 'process.env.PROBOXAI_PLUGIN_IMAGE || ""')
+if [[ -n $image ]]; then
+  progress "Checking the project worker's rootless Docker socket and image"
+  uid=$(id -u proboxai)
+  socket=$(runtime -p 'process.env.PROBOXAI_PLUGIN_DOCKER_HOST || (process.env.DOCKER_CONTEXT ? "" : process.env.DOCKER_HOST) || ""')
+  [[ $socket == "unix:///run/user/$uid/docker.sock" ]] || fail "Check PROBOXAI_PLUGIN_DOCKER_HOST. Expected the proboxai rootless socket."
+  [[ $image != -* ]] || fail "Invalid plugin image"
+  worker() { api env -i HOME="$home" PATH="$PATH" XDG_RUNTIME_DIR="/run/user/$uid" DOCKER_HOST="$socket" docker "$@"; }
+  security=$(worker info --format '{{json .SecurityOptions}}') || fail "Cannot query the worker Docker service"
+  [[ $security == *name=rootless* ]] || fail "Expected the rootless Docker service"
+  worker image inspect "$image" >/dev/null || fail "Configured plugin image missing on the rootless daemon"
+  progress "Testing the CLI mounted read-only in the project worker"
+  worker_version=$(worker run --rm --pull=never --network=none --read-only --cap-drop=ALL \
+    --security-opt=no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+    --tmpfs /profile/.codex:rw,nosuid,nodev,uid=1000,gid=1000,mode=0700 \
+    --env HOME=/profile --env CODEX_HOME=/profile/.codex --workdir /tmp \
+    --mount "type=bind,source=$bundle,target=/opt/proboxai/codex,readonly" \
+    --entrypoint /opt/proboxai/codex/bin/codex "$image" --version) || fail "Worker failed to launch the mounted CLI"
+  [[ $worker_version == "$expected" ]] || fail "Unexpected worker CLI version"
+else
+  echo "No project worker image configured. Only the host launcher was checked."
+fi
+echo "CLI CHECK OK: $expected at $fork"
+if [[ $mode == --check ]]; then exit 0; fi
+if [[ $before == "$release" ]]; then verify; exit 0; fi
+progress "Staging API 0.12.1 and checking the current release"
+stage=$(api mktemp -d "$state/cli-stage.XXXXXXXX")
 ref archive "$release" deploy.sh prisma scripts/inspect-employee-rollout.mjs | api tar -x -C "$stage"
 api ln -s "$previous/node_modules" "$stage/node_modules"
 api ln -s "$previous/dist" "$stage/dist"
-
-# Reuse the completed 0.11.0 build, or join its pinned Docker job.
-work=/srv/proboxai-codex-build/$fork/work
-archive=codex-0.179.0-${fork:0:12}-static.tar.gz
-if [[ ! -f $work/$archive || ! -f $work/SHA256SUMS ]]; then
-  # Reuse the service user's GitHub transport and credential helper for the private fork.
-  remote=$(ref remote get-url origin)
-  remote=${remote/ProboxAIManagements/ProboxAI}
-  remote=${PROBOX_CLI_REMOTE:-$remote}
-  [[ $remote == *ProboxAI.git || $remote == */ProboxAI || $remote == /* ]] || fail "Supply PROBOX_CLI_REMOTE for this host"
-  echo "Fetching codex/proboxai at $fork"
-  api git init --bare -q "$stage/fork.git"
-  api git -C "$stage/fork.git" fetch --no-tags --depth=1 "$remote" "$fork" || fail "CLI fetch failed. Check proboxai read access or set PROBOX_CLI_REMOTE to the local bare clone."
-  [[ $(api git -C "$stage/fork.git" rev-parse --verify 'FETCH_HEAD^{commit}') == "$fork" ]] || fail "Unexpected CLI commit"
-
-  # Only Git objects cross the user boundary. Do not run root Git or shell
-  # commands against a repository or working tree owned by the service account.
-  build_stage=$(mktemp -d /srv/proboxai-cli-build.XXXXXXXX)
-  source_repo=$build_stage/source
-  git init -q "$source_repo"
-  api git -C "$stage/fork.git" pack-objects --stdout --revs <<<"$fork" |
-    git -C "$source_repo" index-pack --stdin >/dev/null
-  printf '%s\n' "$fork" > "$source_repo/.git/shallow"
-  git -C "$source_repo" fsck --full --no-reflogs "$fork"
-  git -C "$source_repo" checkout -q --detach "$fork"
-  [[ $(git -C "$source_repo" rev-parse HEAD) == "$fork" ]] || fail "Unexpected CLI checkout"
-  echo "Verified isolated CLI checkout at $fork"
-  bash "$source_repo/scripts/build_app2_candidate.sh" "$build_stage"
-fi
-(cd "$work" && [[ $(awk '{print $2}' SHA256SUMS) == "$archive" ]] && sha256sum -c SHA256SUMS) || fail "Invalid CLI archive"
-if [[ ! -d $base ]]; then install -d -m 0755 "$base"; fi
-[[ $(stat -c %u "$base") = 0 && ! -L $base ]] || fail "Expected root-owned CLI releases"
-if [[ ! -e $bundle ]]; then
-  tmp=$(mktemp -d "$base/.stage.XXXXXXXX")
-  tar xzf "$work/$archive" --no-same-owner -C "$tmp"
-  cp "$work/SHA256SUMS" "$tmp/.archive-sha256"
-  chmod -R a+rX,go-w "$tmp"
-  mv -T "$tmp" "$bundle"
-fi
-[[ ! -L $bundle && $(stat -c %u "$bundle") == 0 ]] || fail "Expected a root-owned CLI package"
-cmp "$bundle/.archive-sha256" "$work/SHA256SUMS"
-tar xOzf "$work/$archive" bin/codex | cmp - "$bundle/bin/codex"
-[[ $(api "$bundle/bin/codex" --version) = "codex-cli 0.179.0" ]] || fail "Unexpected package"
-# Exercise the configured launcher and the rootless project worker without keys or a model call.
-runtime - "$bundle" <<'NODE'
-const {execFileSync}=require("node:child_process");
-const root=process.argv[2];
-const {PATH,HOME,DOCKER_HOST,XDG_RUNTIME_DIR,PROBOXAI_PLUGIN_IMAGE:image,PROBOXAI_BIN}=process.env;
-function verify(bin,args,environment) {
-  const out=execFileSync(bin,args,{encoding:"utf8",timeout:60000,env:environment});
-  if (out.trim()!=="codex-cli 0.179.0") throw Error("Launcher did not select the new CLI");
-}
-verify(PROBOXAI_BIN || "proboxai",["--version"],{PATH,HOME,PROBOXAI_CODEX_BIN:root+"/bin/codex"});
-if(image) verify("docker",["run","--rm","--pull=never","--network=none","--read-only","--cap-drop=ALL",
-  "--security-opt=no-new-privileges","--tmpfs","/tmp:rw,nosuid,nodev","--mount",
-  "type=bind,source="+root+",target=/opt/proboxai/codex,readonly",
-  "--entrypoint","/opt/proboxai/codex/bin/codex",image,"--version"],{PATH,HOME,DOCKER_HOST,XDG_RUNTIME_DIR});
-NODE
 exec 8>/run/lock/proboxai-app2-cutover.lock
 flock -n 8 || fail "Another app2 cutover is running"
 [[ $(cat "$state/current/.deployment-commit") == "$before" &&
-   $(ref ls-remote origin refs/heads/main | cut -f1) == "$release" ]] || fail "API changed during CLI build"
+   $(ref ls-remote origin refs/heads/main | cut -f1) == "$release" ]] || fail "API changed during verification"
 app2_pg_backup() {
   local backup=${1:?backup directory required} image
   local -a engine=(docker -H unix:///var/run/docker.sock)
@@ -211,23 +233,27 @@ api touch "$state/deploy.lock"
 exec 7<"$state/deploy.lock"
 flock -n 7 || fail "Another deployment is running"
 [[ $(readlink -e "$state/current") == "$previous" ]] || fail "Selected release changed"
-systemctl is-active --quiet proboxai.service || fail "API stopped during CLI build"
+systemctl is-active --quiet proboxai.service || fail "API stopped during verification"
 cli="$previous/node_modules/prisma/build/index.js"
+progress "Checking pending migrations, active turns and employee leases"
 pending=$(preflight)
 echo "Pending migrations: $pending"
 if [[ $pending != none ]]; then
   install -d -m 0700 /var/backups/proboxai-rollouts
   backup=$(mktemp -d /var/backups/proboxai-rollouts/agents.XXXXXXXX)
+  progress "Backing up PostgreSQL and checking the restored data stream"
   app2_pg_backup "$backup"
   echo "Verified database backup: $backup/database.dump"
   recheck=$(preflight)
   [[ $recheck == "$pending" ]] || fail "Preflight changed during backup"
+  progress "Applying the verified API migrations"
   runtime "$cli" migrate deploy --schema "$stage/prisma/schema.prisma"
 fi
 runtime "$cli" migrate status --schema "$stage/prisma/schema.prisma"
 runtime "$stage/scripts/inspect-employee-rollout.mjs" idle
 # deploy.sh takes the same lock for preparation, activation and rollback.
 flock -u 7
+progress "Preparing, testing and activating API 0.12.1 with the existing CLI"
 api bash -euo pipefail -c '
   source /srv/proboxai/operator/config.sh
   [[ $PROBOX_DEPLOY_REPO == "$2" && $PROBOX_DEPLOY_STATE == "$3" ]]
