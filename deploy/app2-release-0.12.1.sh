@@ -49,7 +49,28 @@ case $before in
 esac
 systemctl is-active --quiet proboxai.service || fail "API is not running"
 base=/srv/proboxai-codex-releases
-bundle=$base/0.179.0-$fork
+# Keep previous CLI selections immutable. Both host and worker mount this one
+# package, including the original archive's complete executable/resource tree.
+bundle=$base/0.179.0-$fork-managed-v1
+
+session_launcher() {
+  cat <<'LAUNCHER'
+#!/bin/sh
+set -eu
+# This build pins Persistent as "disabled" before managed catalog validation.
+# Use the selected effort on each request and let Codex encode it afterwards.
+if [ "${1-}" = app-server ] && [ -n "${CODEX_PROVIDER_CATALOG-}" ]; then
+  provider=
+  for arg do
+    case "$arg" in model_provider=*) provider=${arg#model_provider=} ;; esac
+  done
+  case "$provider" in
+    '"openai"'|openai) set -- "$@" -c features.reasoning_effort_override=false ;;
+  esac
+fi
+exec "${0%/*}/../package/bin/codex" "$@"
+LAUNCHER
+}
 
 verify() {
   local url browser code
@@ -115,7 +136,10 @@ if [[ ! -e $bundle && ! -L $bundle ]]; then
   else
     tmp=$(mktemp -d "$base/.stage.XXXXXXXX")
   fi
-  tar xzf "$work/$archive" --no-same-owner -C "$tmp"
+  mkdir "$tmp/package" "$tmp/bin"
+  tar xzf "$work/$archive" --no-same-owner -C "$tmp/package"
+  session_launcher > "$tmp/bin/codex"
+  chmod 0555 "$tmp/bin/codex"
   printf '%s  %s\n' "$digest" "$archive" > "$tmp/.archive-sha256"
   chmod -R a+rX,go-w "$tmp"
   if [[ $mode == --check ]]; then
@@ -127,7 +151,8 @@ if [[ ! -e $bundle && ! -L $bundle ]]; then
 fi
 [[ -d $bundle && ! -L $bundle && $(stat -c %u "$bundle") == 0 ]] || fail "Expected a root-owned CLI package"
 printf '%s  %s\n' "$digest" "$archive" | cmp - "$bundle/.archive-sha256" || fail "Installed CLI receipt mismatch"
-tar xOzf "$work/$archive" bin/codex | cmp - "$bundle/bin/codex" || fail "Installed CLI does not match the archive"
+session_launcher | cmp - "$bundle/bin/codex" || fail "Managed Session launcher mismatch"
+tar xOzf "$work/$archive" bin/codex | cmp - "$bundle/package/bin/codex" || fail "Installed CLI does not match the archive"
 expected="codex-cli 0.179.0"
 progress "Testing the packaged CLI as proboxai"
 [[ $(api "$bundle/bin/codex" --version) == "$expected" ]] || fail "Packaged CLI did not report $expected"
@@ -170,7 +195,7 @@ for prior in "$state/releases/$release".*; do
   [[ -d $prior && ! -L $prior && -f $prior/.deployment-commit &&
      -f $prior/dist/main.js && -x $prior/node_modules/.bin/jest &&
      $(cat "$prior/.deployment-commit") == "$release" ]] || continue
-  progress "Checking Astra audio and Persistent before preparing the API"
+  progress "Checking Astra audio and Persistent with the managed OpenAI launcher"
   smoke=$stage/astra
   api mkdir "$smoke"
   ref archive "$release" package.json tsconfig.json src deploy/proboxai-context | api tar -x -C "$smoke"
