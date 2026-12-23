@@ -9,7 +9,16 @@ Signed-in users can open **Alerts** from the main navigation on any project or a
 3. A visible, focused tab with activity in the last five minutes confirms rendered alerts with `POST /api/v1/browser/notifications/displayed`. Reading uses `POST /api/v1/browser/notifications/read`. Both accept `{ "ids": ["<uuid>"] }` for up to 50 entries, require the browser CSRF token and are idempotent. Neither extends the idle deadline. Reading also confirms delivery if still pending.
 4. After 20 seconds without confirmation, the API process can claim Telegram delivery. The database arbitrates across tabs and replicas. A successful send leaves the web entry unread. A missing private link, revoked access or failed send never counts as successful Telegram delivery. An ambiguous send must not be replayed automatically.
 
-The first producer is the owner's project agent. Links open the authorized run via `/projects/:projectId/employee?message=:messageId`. Scheduled reports, completed assignments, blockers and decisions are eligible. Routine chat, progress, automatic decisions and unchanged task checks stay quiet.
+Project agents link to the private message at `/projects/:projectId/employee?message=:messageId`. Scheduled reports, completed assignments, questions and decisions are eligible. Ordinary conversation, progress, successful automatic approvals and unchanged task checks stay quiet.
+
+### Agent failures
+
+The server writes a private explanation and an alert in the same transaction. This also works when the model that normally writes replies is unavailable. The alert contains the agent and project names, a localized title and a link. Only the private conversation contains the detailed explanation.
+
+- A blocked step or automatic denial alerts the owner even if another step can still run. A failed attempt to answer a message has its own alert. A human's own decline remains in the activity history.
+- Short transient errors appear in Work and evidence. A retry scheduled at least 30 seconds away, a repeated failure, or an unavailable configuration, executor, dependency or daily budget generates one delay message per step. Ordinary Session polls and export checkpoints stay quiet.
+- An unconfirmed stop calls for checking the linked Session. A schedule that fails to start generates one delay message for the occurrence and preserves its previous comparison.
+- The inbox and Telegram dispatcher recheck the source before delivery. Alerts for resolved failures, replaced revisions and completed retries disappear from the active feed. The original private messages remain in the conversation as history.
 
 ## Adding a producer
 
@@ -17,7 +26,7 @@ Follow `src/employees/employee-notifications.ts`. Register event titles and a pr
 
 ## Rollout
 
-1. Apply `20261221140000_notifications`, regenerate Prisma and update API instances before the employee workers and web client. Keep the existing browser session configuration and socket proxy. Set `BROWSER_EMPLOYEE_SOCKET_ORIGIN` if the socket uses a separate WSS origin.
+1. Apply `20261221140000_notifications` followed by `20261222120000_agent_failure_alerts`, regenerate Prisma and update API instances before the employee workers and web client. Keep the existing browser session configuration and socket proxy. Set `BROWSER_EMPLOYEE_SOCKET_ORIGIN` if the socket uses a separate WSS origin.
 2. Telegram requires `TELEGRAM_BOT_TOKEN` and a verified private chat linked to the recipient's own Telegram user ID. Only the localized event title and optional link go to Telegram. The button uses the first non-loopback HTTPS origin from `BROWSER_SESSION_ORIGINS` or the legacy `BROWSER_SESSION_ORIGIN`. Without one, the bot omits the button.
 3. Configured API instances check for due rows every two seconds. Explicit 429 and 5xx rejections allow up to four attempts with backoff. A timeout or an unresolved five-minute claim records `OUTCOME_UNKNOWN` for investigation. Unlinked users retain their alerts on the web.
 

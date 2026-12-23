@@ -12,6 +12,14 @@ import { resolvedRuns } from "./employee-contract";
 import { sessionEvidence } from "./employee-session-policy";
 import { resolveSources, sourceRefs } from "./employee-search";
 
+import {
+  failureCode,
+  failureText,
+  planningFacts,
+  planningText,
+  stepFailure,
+} from "./employee-failures";
+
 export type Language = "en" | "uz" | "ru";
 
 // Explicit API operations and slash commands are authoritative. No wording,
@@ -76,7 +84,6 @@ const labels = {
     needsReview: "Please review the proposed action in the inbox.",
     verify: "Check the Session before starting another attempt.",
     pausedMessage: "I’m paused. You can resume work in my settings.",
-    rate: "The provider has temporarily limited requests.",
     plans: "I’m planning the next steps.",
     queued: "Queued",
     waiting: "Waiting for you",
@@ -108,16 +115,9 @@ const labels = {
       document: "Preparing a download",
       schedule: "Preparing a schedule",
     },
-    setup: "Waiting for setup",
-    source: "Source changed",
-    access: "Access changed",
-    model: "Model unavailable",
     question: "Question",
     denied: "Declined",
     saving: "The approved file is being saved.",
-    refused: "The model declined this request.",
-    invalid: "The model didn’t return a usable result.",
-    dependency: "A required service is unavailable.",
   },
   uz: {
     running: "Ishlayapman",
@@ -128,7 +128,6 @@ const labels = {
     verify: "Qayta urinishdan oldin seansni tekshiring.",
     pausedMessage:
       "Ishni vaqtincha to‘xtatdim. Sozlamalarimdan davom ettirishingiz mumkin.",
-    rate: "Provayder so‘rovlarni vaqtincha chekladi.",
     plans: "Keyingi qadamlarni rejalashtiryapman.",
     queued: "Navbatda",
     waiting: "Javobingizni kutyapman",
@@ -159,16 +158,9 @@ const labels = {
       document: "Fayl tayyorlash",
       schedule: "Jadvalni tayyorlash",
     },
-    setup: "Sozlash kerak",
-    source: "Manba o‘zgardi",
-    access: "Ruxsat o‘zgardi",
-    model: "Model mavjud emas",
     question: "Savol",
     denied: "Rad etildi",
     saving: "Tasdiqlangan fayl saqlanmoqda.",
-    refused: "Model bu so‘rovni rad etdi.",
-    invalid: "Modeldan yaroqli natija olinmadi.",
-    dependency: "Kerakli xizmat ishlamayapti.",
   },
   ru: {
     running: "В работе",
@@ -178,7 +170,6 @@ const labels = {
     needsReview: "Проверьте предложенное действие в чате.",
     verify: "Проверьте сеанс перед повторной попыткой.",
     pausedMessage: "Работа приостановлена. Продолжить можно в моих настройках.",
-    rate: "Провайдер временно ограничил запросы.",
     plans: "Планирую следующие шаги.",
     queued: "В очереди",
     waiting: "Жду вашего ответа",
@@ -209,16 +200,9 @@ const labels = {
       document: "Подготовка файла",
       schedule: "Подготовка расписания",
     },
-    setup: "Необходима настройка",
-    source: "Источник изменился",
-    access: "Доступ изменился",
-    model: "Модель недоступна",
     question: "Вопрос",
     denied: "Отклонено",
     saving: "Сохраняю одобренный файл.",
-    refused: "Модель отклонила этот запрос.",
-    invalid: "Не удалось получить пригодный результат от модели.",
-    dependency: "Нужный сервис недоступен.",
   },
 };
 export function cancellationText(status: string, language: Language) {
@@ -266,6 +250,7 @@ export async function workProgress(
   e: ProjectEmployee,
   focus?: Pick<EmployeeRun, "initiativeId"> | null,
   topicId?: string,
+  language: Language = "en",
 ) {
   const where: Prisma.EmployeeRunWhereInput = {
     lane: "work",
@@ -287,11 +272,26 @@ export async function workProgress(
         revision: true,
         updatedAt: true,
         message: { select: { text: true } },
+        // A successful retry replaces the transient result. For one selected
+        // revision retain a bounded account of the preceding failures.
+        ...(focus
+          ? {
+              events: {
+                where: { event: { in: ["retry", "blocked", "denied"] } },
+                orderBy: { id: "desc" as const },
+                take: 8,
+                select: { workId: true, reason: true, at: true },
+              },
+            }
+          : {}),
         work: {
           orderBy: [{ createdAt: "asc" }, { id: "asc" }],
           select: {
+            id: true,
             state: true,
             kind: true,
+            decision: true,
+            attempts: true,
             leaseUntil: true,
             dueAt: true,
             result: true,
@@ -337,11 +337,10 @@ export async function workProgress(
     total,
     paused: e.paused || undefined,
     items: rows.map((r) => {
-      const visible = r.work.filter((s) => s.kind !== "route");
-      // Keep active continuation plans visible when a previous round finished.
-      const steps = visible.some((s) => s.kind !== "plan")
-        ? visible.filter((s) => s.kind !== "plan" || s.state !== "done")
-        : visible;
+      // Use the same timeline as Work and evidence, including completed plans.
+      const steps = r.work.filter(
+        (s) => s.kind !== "route" || s.state !== "done",
+      );
       const done = new Set(
         r.work.filter((w) => w.state === "done").map((w) => w.key),
       );
@@ -389,26 +388,68 @@ export async function workProgress(
           s.kind === "question" ||
           s.interactions.some((i) => i.kind === "question"),
       );
+      const title = Array.from(
+        historyText(r.message.text).replace(/\s+/gu, " ").trim(),
+      );
+      const issueCode = blocked ? stepFailure(blocked) : null;
+      const seen = new Set<string>();
+      const recentFailures = (r.events ?? []).flatMap((event) => {
+        const step = r.work.find((s) => s.id === event.workId);
+        const reason = failureCode(event.reason);
+        const key = event.workId + ":" + reason;
+        if (step?.state !== "done" || !reason || seen.has(key)) return [];
+        seen.add(key);
+        return [
+          {
+            at: event.at,
+            stage: step.kind,
+            reason,
+            explanation: failureText(reason, language),
+            recovered: true,
+          },
+        ];
+      });
+      const failure =
+        r.status === "needs_verification"
+          ? {
+              stage: "session",
+              reason: "SESSION_STOP_UNCONFIRMED",
+              explanation: failureText("SESSION_STOP_UNCONFIRMED", language),
+            }
+          : !closed && blocked
+            ? {
+                stage: blocked.kind,
+                attempts: blocked.attempts,
+                reason: issueCode,
+                explanation: failureText(issueCode, language),
+                ...(blocked.kind === "plan"
+                  ? { facts: planningFacts(steps) }
+                  : {}),
+              }
+            : undefined;
       return {
         id: r.id,
         revision: r.revision,
         updatedAt: r.updatedAt,
         status,
-        brief: historyText(r.message.text).replace(/\s+/gu, " ").slice(0, 120),
+        brief:
+          title.length > 240
+            ? title.slice(0, 239).join("") + "…"
+            : title.join(""),
         completed: steps.filter((w) => w.state === "done").length,
         steps: steps.length,
         review: review.length,
         question,
         step: closed ? null : current?.kind,
         retryAt: status === "queued" ? nextRetry(queued, new Date()) : null,
-        // No worker prose or evidence can escape into a permanent progress message.
+        ...(failure ? { failure } : {}),
+        ...(recentFailures.length ? { recentFailures } : {}),
         reason:
-          !closed &&
-          current?.result &&
-          /^[A-Z_]{3,64}$/.test(current.result) &&
-          ["queued", "blocked", "denied"].includes(current.state)
-            ? current.result
-            : null,
+          !closed && current?.state === "queued"
+            ? current.result === "SAVING_SESSION_OUTPUT"
+              ? current.result
+              : failureCode(current.result)
+            : (failure?.reason ?? null),
       };
     }),
   };
@@ -660,42 +701,6 @@ export function activityText(
   return lines.join("\n\n");
 }
 
-function progressReason(code: string, copy: (typeof labels)[Language]) {
-  switch (code) {
-    case "MODEL_UNCONFIGURED":
-    case "EMPLOYEE_EXECUTOR_UNAVAILABLE":
-      return copy.setup;
-    case "MODEL_RATE_LIMITED":
-      return copy.rate;
-    case "MODEL_REFUSED":
-      return copy.refused;
-    case "MODEL_PLAN_INVALID":
-    case "MODEL_RESPONSE_INVALID":
-    case "MODEL_JSON_INVALID":
-    case "MODEL_OUTPUT_TOO_LONG":
-    case "MODEL_OUTPUT_TRUNCATED":
-      return copy.invalid;
-    case "AUTHORITY_CHANGED":
-    case "CAPABILITY_NOT_DELEGATED":
-    case "MANDATE_CHANGED":
-      return copy.access;
-    case "DEPENDENCY_UNAVAILABLE":
-      return copy.dependency;
-    case "SOURCE_CHANGED":
-    case "DEPENDENCY_CHANGED":
-      return copy.source;
-    case "SAVING_SESSION_OUTPUT":
-      return copy.saving;
-    case "SESSION_NEEDS_VERIFICATION":
-    case "SESSION_OUTPUT_MISSING":
-    case "VERIFY_SESSION_CHECKPOINT":
-    case "PRIOR_EFFECT_REQUIRES_RECONCILIATION":
-      return copy.verify;
-    default:
-      return code.startsWith("MODEL_") ? copy.model : null;
-  }
-}
-
 export function progressText(
   progress: Progress,
   language: Language,
@@ -712,7 +717,8 @@ export function progressText(
         : title + " — " + (copy[r.status as keyof typeof copy] ?? copy.queued);
     const details: string[] = [];
     if (r.status === "paused") details.push(copy.pausedMessage);
-    if (r.status === "needs_verification") details.push(copy.verify);
+    if (r.status === "needs_verification" && !r.failure)
+      details.push(copy.verify);
     if (["running", "specialist", "queued"].includes(r.status) && !r.reason) {
       const stage = copy.stages[r.step as keyof typeof copy.stages];
       if (r.step === "plan" && r.status === "running") details.push(copy.plans);
@@ -722,10 +728,23 @@ export function progressText(
       details.push(r.completed + "/" + r.steps + " " + copy.done);
     if (r.review && r.status !== "paused")
       details.push(r.question ? copy.needsReply : copy.needsReview);
-    if (r.reason && r.status !== "paused") {
-      const reason = progressReason(r.reason, copy);
-      if (reason) details.push(reason);
+    if (r.status === "blocked" && !r.failure)
+      details.push(failureText(null, language));
+    if (r.failure) {
+      details.push(failureText(r.failure.reason, language));
+      if (
+        "facts" in r.failure &&
+        r.failure.facts &&
+        r.failure.reason === "REPEATED_PLAN"
+      )
+        details.push(planningText(r.failure.facts, language));
     }
+    if (r.reason && r.reason !== r.failure?.reason && r.status !== "paused")
+      details.push(
+        r.reason === "SAVING_SESSION_OUTPUT"
+          ? copy.saving
+          : failureText(r.reason, language),
+      );
     if (r.retryAt)
       details.push(
         copy.retrying +

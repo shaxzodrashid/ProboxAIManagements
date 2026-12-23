@@ -2,6 +2,7 @@ import { Prisma, SessionEvent } from "@prisma/client";
 import { toolDisclosure } from "./tool-disclosure";
 import { archiveHash, historyJson } from "./session-history";
 import { isImageEditorFailure } from "./image-editor-readiness";
+import { storedRunnerFailure } from "./runner-failure";
 export const publicSessionEventSelect = {
   projectionVersion: true,
   id: true,
@@ -142,20 +143,31 @@ export const appServerEventTypes = new Set([
   "turn.interrupted",
 ]);
 
+/** Both the archive and the public event keep only explicitly disclosed errors. */
+export function runnerErrorPayload(payload: Record<string, unknown>) {
+  const code = payload.code;
+  if (
+    isImageEditorFailure(code) ||
+    code === "CODEX_ASTRA_RUNTIME_UNAVAILABLE" ||
+    code === "CODEX_GEMINI_MEDIA_UNAVAILABLE" ||
+    code === "CODEX_PROJECT_LOGIN_REQUIRED"
+  )
+    return { code };
+  const failure = storedRunnerFailure(payload.failure);
+  return failure ? { failure } : undefined;
+}
+
 /** Current user-authorized disclosure. Legacy metadata is still read under its original schema. */
 export function safeRunnerEvent(event: RunnerEvent) {
   const item = record(event.payload.item);
-  if (
-    event.type === "runner.error" &&
-    (isImageEditorFailure(event.payload.code) ||
-      event.payload.code === "CODEX_ASTRA_RUNTIME_UNAVAILABLE" ||
-      event.payload.code === "CODEX_GEMINI_MEDIA_UNAVAILABLE" ||
-      event.payload.code === "CODEX_PROJECT_LOGIN_REQUIRED")
-  )
-    return {
-      type: event.type,
-      payload: { projectionVersion: 1, code: event.payload.code },
-    };
+  if (event.type === "runner.error") {
+    const detail = runnerErrorPayload(event.payload);
+    if (detail)
+      return {
+        type: event.type,
+        payload: { projectionVersion: 1, ...detail },
+      };
+  }
   if (
     appServerEventTypes.has(event.type) ||
     (event.type === "turn.started" &&
@@ -271,16 +283,15 @@ export function eventResponse(
     ["item.started", "item.updated", "item.completed"].includes(e.type) &&
     historicalItem.type === "agent_message" &&
     typeof historicalItem.text === "string";
+  const frame = { type: e.type, payload: record(e.rawPayload), rawLine: "" };
   const projected =
     legacy ||
     e.projectionVersion === 3 ||
     toolTypes.has(String(historicalItem.type))
-      ? metadataRunnerEvent({
-          type: e.type,
-          payload: record(e.rawPayload),
-          rawLine: "",
-        })
-      : { type: e.type, payload: e.rawPayload };
+      ? metadataRunnerEvent(frame)
+      : e.type === "runner.error"
+        ? safeRunnerEvent(frame)
+        : { type: e.type, payload: e.rawPayload };
   const item = record(record(projected.payload).item);
   let data = record(projected.payload);
   if (e.projectionVersion === 4 && record(e.rawPayload).toolDetails) {

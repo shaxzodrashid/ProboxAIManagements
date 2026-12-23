@@ -8,7 +8,8 @@ import { historyText } from "../sessions/session-history";
 import type { Tx } from "./employee-access";
 import { topicWindowMs } from "./employee-contract";
 import type { Language } from "./employee-chat";
-import { sourceRefs, searchSources } from "./employee-search";
+import { sourceRefs, searchSources, resolveSources } from "./employee-search";
+import { failureText, stepFailure } from "./employee-failures";
 import type { Decision, RoutingInput } from "./employee-routing";
 
 // Clean only the opening address of an outgoing chat reply. Do not rewrite
@@ -70,95 +71,6 @@ export const clarifications = {
   ru: "Какое задание вы имеете в виду? Напишите изменение в ответ на исходное сообщение. Пока ничего не менял.",
 };
 
-// Only actionable blockers belong in the conversation. Routine progress and
-// transient backoff stay in the on-demand work view.
-const attention = {
-  model: {
-    en: "I can’t use the selected model. Check its access in Settings → Agents. I’ll retry automatically.",
-    ru: "Выбранная модель недоступна. Проверьте доступ в настройках агента. Повторю попытку автоматически.",
-    uz: "Tanlangan model ishlamayapti. Sozlamalardagi agent bo‘limida ruxsatni tekshiring. Avtomatik qayta urinaman.",
-  },
-  sessionSettings: {
-    en: "The selected Session settings are no longer available. Send a new request so I can choose again.",
-    ru: "Выбранные настройки сеанса больше недоступны. Отправьте новый запрос, чтобы я мог выбрать другие.",
-    uz: "Tanlangan seans sozlamalari endi mavjud emas. Qayta tanlashim uchun yangi so‘rov yuboring.",
-  },
-  executor: {
-    en: "The specialist worker is unavailable. I’ve kept the assignment queued and will retry when the worker is ready.",
-    ru: "Исполнитель сеанса недоступен. Задание осталось в очереди, я продолжу, когда исполнитель будет готов.",
-    uz: "Seans ijrochisi mavjud emas. Topshiriq navbatda qoldi. Ijrochi tayyor bo‘lganda davom etaman.",
-  },
-  rights: {
-    en: "I don’t have permission for this step. Check the delegated actions and project access before revising the brief.",
-    ru: "У меня нет прав на этот шаг. Проверьте доступ к проекту и разрешённые действия перед уточнением задания.",
-    uz: "Bu qadam uchun ruxsatim yo‘q. Topshiriqni yangilashdan oldin loyiha va agent ruxsatlarini tekshiring.",
-  },
-  source: {
-    en: "A source changed or is no longer available. I stopped this step to protect newer work. Please confirm which version to use.",
-    ru: "Источник изменился или недоступен. Я остановил этот шаг, чтобы сохранить новые правки. Уточните, какую версию использовать.",
-    uz: "Manba o‘zgardi yoki undan foydalanib bo‘lmaydi. Yangi tahrirlarni saqlash uchun bu qadamni to‘xtatdim. Qaysi versiyani ishlatay?",
-  },
-  verification: {
-    en: "I couldn’t verify the specialist’s result. Check the linked Session before retrying so we don’t repeat work.",
-    ru: "Не удалось проверить результат. Перед повторным запуском проверьте связанный сеанс, чтобы не продублировать работу.",
-    uz: "Natijani tekshirib bo‘lmadi. Ish takrorlanmasligi uchun qayta boshlashdan oldin bog‘langan seansni tekshiring.",
-  },
-  declined: {
-    en: "The automatic reviewer declined this action. You can see why in Work and evidence.",
-    ru: "Автоматическая проверка отклонила действие. Причина указана в разделе «Работа и результаты».",
-    uz: "Avtomatik tekshiruvchi amalni rad etdi. Sababini «Ish va dalillar» bo‘limida ko‘rishingiz mumkin.",
-  },
-  output: {
-    en: "I couldn’t produce the requested deliverable with the available actions. Check the delegated tools or revise the request.",
-    ru: "Доступных действий не хватило для получения результата. Проверьте разрешённые инструменты или уточните задание.",
-    uz: "Mavjud amallar bilan so‘ralgan natijani tayyorlay olmadim. Ruxsat etilgan vositalarni tekshiring yoki topshiriqni aniqlashtiring.",
-  },
-  repeated: {
-    en: "I couldn’t make progress with the available evidence. Please clarify the missing detail or share another source.",
-    ru: "Текущих данных недостаточно. Уточните недостающую деталь или укажите другой источник.",
-    uz: "Mavjud ma’lumotlar yetarli emas. Tafsilotlarni aniqlashtiring yoki boshqa manbani ko‘rsating.",
-  },
-  calendar: {
-    en: "I couldn’t schedule this. Send a new request with a future time and timezone, without attachments.",
-    ru: "Не удалось запланировать задание. Укажите будущее время и часовой пояс в новом сообщении без вложений.",
-    uz: "Ishni rejalashtira olmadim. Faylsiz yangi xabarda kelgusi vaqt va vaqt mintaqasini ko‘rsating.",
-  },
-  storage: {
-    en: "The private file space is full. Remove unneeded attachments before retrying.",
-    ru: "Место для личных файлов закончилось. Удалите ненужные вложения и повторите попытку.",
-    uz: "Shaxsiy fayllar uchun joy qolmadi. Keraksiz fayllarni o‘chirib qayta urinib ko‘ring.",
-  },
-};
-export const attentionReason: Record<string, keyof typeof attention> = {
-  MODEL_UNCONFIGURED: "model",
-  MODEL_REQUEST_REJECTED: "model",
-  MODEL_AUTH_FAILED: "model",
-  EMPLOYEE_EXECUTOR_UNAVAILABLE: "executor",
-  SESSION_SELECTION_UNAVAILABLE: "sessionSettings",
-  AUTHORITY_CHANGED: "rights",
-  CAPABILITY_NOT_DELEGATED: "rights",
-  SOURCE_CHANGED: "source",
-  SESSION_NEEDS_VERIFICATION: "verification",
-  SESSION_OUTPUT_MISSING: "verification",
-  AUTO_DENIED: "declined",
-  DELIVERABLE_NOT_PLANNED: "output",
-  REPEATED_PLAN: "repeated",
-  INVALID_DOCUMENT: "output",
-  ATTACHMENT_STORAGE_FULL: "storage",
-  SCHEDULE_EXPIRED: "calendar",
-  SCHEDULE_REQUIRES_OWNER: "calendar",
-};
-export async function blocker(tx: Tx, runId: string, code: string) {
-  if (!Object.hasOwn(attentionReason, code)) return;
-  const reason = attentionReason[code]!;
-  const run = await tx.employeeRun.findUniqueOrThrow({
-    where: { id: runId },
-    select: { message: { select: { language: true } } },
-  });
-  const language = run.message.language as Language;
-  return { reason, text: attention[reason][language] };
-}
-
 export type Conversation = Awaited<ReturnType<typeof conversation>>;
 export type InboxItem = EmployeeWork & {
   run: EmployeeRun & { message: EmployeeMessage };
@@ -208,6 +120,11 @@ export async function conversation(
     resultWorkId: true,
     requestKey: true,
     run: { select: { initiativeId: true, lane: true } },
+    attachments: {
+      where: { libraryRevisionId: null },
+      orderBy: { position: "asc" },
+      select: { id: true, sha256: true, mime: true, name: true },
+    },
   } as const;
   const anchor = message.replyToId
     ? await tx.employeeMessage.findFirst({
@@ -253,7 +170,9 @@ export async function conversation(
     tx.employeeRun.findMany({
       where: {
         ...eligible,
-        status: { in: ["queued", "running", "waiting", "blocked"] },
+        status: {
+          in: ["queued", "running", "waiting", "blocked", "needs_verification"],
+        },
       },
       orderBy: { createdAt: "desc" },
       select: captureConversation,
@@ -290,11 +209,7 @@ export async function conversation(
                 ],
               },
             }),
-        NOT: [
-          { requestKey: { endsWith: ":ack" } },
-          { requestKey: { endsWith: ":routing-delay" } },
-          { requestKey: { contains: ":attention:" } },
-        ],
+        NOT: [{ requestKey: { endsWith: ":ack" } }],
       },
       orderBy: { sequence: "desc" },
       select,
@@ -302,6 +217,50 @@ export async function conversation(
     }),
   ]);
   const candidates = [...active.slice(0, 12), ...completed.slice(0, 4)];
+  // Pin failures and open questions separately. A long run can easily
+  // exceed the first 16 action targets, and plans are never edit targets.
+  const issues = candidates.length
+    ? await tx.employeeWork.findMany({
+        where: {
+          runId: { in: candidates.map((c) => c.id) },
+          OR: [
+            { state: { in: ["blocked", "denied"] } },
+            { kind: "question", state: "review" },
+          ],
+        },
+        orderBy: [{ createdAt: "desc" }, { id: "asc" }],
+        select: { ...workSelect, runId: true, result: true, decision: true },
+      })
+    : [];
+  for (const c of candidates)
+    for (const q of issues.filter(
+      (w) => w.runId === c.id && w.kind === "question" && w.state === "review",
+    ))
+      if (!c.work.some((w) => w.id === q.id)) c.work.push(q);
+  // Keep actual IDs server-side. Only earlier owner uploads are candidates,
+  // never files found in a project search, assistant output or file bytes.
+  const uploadMessages =
+    anchor && issues.some((w) => w.kind === "question" && w.state === "review")
+      ? await tx.employeeMessage.findMany({
+          where: {
+            ...where,
+            ...before,
+            role: "owner",
+            createdAt: { gte: since },
+            attachments: { some: { libraryRevisionId: null } },
+          },
+          orderBy: { sequence: "desc" },
+          take: 4,
+          select,
+        })
+      : recent;
+  const uploads = sourceRefs(s.sourceRefs).some((r) => r.type === "attachment")
+    ? []
+    : uploadMessages
+        .filter((m) => m.role === "owner")
+        .flatMap((m) => m.attachments.map((file) => ({ message: m, file })))
+        .slice(0, 12)
+        .map((item, i) => ({ ...item, label: "U" + (i + 1) }));
   const originals = candidates.some((c) => c.revision > 1)
     ? await tx.employeeRun.findMany({
         where: {
@@ -365,6 +324,30 @@ export async function conversation(
     )
       readable.add(w.id);
   }
+  // Evidence-backed messages deliberately store only a placeholder. Recover
+  // a bounded excerpt of the agent's answer after rechecking all its sources.
+  const replyIds = recent.flatMap((m) =>
+    m.role === "employee" && m.resultWorkId ? [m.resultWorkId] : [],
+  );
+  const answers = replyIds.length
+    ? await tx.employeeWork.findMany({
+        where: {
+          id: { in: replyIds },
+          run: { ...where, lane: "chat", message: before },
+          kind: "chat",
+          state: "done",
+        },
+        select: { id: true, sourceRefs: true, result: true },
+      })
+    : [];
+  const bounded = answers.filter((w) => sourceRefs(w.sourceRefs).length <= 32);
+  const resolve = await resolveSources(tx, e, grants, bounded);
+  const excerpts = new Map<string, string>();
+  for (const w of bounded) {
+    const refs = sourceRefs(w.sourceRefs);
+    if (w.result && resolve(refs).length === refs.length)
+      excerpts.set(w.id, excerpt(w.result, 260));
+  }
   const history = recent.reverse().map((m) => {
     const idx = candidates.findIndex(
       (c) =>
@@ -376,7 +359,9 @@ export async function conversation(
       role: m.role,
       // A recap may list several deliveries before saying whether the
       // employee is free. Keep that last sentence for the next turn.
-      text: excerpt(m.text, m.requestKey.endsWith(":status") ? 900 : 260),
+      text:
+        excerpts.get(m.resultWorkId ?? "") ??
+        excerpt(m.text, m.requestKey.endsWith(":status") ? 900 : 260),
       ...(idx >= 0 ? { target: targetFor(idx) } : {}),
     };
   });
@@ -384,6 +369,16 @@ export async function conversation(
     step: "route",
     employeeName: e.name,
     message: historyText(message.text),
+    ...(uploads.length
+      ? {
+          uploads: uploads.map(({ label, file, message: from }) => ({
+            label,
+            type: file.mime,
+            name: excerpt(file.name, 90),
+            from: excerpt(from.text, 160),
+          })),
+        }
+      : {}),
     language: meta?.language ?? "en",
     ...(change
       ? {
@@ -398,12 +393,36 @@ export async function conversation(
       : {}),
     ...(focused && candidates.length ? { focus: targetFor(0) } : {}),
     assignments: candidates.map((a, i) => {
+      const issue = issues.find(
+        (w) => w.runId === a.id && w.state !== "review",
+      );
       const orig = originals.find((o) => o.initiativeId === a.initiativeId);
       return {
         target: targetFor(i),
         brief: excerpt(a.message.text, 400),
         ...(orig ? { original: excerpt(orig.message.text, 300) } : {}),
         status: a.status,
+        ...(a.status === "needs_verification"
+          ? {
+              failure: {
+                stage: "session",
+                reason: failureText(
+                  "SESSION_STOP_UNCONFIRMED",
+                  meta?.language ?? "en",
+                ),
+              },
+            }
+          : issue
+            ? {
+                failure: {
+                  stage: issue.kind,
+                  reason: failureText(
+                    stepFailure(issue),
+                    meta?.language ?? "en",
+                  ),
+                },
+              }
+            : {}),
         steps: a.work.map((w) => ({
           key: w.key,
           kind: w.kind,
@@ -420,6 +439,7 @@ export async function conversation(
   const latest = recent.at(-1);
   return {
     input,
+    uploads,
     candidates,
     anchor,
     focusId,

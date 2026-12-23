@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { ModelCatalogService } from "../src/sessions/model-catalog.service";
 import { SessionsService } from "../src/sessions/sessions.service";
+import { RunnerRequestError } from "../src/sessions/runner-failure";
 import { profileId } from "../src/plugins/plugin-types";
 
 function setup(selectedProjectId?: string) {
@@ -452,6 +453,30 @@ describe("Session continuity and terminal state", () => {
       where: { id: "task" },
       data: { status: "FAILED" },
     });
+  });
+
+  it("persists the sanitized RPC rejection in the failed turn and archive", async () => {
+    const h = setup();
+    h.runner.start.mockRejectedValue(
+      new RunnerRequestError({
+        message: "Model unavailable\nAuthorization: secret",
+        data: { prompt: "sensitive" },
+      }),
+    );
+    await h.service.acceptFollowUp("actor", "session", "Task", randomUUID());
+    await new Promise<void>((r) => setImmediate(r));
+    const failure = { version: 1, message: "Model unavailable" };
+    expect(h.session.status).toBe("FAILED");
+    expect(h.prisma.sessionEvent.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          type: "runner.error",
+          turnId: h.turn.id,
+          rawPayload: { projectionVersion: 1, failure },
+          archivePayload: expect.objectContaining({ data: { failure } }),
+        }),
+      }),
+    );
   });
 
   it("records spawn failures before publishing terminal state", async () => {

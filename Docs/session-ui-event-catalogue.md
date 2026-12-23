@@ -1,5 +1,34 @@
 # Session UI event catalogue — 2026-10-11
 
+## Failed turns in View details
+
+For a server-confirmed `FAILED` turn, match `runner.error` by session and turn.
+REST and SSE use the same optional `data.failure` object. An example follows.
+
+```json
+{
+  "projectionVersion": 1,
+  "failure": {
+    "version": 1,
+    "message": "Invalid signature in thinking block. The tools list changed.",
+    "httpStatusCode": 400
+  }
+}
+```
+
+The runner keeps the first usable non-retrying root error, with a fallback to
+`turn/completed.turn.error` for failed turns. A rejected startup RPC can also
+supply this detail. The message is redacted plain text, capped at 1,024 characters.
+The HTTP status is optional and comes from structured status fields (400–599).
+At least one field is present. The same restricted fields go into the archive.
+
+Show this message on demand above the activity for its turn. Preserve the existing
+localized startup codes. For older events with no retained detail, indicate that
+no message is available even when the timeline contains successful actions.
+The event alone never determines the final turn status.
+
+## Earlier updates
+
 **16 November update:** the [current tool disclosure and streaming contract](session-command-disclosure-contracts.md#current-contract--16-november-2026)
 supersedes the metadata-only limitations below. V4 provides bounded command/MCP
 input/output/progress, read specifications, file diffs and raster image previews.

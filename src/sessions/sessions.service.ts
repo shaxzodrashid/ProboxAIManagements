@@ -40,6 +40,7 @@ import {
 import { appendSessionEvent } from "./durable-session-events";
 import { Prisma, SessionStatus, TaskStatus, TurnStatus } from "@prisma/client";
 import type { AppServerSession } from "./app-server-session";
+import { RunnerRequestError } from "./runner-failure";
 import { ProboxAiRunner, RunnerEvent } from "./proboxai-runner.service";
 import { PrismaService } from "../prisma/prisma.service";
 import { SessionEventsService } from "./session-events.service";
@@ -1888,7 +1889,9 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
               ? { code: "CODEX_GEMINI_MEDIA_UNAVAILABLE" }
               : managedFailure?.startsWith("IMAGE_")
                 ? { code: managedFailure }
-                : {},
+                : failure instanceof RunnerRequestError && failure.failure
+                  ? { failure: failure.failure }
+                  : {},
         rawLine: "",
       }).catch(() => undefined);
     } finally {

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { EmployeeWork, Prisma, ProjectEmployee } from "@prisma/client";
 import {
   delegatedStep,
@@ -6,7 +7,13 @@ import {
   fingerprint,
 } from "./employee-contract";
 import type { Output } from "./employee-routing";
-import { refsJson, type SourceRef } from "./employee-search";
+import { lexicalKey } from "./employee-terms";
+import {
+  refsJson,
+  sourceRefs,
+  type SourceRef,
+  type SearchHit,
+} from "./employee-search";
 import { readTarget } from "./employee-documents";
 
 function sameRead(a: unknown, b: unknown) {
@@ -53,6 +60,65 @@ export function missingOutputs(plan: Plan, required: Output[]) {
   );
 }
 
+type PriorStep = Pick<EmployeeWork, "key" | "instruction" | "kind"> & {
+  target?: unknown;
+};
+function sameEvidence(a: PriorStep, b: PlanStep) {
+  if (a.kind !== b.kind) return false;
+  switch (b.kind) {
+    case "search":
+      // This is exactly the text sent to searchProject.
+      return (
+        lexicalKey(a.instruction.slice(0, 180)) ===
+        lexicalKey(b.instruction.slice(0, 180))
+      );
+    case "question":
+      return lexicalKey(a.instruction) === lexicalKey(b.instruction);
+    case "read_file":
+      return sameRead(a.target, b.target);
+    case "task_check":
+    case "browser":
+      return isDeepStrictEqual(a.target, b.target);
+    default:
+      return false;
+  }
+}
+
+const passageKey = (v: SourceRef) =>
+  JSON.stringify([v.type, v.id, v.version, v.start ?? 0]);
+function emptyRounds(step: EmployeeWork, refs: SourceRef[]) {
+  const target = step.target as {
+    searchOnly?: boolean;
+    emptySearches?: number;
+  } | null;
+  if (!target?.searchOnly) return 0;
+  const previous = new Set(sourceRefs(step.sourceRefs).map(passageKey));
+  return refs.some(
+    (r) =>
+      r.type !== "memory" &&
+      r.type !== "experience" &&
+      !previous.has(passageKey(r)),
+  )
+    ? 0
+    : (target.emptySearches ?? 0) + 1;
+}
+
+// Preserve the bounded model input without permanently crowding out later
+// discoveries. Every reference (including omitted ones) is still revalidated.
+export function contextSources(step: EmployeeWork, hits: SearchHit[]) {
+  if (hits.length <= 16) return hits;
+  const previous = new Set(sourceRefs(step.sourceRefs).map(passageKey));
+  const media = requiredOutputs(step).some(
+    (o) => o === "video" || o === "image",
+  );
+  const score = (hit: SearchHit) =>
+    (hit.type === "attachment" ? 16 : 0) +
+    (hit.match === "exact" ? 8 : 0) +
+    (media && (hit.type === "file" || hit.type === "job") ? 4 : 0) +
+    (!previous.has(passageKey(hit)) ? 2 : 0);
+  return [...hits].sort((a, b) => score(b) - score(a)).slice(0, 16);
+}
+
 // Each round is append-only. Previous evidence and answers remain prerequisites
 // for the next round, including when the new graph uses a key for a second time.
 export function planningRows(
@@ -60,9 +126,7 @@ export function planningRows(
   e: ProjectEmployee,
   plan: Extract<Plan, { steps: PlanStep[] }>,
   refs: SourceRef[],
-  earlier: (Pick<EmployeeWork, "key" | "instruction" | "kind"> & {
-    target?: unknown;
-  })[],
+  earlier: PriorStep[],
 ) {
   const required = requiredOutputs(step);
   const gatherOnly = plan.steps.every((s) =>
@@ -80,7 +144,15 @@ export function planningRows(
   const occupied = new Set(earlier.map((p) => p.key));
   const map = new Map<string, string>();
   const rows: Prisma.EmployeeWorkCreateManyInput[] = [];
+  const reusable = earlier.filter((s) => step.dependencies.includes(s.key));
   for (const p of plan.steps) {
+    // Reuse a completed prerequisite even when a mixed plan has new work.
+    // A later dependency on its proposed alias still points to the real key.
+    const prior = reusable.find((w) => sameEvidence(w, p));
+    if (prior) {
+      map.set(p.key, prior.key);
+      continue;
+    }
     let key = p.key;
     for (let i = 2; occupied.has(key); i++) key = p.key.slice(0, 30) + "_" + i;
     occupied.add(key);
@@ -91,6 +163,7 @@ export function planningRows(
         ...p.dependencies.map((k) => map.get(k)!),
       ]),
     ];
+    reusable.push({ ...p, key });
     const denied = !delegatedStep(p.kind, e.capabilities);
     rows.push({
       runId: step.runId,
@@ -103,22 +176,14 @@ export function planningRows(
       result: denied ? "CAPABILITY_NOT_DELEGATED" : null,
     });
   }
+  if (!rows.length) return null;
   const keys = rows.map((r) => r.key);
   if (resume) {
-    if (
-      plan.steps.every((p) =>
-        earlier.some(
-          (w) =>
-            w.kind === p.kind &&
-            (p.kind === "read_file"
-              ? sameRead(w.target, p.target)
-              : p.kind === "task_check"
-                ? JSON.stringify(w.target) === JSON.stringify(p.target)
-                : w.instruction === p.instruction),
-        ),
-      )
-    )
-      return null;
+    const searchOnly = rows.every((row) => row.kind === "search");
+    const emptySearches = emptyRounds(step, refs);
+    // A new query can still be useful after one miss. After two fruitless
+    // rounds, ask the planner for another approach before spending more.
+    if (searchOnly && emptySearches >= 2) return null;
     rows.push({
       runId: step.runId,
       key: "_continue_" + earlier.length,
@@ -127,7 +192,11 @@ export function planningRows(
       instruction:
         "Finish the original assignment. Use the prior results and owner answers. Do not repeat them.",
       dependencies: [...step.dependencies, ...keys],
-      target: { deliverables: required },
+      sourceRefs: refsJson(refs),
+      target: {
+        deliverables: required,
+        ...(searchOnly ? { searchOnly, emptySearches } : {}),
+      },
     });
   } else {
     const consumed = new Set(plan.steps.flatMap((p) => p.dependencies));

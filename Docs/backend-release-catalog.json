@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.13.0",
+      "gitRef": "refs/tags/v0.13.0",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.12.1",
       "gitRef": "refs/tags/v0.12.1",
       "channel": "production",
@@ -385,6 +391,27 @@
     }
   ],
   "features": [
+    {
+      "id": "agent-failure-alerts",
+      "title": "Private alerts for agent failures, delayed work and unconfirmed stops",
+      "since": "0.13.0",
+      "state": "supported",
+      "contract": "Docs/notifications.md"
+    },
+    {
+      "id": "agent-planning-recovery",
+      "title": "Earlier uploads, evidence reuse and recovery from repeated searches",
+      "since": "0.13.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "session-failure-details",
+      "title": "Redacted error messages and HTTP status for failed Session turns",
+      "since": "0.13.0",
+      "state": "supported",
+      "contract": "Docs/session-ui-event-catalogue.md"
+    },
     {
       "id": "agent-browser-notifications",
       "title": "Project agent notifications, account subscriptions, display and read receipts",

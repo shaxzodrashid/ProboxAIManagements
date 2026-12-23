@@ -21,7 +21,6 @@ import { EmployeeQueue, type Claim } from "./employee-queue";
 import {
   conversation,
   chatGreeting,
-  blocker,
   type Conversation,
 } from "./employee-conversation";
 import { applyDecision } from "./employee-apply-decision";
@@ -34,6 +33,7 @@ import {
   type Phase,
 } from "./employee-review";
 import {
+  contextSources,
   missingOutputs,
   planningRows,
   requiredOutputs,
@@ -52,7 +52,13 @@ import {
 } from "./employee-effects";
 import { EmployeeModel, EmployeeModelError } from "./employee-model";
 import { EmployeeModelCatalog, ModelRoute } from "./employee-model-catalog";
-import { notice, refreshRun, stoppedRuns, topicContext } from "./employee-runs";
+import {
+  notice,
+  refreshRun,
+  reportFailure,
+  stoppedRuns,
+  topicContext,
+} from "./employee-runs";
 import {
   refsJson,
   searchProject,
@@ -75,7 +81,7 @@ import { approveAssignment, sessionProposal } from "./employee-delegation";
 import { LibraryAssets } from "../library/library-assets.service";
 import { availableRevision } from "../library/library-policy";
 import { designTarget, ownerLinkedDesign } from "./employee-design-review";
-import { workProgress, type Language } from "./employee-chat";
+import { nextRetry, workProgress, type Language } from "./employee-chat";
 import { checkTasks, taskCheckTarget, watchTitle } from "./employee-task-check";
 import {
   recallAnswers,
@@ -253,32 +259,32 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       { timeout: 12000 },
     );
   }
-  private async attention(tx: Tx, s: Item, e: ProjectEmployee, code: string) {
-    const alert = await blocker(tx, s.runId, code);
-    if (alert)
-      await notice(tx, e, s.run, "attention:" + alert.reason, alert.text);
-  }
   private async settle(
     tx: Tx,
     s: Item,
     e: ProjectEmployee,
     data: Prisma.EmployeeWorkUpdateInput,
   ) {
-    await tx.employeeWork.update({
+    const now = new Date();
+    const updated = await tx.employeeWork.update({
       where: { id: s.id },
       data: { leaseUntil: null, ...data },
     });
+    // Every failed attempt stays in the timeline. Alert once for a long
+    // delay or a second short failure, without announcing routine polls.
     if (
-      s.kind !== "route" &&
-      ["blocked", "queued", "denied"].includes(String(data.state)) &&
-      typeof data.result === "string" &&
-      (data.state !== "queued" ||
-        !["DELIVERABLE_NOT_PLANNED", "INVALID_DOCUMENT"].includes(
-          data.result,
-        )) &&
-      data.decision !== "auto_denied"
+      updated.state === "queued" &&
+      nextRetry(updated, now) &&
+      (updated.attempts > 1 ||
+        +updated.dueAt - +now >= 30000 ||
+        [
+          "MODEL_UNCONFIGURED",
+          "EMPLOYEE_EXECUTOR_UNAVAILABLE",
+          "DEPENDENCY_UNAVAILABLE",
+          "DAILY_BUDGET_EXHAUSTED",
+        ].includes(updated.result ?? ""))
     )
-      await this.attention(tx, s, e, data.result);
+      await reportFailure(tx, e, s.run, updated, updated.result, true);
     await refreshRun(
       tx,
       e,
@@ -389,7 +395,6 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
               ? "VERIFY_SESSION_CHECKPOINT"
               : s.instruction,
       });
-      if (deny) await this.attention(tx, s, e, "AUTO_DENIED");
       return;
     }
     const approval = {
@@ -449,22 +454,6 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       dueAt: new Date(),
     });
   }
-  private async routeDelay(tx: Tx, s: Item, e: ProjectEmployee, code: string) {
-    const language = (s.target as { language: "en" | "ru" | "uz" }).language;
-    const alert = await blocker(tx, s.runId, code);
-    await notice(
-      tx,
-      e,
-      s.run,
-      "routing-delay",
-      alert?.text ??
-        {
-          en: "Your message is queued. I’ll retry automatically. You don’t need to resend it.",
-          ru: "Ваше сообщение в очереди. Я повторю попытку автоматически. Отправлять сообщение снова не нужно.",
-          uz: "Xabaringiz navbatda. Avtomatik ravishda qayta urinaman. Xabarni qayta yuborishingiz shart emas.",
-        }[language],
-    );
-  }
   private async prepare(
     tx: Tx,
     s: Item,
@@ -503,7 +492,6 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       const catalog = await EmployeeModelCatalog.load(tx);
       const { planner } = catalog.resolve(e);
       if (!planner) {
-        await this.routeDelay(tx, s, e, "MODEL_UNCONFIGURED");
         await this.settle(tx, s, e, {
           state: "queued",
           result: "MODEL_UNCONFIGURED",
@@ -517,6 +505,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         context.input.attachmentCount = attachments.length;
       const fast =
         !context.input.pendingChange &&
+        !context.input.uploads?.length &&
         planner.providerId === "openai" &&
         s.attempts === 0 &&
         process.env.PROBOXAI_EMPLOYEE_OPENAI_DECISIONS === "on"
@@ -1021,6 +1010,12 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         ...(kind === "plan"
           ? {
               requiredOutputs: requiredOutputs(s),
+              ...(s.result === "REPEATED_PLAN"
+                ? {
+                    correction:
+                      "The last proposal repeated work or continued searching without new evidence. Use the owner's answers and pinned files now. Choose a concrete next operation, or ask one precise question about the missing prerequisite. Do not repeat the searches or ask for a file already attached.",
+                  }
+                : {}),
               ...(s.result === "DELIVERABLE_NOT_PLANNED"
                 ? {
                     correction:
@@ -1052,7 +1047,15 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           ? { outputFile: documentTarget(s.target) }
           : {}),
         ...(kind === "chat"
-          ? { currentWork: await workProgress(tx, e, focus) }
+          ? {
+              currentWork: await workProgress(
+                tx,
+                e,
+                focus,
+                undefined,
+                s.run.message.language as Language,
+              ),
+            }
           : {}),
         memories,
         ...(pastDecisions.length ? { pastDecisions } : {}),
@@ -1070,6 +1073,9 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           title: d.title,
           kind: d.kind,
           ...(d.kind === "question" ? { question: d.instruction } : {}),
+          ...(d.kind === "search"
+            ? { query: d.instruction.slice(0, 180) }
+            : {}),
           result: d.result?.slice(0, d.kind === "browser" ? 8000 : 6000),
           state: d.state,
           partial:
@@ -1078,20 +1084,20 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           decision: d.decision,
           artifactId: d.artifactId,
         })),
-        sources: sources
-          .filter(
+        sources: contextSources(
+          s,
+          sources.filter(
             (x) => x.type !== "memory" || !memories.some((m) => m.id === x.id),
-          )
-          .slice(0, 16)
-          .map((x) => ({
-            type: x.type,
-            at: x.at,
-            id: x.id,
-            version: x.version,
-            title: x.title,
-            excerpt: x.excerpt,
-            href: x.href,
-          })),
+          ),
+        ).map((x) => ({
+          type: x.type,
+          at: x.at,
+          id: x.id,
+          version: x.version,
+          title: x.title,
+          excerpt: x.excerpt,
+          href: x.href,
+        })),
       },
     };
   }
@@ -1514,14 +1520,13 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
               if (!rows) {
                 await this.settle(tx, s, e, {
                   ...usage,
-                  state: "blocked",
+                  state: s.attempts === 1 ? "queued" : "blocked",
+                  dueAt: new Date(),
                   result: "REPEATED_PLAN",
                 });
                 return;
               }
               await tx.employeeWork.createMany({ data: rows });
-              if (rows.some((row) => row.state === "denied"))
-                await this.attention(tx, s, e, refused);
             }
             await this.settle(tx, s, e, {
               ...usage,
@@ -1680,38 +1685,21 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             });
             return;
           }
-          const language = (s.target as { language: "en" | "ru" | "uz" })
-            .language;
-          if (
-            err instanceof HttpException ||
-            failure === "MODEL_REFUSED" ||
-            (s.attempts >= 2 &&
-              [
-                "MODEL_JSON_INVALID",
-                "MODEL_OUTPUT_TRUNCATED",
-                "MODEL_RESPONSE_INVALID",
-              ].includes(failure))
-          ) {
-            await notice(
-              tx,
-              e,
-              s.run,
-              "clarify",
-              failure === "MODEL_REFUSED"
-                ? {
-                    en: "I couldn’t process this request. I haven’t changed anything.",
-                    ru: "Не удалось обработать запрос. Ничего не менял.",
-                    uz: "So‘rovni bajara olmadim. Hech narsani o‘zgartirmadim.",
-                  }[language]
-                : {
-                    en: "I couldn’t work out how to handle that request. Nothing changed. Could you rephrase it or tell me what result you want?",
-                    ru: "Не получилось разобраться в запросе. Ничего не менял. Переформулируйте его или уточните, какой результат вам нужен.",
-                    uz: "So‘rovni qanday bajarishni tushuna olmadim. Hech narsani o‘zgartirmadim. Boshqacha yozib bera olasizmi yoki qanday natija kerakligini aytasizmi?",
-                  }[language],
-            );
-            await this.settle(tx, s, e, { state: "done", result: failure });
-            return;
-          }
+        }
+        if (
+          (s.kind === "route" && err instanceof HttpException) ||
+          failure === "MODEL_REFUSED" ||
+          (s.attempts >= 2 &&
+            [
+              "MODEL_JSON_INVALID",
+              "MODEL_OUTPUT_TRUNCATED",
+              "MODEL_OUTPUT_TOO_LONG",
+              "MODEL_PLAN_INVALID",
+              "MODEL_RESPONSE_INVALID",
+            ].includes(failure))
+        ) {
+          await this.settle(tx, s, e, { state: "blocked", result: failure });
+          return;
         }
         const result =
           s.artifactId &&
@@ -1741,10 +1729,6 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           modelFault ? err.retryAfterMs : 0,
           backoff * (1 + Math.random() / 4),
         );
-        // Keep the first short retry out of the conversation. The durable
-        // queue still records the failure and honors the provider's delay.
-        if (s.kind === "route" && retry && (s.attempts > 1 || after >= 30000))
-          await this.routeDelay(tx, s, e, result);
         await this.settle(tx, s, e, {
           state: retry ? "queued" : "blocked",
           result,

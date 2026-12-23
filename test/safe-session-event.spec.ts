@@ -4,8 +4,96 @@ import {
   record,
   safeRunnerEvent as projectAppServerEvent,
 } from "../src/sessions/safe-session-event";
+import { runnerFailure } from "../src/sessions/runner-failure";
+import { archiveRunnerEvent } from "../src/sessions/session-history";
 
 describe("bounded persisted session projection", () => {
+  it("publishes only versioned, bounded runner error text and valid HTTP status", () => {
+    const replay = (rawPayload: unknown, projectionVersion = 1) =>
+      eventResponse({
+        id: "e",
+        type: "runner.error",
+        projectionVersion,
+        rawPayload,
+      } as never).data;
+    const detail = {
+      version: 1,
+      message: "Too many requests. Bearer private-token\nsensitive text",
+      httpStatusCode: 429,
+      headers: { cookie: "private" },
+    };
+    expect(replay({ failure: detail, stack: "private" })).toEqual({
+      projectionVersion: 1,
+      failure: {
+        version: 1,
+        message: "Too many requests. [REDACTED]",
+        httpStatusCode: 429,
+      },
+    });
+    expect(replay({ failure: { ...detail, version: 2 } })).toMatchObject({
+      omitted: true,
+    });
+    expect(replay({ failure: detail }, 0)).toMatchObject({ omitted: true });
+    expect(replay({ message: "private" })).toMatchObject({ omitted: true });
+    expect(
+      archiveRunnerEvent({
+        type: "runner.error",
+        payload: { failure: detail, stack: "private", message: "private" },
+        rawLine: "private",
+      }).data,
+    ).toEqual({
+      failure: {
+        version: 1,
+        message: "Too many requests. [REDACTED]",
+        httpStatusCode: 429,
+      },
+    });
+    expect(
+      replay({ failure: { version: 1, message: {}, httpStatusCode: 999 } }),
+    ).toMatchObject({ omitted: true });
+    expect(runnerFailure({ message: "a".repeat(2048) })?.message).toHaveLength(
+      1024,
+    );
+  });
+
+  it("strips control sequences, provider envelopes, credentials, and hidden fields before storage", () => {
+    const error = {
+      message:
+        'unexpected status 400: {"error":{"message":"Unsupported effort"},"prompt":"private"}',
+      additionalDetails: "private",
+      codexErrorInfo: { other: { httpStatusCode: 500 } },
+    };
+    expect(runnerFailure(error)).toEqual({
+      version: 1,
+      message: "unexpected status 400: Unsupported effort",
+    });
+    expect(
+      runnerFailure(
+        'Provider: {\n"error": {"message":"Max tokens must be < 8192"}\n}',
+      )?.message,
+    ).toBe("Provider: Max tokens must be < 8192");
+    for (const detail of [
+      "https://example.com/private?token=example",
+      "-----BEGIN OPENSSH PRIVATE KEY-----private",
+      "authorization: Basic private",
+      "x-api-key: private",
+      "ANTHROPIC_API_KEY=private",
+      "Stack: private",
+      "Failed to open /home/private/project.env",
+      "postgres://private@example.test",
+      "cookie: id=private",
+      '{"prompt":"private"}',
+      "\n    at /private/module.js",
+    ]) {
+      const result = runnerFailure({
+        message: "\u001b[31mModel rejected\u001b[0m " + detail,
+      });
+      expect(result?.message).toContain("Model rejected");
+      expect(result?.message).not.toContain("private");
+      expect(result?.message).not.toContain("\u001b");
+    }
+  });
+
   it.each([
     "IMAGE_EDITOR_STARTUP_FAILED",
     "CODEX_ASTRA_RUNTIME_UNAVAILABLE",

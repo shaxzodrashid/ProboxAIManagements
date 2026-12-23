@@ -38,6 +38,7 @@ import {
   notice,
   openWork,
   refreshRun,
+  reportFailure,
   stoppedRuns,
 } from "./employee-runs";
 import { fingerprint, resolvedRuns } from "./employee-contract";
@@ -846,6 +847,24 @@ export class EmployeesService {
               leaseUntil: null,
             },
           });
+          // Group a settings change into one receipt per affected request,
+          // even when it invalidated many pending steps at once.
+          const affected = await tx.employeeRun.findMany({
+            where: {
+              ...active,
+              work: { some: { state: "blocked", result: "MANDATE_CHANGED" } },
+            },
+            include: {
+              work: {
+                where: { state: "blocked", result: "MANDATE_CHANGED" },
+                select: { id: true, kind: true, fence: true, target: true },
+                orderBy: { id: "asc" },
+                take: 1,
+              },
+            },
+          });
+          for (const run of affected)
+            await reportFailure(tx, e, run, run.work[0]!, "MANDATE_CHANGED");
           // Future occurrences are new briefs. They resolve the mandate and
           // all current grants again at intake and before every effect.
         }

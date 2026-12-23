@@ -4,6 +4,7 @@ import { AppServerSession } from "../src/sessions/app-server-session";
 import type { RunnerEvent } from "../src/sessions/proboxai-runner.service";
 import { requestsImageEditor } from "../src/sessions/image-editor-readiness";
 import { safeRunnerEvent } from "../src/sessions/safe-session-event";
+import { archiveRunnerEvent } from "../src/sessions/session-history";
 
 function fixture(responses: Record<string, unknown> = {}, heldMethod?: string) {
   const child = Object.assign(new EventEmitter(), {
@@ -46,6 +47,121 @@ const options = {
   providerId: "openai",
 };
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+describe("terminal runner diagnostics", () => {
+  const message =
+    "Anthropic API: messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. The `tools` list differs from the one this block was created with.";
+  const error = {
+    message,
+    additionalDetails: "private details",
+    stack: "private stack",
+    codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 400 } },
+  };
+
+  it.each(["notification", "completion", "both", "empty notification"])(
+    "keeps the root error once when reported by %s",
+    async (source) => {
+      const f = fixture();
+      const events: RunnerEvent[] = [];
+      const run = new AppServerSession(
+        f.child as never,
+        { ...options, providerId: "anthropic" },
+        async (event) => {
+          events.push(event);
+        },
+        async (item) => item,
+      ).run();
+      await tick();
+      const ids = { threadId: "thread", turnId: "turn" };
+      f.notify("turn/started", { threadId: "thread", turn: { id: "turn" } });
+      f.notify("error", {
+        ...ids,
+        willRetry: true,
+        error: { message: "retrying" },
+      });
+      f.notify("error", {
+        ...ids,
+        turnId: "earlier",
+        error: { message: "stale" },
+      });
+      f.notify("error", {
+        ...ids,
+        threadId: "foreign",
+        error: { message: "other" },
+      });
+      if (source !== "completion")
+        f.notify("error", {
+          ...ids,
+          willRetry: false,
+          error: source === "empty notification" ? {} : error,
+        });
+      f.notify("turn/completed", {
+        threadId: "thread",
+        turn: {
+          id: "turn",
+          status: "failed",
+          error: source === "notification" ? null : error,
+        },
+      });
+      await expect(run).resolves.toBe(1);
+      const failures = events.filter((event) => event.type === "runner.error");
+      const failure = { version: 1, message, httpStatusCode: 400 };
+      expect(failures).toEqual([
+        { type: "runner.error", payload: { failure }, rawLine: "" },
+      ]);
+      expect(safeRunnerEvent(failures[0]!).payload).toEqual({
+        projectionVersion: 1,
+        failure,
+      });
+      expect(archiveRunnerEvent(failures[0]!).data).toEqual({ failure });
+      expect(events.at(-1)?.type).toBe("turn.failed");
+    },
+  );
+
+  it("ignores subagent failures and retries that succeed", async () => {
+    const f = fixture();
+    const events: RunnerEvent[] = [];
+    const run = new AppServerSession(
+      f.child as never,
+      options,
+      async (event) => {
+        events.push(event);
+      },
+      async (item) => item,
+    ).run();
+    await tick();
+    f.notify("turn/started", { threadId: "thread", turn: { id: "turn" } });
+    f.notify("thread/started", {
+      thread: { id: "child", parentThreadId: "thread" },
+    });
+    f.notify("turn/started", { threadId: "child", turn: { id: "sub" } });
+    f.notify("error", {
+      threadId: "child",
+      turnId: "sub",
+      willRetry: false,
+      error,
+    });
+    f.notify("turn/completed", {
+      threadId: "child",
+      turn: { id: "sub", status: "failed", error },
+    });
+    f.notify("error", {
+      threadId: "thread",
+      turnId: "turn",
+      willRetry: true,
+      error,
+    });
+    f.notify("turn/completed", {
+      threadId: "thread",
+      turn: { id: "turn", status: "completed", error },
+    });
+    await expect(run).resolves.toBe(0);
+    expect(events.some((event) => event.type === "agent.turn.completed")).toBe(
+      true,
+    );
+    expect(events.some((event) => event.type === "runner.error")).toBe(false);
+  });
+});
 
 describe("Gemini native recordings", () => {
   const model = "gemini-4-carbon";

@@ -34,7 +34,10 @@ import { verifyNotifications } from "./notifications";
 import { notificationInbox } from "../src/notifications/notification-inbox";
 import { EmployeesService } from "../src/employees/employees.service";
 import { ProjectsService } from "../src/projects/projects.service";
-import { EmployeeModel } from "../src/employees/employee-model";
+import {
+  EmployeeModel,
+  EmployeeModelError,
+} from "../src/employees/employee-model";
 import { EmployeeWorker } from "../src/employees/employee-worker";
 import { SessionsService } from "../src/sessions/sessions.service";
 import type { Interaction } from "../src/sessions/app-server-session";
@@ -2778,6 +2781,20 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           previousOpen: false,
         });
         expect(Date.parse(delayed.retryAt)).toBeGreaterThan(Date.now());
+        const alerts = await notificationInbox(
+          db,
+          { id: owner, workspaceId },
+          "en",
+        );
+        expect(
+          alerts.items.filter(
+            (row) => row.eventType === "agent.schedule_delayed",
+          ),
+        ).toHaveLength(1);
+        expect(alerts.items[0]?.path).toMatch(/employee\?message=/);
+        expect(JSON.stringify(alerts.items[0])).not.toContain(
+          "Fixture/Unavailable",
+        );
         await db.employeeSchedule.update({
           where,
           data: { timezone: watch.timezone },
@@ -2796,6 +2813,11 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       }
       await Promise.all([worker.tick(), replica.tick()]);
       const view = await get();
+      expect(
+        (
+          await notificationInbox(db, { id: owner, workspaceId }, "en")
+        ).items.some((row) => row.eventType === "agent.schedule_delayed"),
+      ).toBe(false);
       const first = view.schedules.find((s: any) => s.id === watch.requestId);
       expect(first).toMatchObject({
         watch: watch.watch,
@@ -4466,6 +4488,378 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       await db.proboxAiSession.delete({ where: { id: session.id } });
     }
   });
+  it("resolves the owner's video clarification, corrects a repeated search and proposes the pinned video for review", async () => {
+    const plugin = await db.projectPlugin.create({
+      data: {
+        projectId: p,
+        selector: "video@video-local",
+        version: "1",
+        inventory: {
+          digest: "fixture-video",
+          dependencies: [{ name: "video", kind: "none" }],
+        },
+        approvals: [],
+      },
+    });
+    const initialEnv = process.env;
+    const before = starts.length;
+    process.env = {
+      ...initialEnv,
+      PROBOXAI_VIDEO_DATABASE_URL: "postgresql://localhost/fixture",
+      PROBOXAI_PLUGIN_IMAGE: "test/video@sha256:" + "3".repeat(64),
+    };
+    try {
+      const upload = (
+        await api()
+          .post(root + "/messages")
+          .field(
+            "input",
+            JSON.stringify({
+              requestId: uuid(),
+              mode: "chat",
+              text: "Do you recognize this clip?",
+            }),
+          )
+          .attach("files", Buffer.from("0000ftypisomfixture"), "bakery.mp4")
+          .expect(201)
+      ).body;
+      await drain();
+      const file = await db.employeeAttachment.findFirstOrThrow({
+        where: { messageId: upload.messageId },
+      });
+      const choice = {
+        providerId: "openai",
+        model: process.env.PROBOXAI_EMPLOYEE_SESSION_MODEL!,
+        reasoningEffort: "high",
+        permissionMode: "ask-for-approval",
+      };
+      const request =
+        "Recreate the clip using " +
+        choice.model +
+        " with high reasoning effort";
+      route(request, "assign", undefined, {
+        deliverables: ["video"],
+        question: "Which clip should I use?",
+      });
+      const task = await brief(request);
+      await drain();
+      const question = await db.employeeMessage.findFirstOrThrow({
+        where: {
+          replyToId: task.messageId,
+          requestKey: { endsWith: ":question" },
+        },
+      });
+      const answer = "Specifically, the video I shared with you!";
+      route(answer, "answer", request, { upload: "U1" });
+      await brief(answer, { replyToId: question.id });
+      await worker.one();
+      expect(captures.at(-1)).toMatchObject({
+        message: answer,
+        uploads: expect.arrayContaining([
+          expect.objectContaining({ label: "U1", name: "bakery.mp4" }),
+        ]),
+      });
+      plan = {
+        resume: true,
+        steps: [
+          fixtureStep("search", "look", [], "synthetic bakery reference"),
+        ],
+      };
+      await worker.one(); // Plan with the owner's selection.
+      expect(captures.at(-1)).toMatchObject({
+        step: "plan",
+        attachments: [expect.objectContaining({ id: file.id })],
+        requiredOutputs: ["video"],
+      });
+      await worker.one(); // Execute one search.
+      await worker.one(); // Reject a repeat and request a correction.
+      expect(
+        await db.employeeWork.findFirst({
+          where: { runId: task.runId, state: "queued", kind: "plan" },
+        }),
+      ).toMatchObject({ result: "REPEATED_PLAN" });
+      plan = {
+        steps: [
+          {
+            ...fixtureStep(
+              "session",
+              "recreate",
+              [],
+              "Recreate this clip using the selected upload",
+            ),
+            target: {
+              ...choice,
+              plugin: "video",
+              taskId: "new",
+              jobId: "new",
+              inputRevisionIds: [],
+              attachmentIds: [file.id],
+            },
+          },
+        ],
+      };
+      await drain();
+      expect(captures.at(-1)).toMatchObject({
+        step: "plan",
+        correction: expect.stringContaining("repeated work"),
+      });
+      const proposal = await db.employeeWork.findFirstOrThrow({
+        where: { runId: task.runId, kind: "session" },
+      });
+      expect(proposal).toMatchObject({
+        state: "review",
+        artifactId: null,
+        decision: null,
+        result: expect.stringContaining("bakery.mp4"),
+        target: { ...choice, plugin: "video", attachmentIds: [file.id] },
+      });
+      expect(
+        await db.employeeWork.count({
+          where: { runId: task.runId, kind: "search" },
+        }),
+      ).toBe(1);
+      expect(starts).toHaveLength(before);
+      await api()
+        .post(root + "/runs/" + task.runId + "/control")
+        .send({ action: "cancel", expectedRevision: 1 })
+        .expect(201);
+      await api()
+        .delete(root + "/attachments/" + file.id)
+        .expect(200);
+    } finally {
+      plan = undefined;
+      process.env = initialEnv;
+      await db.projectPlugin.delete({ where: { id: plugin.id } });
+    }
+  });
+
+  it("carries an earlier private upload across a follow-up, stops duplicate searches and explains the actual failure", async () => {
+    const upload = (
+      await api()
+        .post(root + "/messages")
+        .field(
+          "input",
+          JSON.stringify({
+            requestId: uuid(),
+            mode: "chat",
+            text: "Did you make this?",
+          }),
+        )
+        .attach(
+          "files",
+          Buffer.from("0000ftypisomfixture"),
+          "campaign-post.mp4",
+        )
+        .expect(201)
+    ).body;
+    await drain();
+    const file = await db.employeeAttachment.findFirstOrThrow({
+      where: { messageId: upload.messageId },
+    });
+    await brief("Which model made the video?", {
+      mode: "chat",
+      replyToId: upload.messageId,
+    });
+    await drain();
+    const text =
+      "Can you recreate the video I sent with the same scenario and higher thinking effort?";
+    routed.set(text, (ctx) =>
+      decision("assign", "none", {
+        deliverables: ["video"],
+        upload: ctx.uploads?.find((v: any) => v.name === file.name)?.label,
+      }),
+    );
+    const start = captures.length;
+    const job = await brief(text);
+    plan = {
+      resume: true,
+      steps: [fixtureStep("search", "check", [], "synthetic video evidence")],
+    };
+    await drain();
+    const turns = captures.slice(start) as any[];
+    expect(turns[0].uploads).toContainEqual(
+      expect.objectContaining({ label: "U1", type: "video/mp4" }),
+    );
+    expect(JSON.stringify(turns[0].uploads)).not.toContain(file.id);
+    const firstReply = await db.employeeWork.findFirstOrThrow({
+      where: { runId: upload.runId, kind: "chat" },
+    });
+    expect(firstReply.result).toContain("Verified fixture output");
+    const originalAnswer = expect.objectContaining({
+      role: "employee",
+      text: firstReply.result,
+    });
+    expect(turns[0].history).toContainEqual(originalAnswer);
+    const firstPlan = turns.find((t) => t.step === "plan");
+    expect(firstPlan.attachments).toContainEqual(
+      expect.objectContaining({ id: file.id }),
+    );
+    expect(firstPlan.topic).toContainEqual(originalAnswer);
+    expect(firstPlan.topic).not.toContainEqual(
+      expect.objectContaining({ text: "Which model made the video?" }),
+    );
+    expect(turns.at(-1).correction).toContain("repeated work");
+    const run = await db.employeeRun.findUniqueOrThrow({
+      where: { id: job.runId },
+      include: { work: true },
+    });
+    expect(run.status).toBe("blocked");
+    expect(run.work.filter((w) => w.kind === "search")).toHaveLength(1);
+    expect(run.work.find((w) => w.state === "blocked")).toMatchObject({
+      kind: "plan",
+      result: "REPEATED_PLAN",
+      attempts: 2,
+    });
+    const alert = await db.employeeMessage.findFirstOrThrow({
+      where: {
+        replyToId: job.messageId,
+        requestKey: { contains: ":attention:" },
+      },
+    });
+    expect(alert.text).toContain("repeating earlier steps");
+    expect(alert.text).toContain("hadn’t started a specialist Session");
+    const alerts = async () =>
+      (await notificationInbox(db, { id: owner, workspaceId }, "en")).items;
+    expect(
+      (await alerts()).filter((row) => row.path.endsWith(alert.id)),
+    ).toHaveLength(1);
+
+    for (const followup of [
+      "Do you remember the video task?",
+      "What was the blocker?",
+    ]) {
+      route(followup, "status", text);
+      await brief(followup, { replyToId: job.messageId });
+      await drain();
+      expect(captures.at(-1)).toMatchObject({
+        step: "chat",
+        message: followup,
+        capabilities: [],
+        currentWork: {
+          items: [
+            {
+              id: job.runId,
+              completed: 2,
+              steps: 3,
+              failure: {
+                stage: "plan",
+                reason: "REPEATED_PLAN",
+                facts: { searchesCompleted: 1, sessionsCreated: 0 },
+              },
+            },
+          ],
+        },
+      });
+    }
+    // Even a reply to the agent's own failure notice, while the router is
+    // completely unavailable, can report the original assignment's state.
+    const priorEnv = process.env;
+    const callsBeforeOutage = captures.length;
+    process.env = { ...priorEnv };
+    delete process.env.PROBOXAI_EMPLOYEE_PLANNER_MODEL;
+    try {
+      const offline = await brief("Why did this stop?", {
+        replyToId: alert.id,
+      });
+      await worker.one();
+      const delay = await db.employeeMessage.findFirstOrThrow({
+        where: {
+          replyToId: offline.messageId,
+          requestKey: { contains: ":attention:delay:" },
+        },
+      });
+      expect(delay.text).toContain("can’t use the selected model");
+      expect(delay.text).toContain("retry this message automatically");
+      expect(delay.text).toContain("repeating earlier steps");
+      expect(delay.text).toContain("hadn’t started a specialist Session");
+      expect(
+        (await alerts()).filter((row) => row.path.endsWith(delay.id)),
+      ).toHaveLength(1);
+      const status = await brief("/status", { replyToId: job.messageId });
+      const snapshot = await db.employeeMessage.findFirstOrThrow({
+        where: { replyToId: status.messageId },
+      });
+      expect(snapshot.text).toContain("repeating earlier steps");
+      expect(snapshot.text).not.toContain("retry automatically");
+      expect(captures).toHaveLength(callsBeforeOutage);
+      await api()
+        .post(root + "/runs/" + offline.runId + "/control")
+        .send({ action: "cancel", expectedRevision: 1 })
+        .expect(201);
+      expect((await alerts()).some((row) => row.path.endsWith(delay.id))).toBe(
+        false,
+      );
+    } finally {
+      process.env = priorEnv;
+    }
+    const outage = await brief("Can you explain again?", {
+      mode: "chat",
+      replyToId: job.messageId,
+    });
+    const refused = jest
+      .spyOn(app.get(EmployeeModel), "generate")
+      .mockRejectedValueOnce(new EmployeeModelError("MODEL_REFUSED"));
+    try {
+      await worker.one();
+    } finally {
+      refused.mockRestore();
+    }
+    const fallback = await db.employeeMessage.findFirstOrThrow({
+      where: { replyToId: outage.messageId },
+    });
+    expect(fallback.text).toContain("model declined");
+    expect(fallback.text).toContain("repeating earlier steps");
+    expect(fallback.text).not.toContain("REPEATED_PLAN");
+    expect(
+      (await alerts()).find((row) => row.path.endsWith(fallback.id))?.eventType,
+    ).toBe("agent.reply_failed");
+    await api()
+      .post(root + "/runs/" + outage.runId + "/control")
+      .send({ action: "cancel", expectedRevision: 1 })
+      .expect(201);
+    const second = await workBrief(
+      "Keep the original video but shorten the last scene.",
+      {
+        reviseRunId: job.runId,
+        expectedRevision: 1,
+      },
+    );
+    expect(
+      (await alerts()).some(
+        (row) => row.path.endsWith(alert.id) || row.path.endsWith(fallback.id),
+      ),
+    ).toBe(false);
+    // A private upload which disappears between routing and planning
+    // cannot be silently replaced by a similar file from project search.
+    const waiting = await db.employeeWork.findFirstOrThrow({
+      where: { runId: second.runId, kind: "plan" },
+    });
+    expect(waiting.sourceRefs).toContainEqual(
+      expect.objectContaining({ id: file.id, version: file.sha256 }),
+    );
+    await api()
+      .delete(root + "/attachments/" + file.id)
+      .expect(200);
+    const count = captures.length;
+    await drain();
+    expect(captures).toHaveLength(count);
+    expect(
+      await db.employeeWork.findUnique({ where: { id: waiting.id } }),
+    ).toMatchObject({ state: "blocked", result: "SOURCE_CHANGED" });
+    expect(
+      await db.employeeMessage.findFirst({
+        where: {
+          replyToId: second.messageId,
+          requestKey: { contains: ":attention:" },
+        },
+      }),
+    ).toMatchObject({ text: expect.stringContaining("source changed") });
+    await api()
+      .post(root + "/runs/" + second.runId + "/control")
+      .send({ action: "cancel", expectedRevision: second.revision })
+      .expect(201);
+  });
+
   it.each([
     { name: "temporary outage", statuses: [503], alerts: [0] },
     { name: "invalid routing response", statuses: [200], alerts: [0] },
@@ -4598,6 +4992,36 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     expect(activity.at(-2)).toMatchObject({ attempt: 5 });
     expect(recovered.activityTruncated).toBe(false);
     expect(JSON.stringify(activity)).not.toContain("Check the synthetic brief");
+    const question = "What went wrong before the recovery?";
+    route(question, "status", "Recover independently");
+    await brief(question, { replyToId: run.messageId });
+    await drain();
+    expect(captures.at(-1)).toMatchObject({
+      step: "chat",
+      message: question,
+      capabilities: [],
+      currentWork: {
+        items: [
+          {
+            id: run.runId,
+            status: "completed",
+            retryAt: null,
+            reason: null,
+            recentFailures: [
+              {
+                stage: "analysis",
+                reason: "MODEL_RATE_LIMITED",
+                recovered: true,
+                explanation: "The provider temporarily limited requests.",
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(
+      (captures.at(-1) as any).currentWork.items[0].failure,
+    ).toBeUndefined();
     await db.employeeRunEvent.createMany({
       data: Array.from({ length: 36 }, (_, i) => ({
         runId: run.runId,
@@ -4618,9 +5042,26 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     expect(
       history.activity.every((event: any) => typeof event.id === "string"),
     ).toBe(true);
+    const replies = await db.employeeMessage.findMany({
+      where: { replyToId: run.messageId, role: "employee" },
+    });
+    expect(replies).toHaveLength(3);
     expect(
-      await db.employeeMessage.count({ where: { replyToId: run.messageId } }),
-    ).toBe(2);
+      replies.filter((m) => m.requestKey.includes(":attention:delay:")),
+    ).toHaveLength(1);
+    const delayed = await db.notificationDelivery.findMany({
+      where: {
+        userId: owner,
+        eventType: "agent.delayed",
+        payload: { path: ["runId"], equals: run.runId },
+      },
+    });
+    expect(delayed).toHaveLength(1);
+    expect(
+      (
+        await notificationInbox(db, { id: owner, workspaceId }, "en")
+      ).items.some((row) => row.id === delayed[0]!.id),
+    ).toBe(false);
   });
   it("uses a scoped Image Editor Session and delivers the reviewed PNG exactly once", async () => {
     const plugin = await db.projectPlugin.create({

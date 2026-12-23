@@ -1,5 +1,19 @@
 # Backend changelog
 
+## 0.13.0 — Agent recovery and failed Session details
+
+- Explain blocked steps, failed replies, delayed schedules and unconfirmed
+  stops in the owner's private conversation. Withdraw alerts when the
+  underlying issue clears. Keep the explanation out of Telegram.
+- Carry a selected upload across follow-up questions after checking ownership
+  and file version. Reuse completed evidence and stop repeated planning when
+  searches produce no new information.
+- Include a redacted message or HTTP status when available for a failed
+  Session turn. Older events still work without these optional fields.
+- Use the [app2 rollout](Docs/release-0.13.0-rollout.md) to upgrade from
+  0.12.1. It preserves the selected Codex package and adds two database
+  triggers in one migration for live alert updates.
+
 ## 0.12.1 — Web and Telegram notifications for project agents
 
 - Show the signed-in owner's recent agent reports, completed assignments,

@@ -11,6 +11,7 @@ import {
   appServerEventTypes,
   eventResponse,
   record,
+  runnerErrorPayload,
 } from "./safe-session-event";
 import { operationError } from "../openapi/operation-errors";
 import type { RunnerEvent } from "./proboxai-runner.service";
@@ -268,7 +269,9 @@ export function archiveRunnerEvent(event: RunnerEvent) {
   const payload =
     event.type === "workspace.diff"
       ? { ...event.payload, path: undefined }
-      : event.payload;
+      : event.type === "runner.error"
+        ? (runnerErrorPayload(event.payload) ?? {})
+        : event.payload;
   return {
     type: event.type,
     source: "RUNNER_REPORTED",

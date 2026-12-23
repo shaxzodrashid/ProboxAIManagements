@@ -1,3 +1,4 @@
+import { ConflictException } from "@nestjs/common";
 import type { ProjectEmployee } from "@prisma/client";
 import type { Tx } from "./employee-access";
 import { historyText } from "../sessions/session-history";
@@ -7,6 +8,7 @@ import {
   recentCompletions,
   workProgress,
 } from "./employee-chat";
+import { fileRef } from "./employee-attachments";
 import { sourceRefs, searchSources, refsJson } from "./employee-search";
 import { checkedDecision, type Decision } from "./employee-routing";
 import {
@@ -61,7 +63,9 @@ export async function applyDecision(
   const prior =
     verified &&
     (!stoppedRuns.includes(verified.status) ||
-      verified.status === "completed") &&
+      verified.status === "completed" ||
+      (verified.status === "needs_verification" &&
+        ["chat", "lookup", "status", "recap"].includes(d.action))) &&
     !(await tx.employeeRun.count({
       where: {
         initiativeId: verified.initiativeId,
@@ -73,7 +77,7 @@ export async function applyDecision(
   const { message } = s.run;
   const meta = s.target as { acceptedTopicId: string; language: string };
   const options = context.candidates
-    .filter((c) => c.status !== "completed")
+    .filter((c) => !stoppedRuns.includes(c.status))
     .slice(0, 4);
   const finalize = (action: Decision["action"]) =>
     tx.employeeWork.update({
@@ -272,6 +276,33 @@ export async function applyDecision(
     d.useLastReply && !context.anchor ? context.lastReply : undefined;
   if (d.useLastReply && !context.anchor && !inferred) return clarify();
   const refs = sourceRefs(s.sourceRefs);
+  const upload = d.upload
+    ? context.uploads.find((u) => u.label === d.upload)
+    : undefined;
+  if (d.upload && !upload) return clarify();
+  if (upload) {
+    const file = await tx.employeeAttachment.findFirst({
+      where: {
+        id: upload.file.id,
+        sha256: upload.file.sha256,
+        messageId: upload.message.id,
+        message: {
+          role: "owner",
+          topicId: upload.message.topicId,
+          topic: { employeeId: e.id },
+          sequence: { lt: message.sequence },
+        },
+      },
+      select: { id: true, sha256: true },
+    });
+    if (
+      !file ||
+      (await searchSources(tx, e, grants, { q: "" }, [fileRef(file)]))
+        .length !== 1
+    )
+      throw new ConflictException("SOURCE_CHANGED");
+    refs.unshift(fileRef(file));
+  }
   if (inferred) {
     const source = await tx.employeeMessage.findFirst({
       where: {
@@ -301,13 +332,14 @@ export async function applyDecision(
     related?.topicId ??
     context.anchor?.topicId ??
     inferred?.topicId ??
+    upload?.message.topicId ??
     (["chat", "lookup", "status", "recap"].includes(d.action)
       ? context.chatTopic
       : undefined) ??
     s.run.topicId;
   if (
     topicId !== s.run.topicId ||
-    (related && !message.replyToId) ||
+    ((related || upload) && !message.replyToId) ||
     message.language !== d.language
   ) {
     await tx.employeeMessage.update({
@@ -316,6 +348,9 @@ export async function applyDecision(
         topicId,
         language: d.language,
         ...(inferred ? { replyToId: inferred.id } : {}),
+        ...(upload && !message.replyToId && !related
+          ? { replyToId: upload.message.id }
+          : {}),
         ...(!message.replyToId && related
           ? { replyToId: related.messageId }
           : {}),
@@ -338,6 +373,26 @@ export async function applyDecision(
     },
   });
   await finalize(d.action);
+  // A focused explanation needs the owner's question and the actual failure.
+  // Explicit /status and API status reads remain deterministic and model-free.
+  async function queueReply(initiativeId?: string) {
+    await tx.employeeWork.create({
+      data: {
+        runId: run.id,
+        key: "_chat",
+        kind: "chat",
+        title: "Chat",
+        instruction:
+          "Answer the question directly. This is a read-only conversation.",
+        sourceRefs: refsJson(refs),
+        target: {
+          ...(initiativeId ? { initiativeId } : {}),
+          lookup: d.action === "lookup",
+          ...(d.query ? { query: d.query } : {}),
+        },
+      },
+    });
+  }
   switch (d.action) {
     case "schedules": {
       await notice(tx, e, run, "status", await scheduleList(tx, e, d.language));
@@ -350,7 +405,24 @@ export async function applyDecision(
         e,
         related,
         context.anchor?.topicId,
+        d.language,
       );
+      if (
+        progress.items.length === 1 &&
+        progress.total === 1 &&
+        (related || d.action === "status") &&
+        (progress.items[0]!.failure ||
+          progress.items[0]!.recentFailures?.length ||
+          progress.items[0]!.status === "needs_verification")
+      ) {
+        const focus =
+          related ??
+          context.candidates.find((c) => c.id === progress.items[0]!.id);
+        if (focus) {
+          await queueReply(focus.initiativeId);
+          break;
+        }
+      }
       const retrospective = d.action === "recap" && !related && !context.anchor;
       const recent =
         retrospective || (!related && !context.anchor && !progress.total)
@@ -427,22 +499,7 @@ export async function applyDecision(
         await notice(tx, e, run, "reply", reply);
         break;
       }
-      await tx.employeeWork.create({
-        data: {
-          runId: run.id,
-          key: "_chat",
-          kind: "chat",
-          title: "Chat",
-          instruction:
-            "Answer the question directly. This is a read-only conversation.",
-          sourceRefs: refsJson(refs),
-          target: {
-            ...(related ? { initiativeId: related.initiativeId } : {}),
-            lookup: d.action === "lookup",
-            ...(d.query ? { query: d.query } : {}),
-          },
-        },
-      });
+      await queueReply(related?.initiativeId);
       break;
     }
     case "cancel": {

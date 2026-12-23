@@ -3,8 +3,13 @@ import { PrismaService } from "../prisma/prisma.service";
 import { lockWorkspace } from "../prisma/workspace-lock";
 import { employeeAccess, ownerOf } from "./employee-access";
 import { EmployeeWakeup } from "./employee-wakeup";
-import { admit } from "./employee-runs";
+import { admit, notice } from "./employee-runs";
+import {
+  notifyAgentOwner,
+  notifyScheduleDelay,
+} from "./employee-notifications";
 import { sourceRefs } from "./employee-search";
+import { failureText } from "./employee-failures";
 import { nextOccurrence } from "./employee-calendar";
 import { checkTasks, taskFilter } from "./employee-task-check";
 import type { Language } from "./employee-chat";
@@ -178,20 +183,30 @@ export class EmployeeQueue {
           900000,
           30000 * 2 ** Math.min(candidate.failureCount, 5),
         );
-        await this.db.employeeSchedule
-          .updateMany({
-            where: {
-              id: candidate.id,
-              enabled: true,
-              nextAt: candidate.nextAt,
-              failureCount: candidate.failureCount,
-              employee: { workspaceId: candidate.workspaceId, paused: false },
-            },
-            data: {
-              failedAt,
-              retryAt: new Date(+failedAt + delay),
-              failureCount: { increment: 1 },
-            },
+        await this.db
+          .$transaction(async (tx) => {
+            const changed = await tx.employeeSchedule.updateMany({
+              where: {
+                id: candidate.id,
+                enabled: true,
+                nextAt: candidate.nextAt,
+                failureCount: candidate.failureCount,
+                employee: { workspaceId: candidate.workspaceId, paused: false },
+              },
+              data: {
+                failedAt,
+                retryAt: new Date(+failedAt + delay),
+                failureCount: { increment: 1 },
+              },
+            });
+            // No run exists when admission rolls back. Record one independent
+            // private receipt without advancing the schedule or watch baseline.
+            if (!changed.count || candidate.failureCount) return;
+            const schedule = await tx.employeeSchedule.findUniqueOrThrow({
+              where: { id: candidate.id },
+              include: { employee: true },
+            });
+            await notifyScheduleDelay(tx, schedule.employee, schedule);
           })
           .catch(() =>
             logger.warn("Employee schedule retry could not be recorded"),
@@ -312,8 +327,9 @@ export class EmployeeQueue {
       where: { status: "stopping" },
       orderBy: { updatedAt: "asc" },
       take: 20,
-      select: {
-        id: true,
+      include: {
+        topic: { include: { employee: true } },
+        message: { select: { language: true } },
         work: {
           where: { kind: "session", artifactId: { not: null } },
           select: { artifactId: true },
@@ -333,9 +349,31 @@ export class EmployeeQueue {
         children.every((s) =>
           ["LOCAL_EXIT_OBSERVED", "NOT_STARTED"].includes(s.stopConfirmation),
         );
-      await this.db.employeeRun.updateMany({
-        where: { id: r.id, status: "stopping" },
-        data: { status: confirmed ? "cancelled" : "needs_verification" },
+      await this.db.$transaction(async (tx) => {
+        const changed = await tx.employeeRun.updateMany({
+          where: { id: r.id, status: "stopping" },
+          data: { status: confirmed ? "cancelled" : "needs_verification" },
+        });
+        if (confirmed || !changed.count) return;
+        const text = failureText(
+          "SESSION_STOP_UNCONFIRMED",
+          r.message.language as Language,
+        );
+        const note = await notice(
+          tx,
+          r.topic.employee,
+          r,
+          "attention:verification",
+          text,
+        );
+        await notifyAgentOwner(
+          tx,
+          r.topic.employee,
+          r.id,
+          "agent.verification",
+          undefined,
+          note.id,
+        );
       });
     }
   }

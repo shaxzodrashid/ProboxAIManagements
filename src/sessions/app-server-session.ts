@@ -16,6 +16,7 @@ import {
 import { videoSelector } from "../plugins/video-broker";
 import { contextSelector, contextServer } from "../plugins/plugin-types";
 import { historyText } from "./session-history";
+import { runnerFailure, RunnerRequestError } from "./runner-failure";
 import { toolDisclosure } from "./tool-disclosure";
 import {
   attachmentNames,
@@ -254,6 +255,7 @@ export class AppServerSession {
   private deadline?: NodeJS.Timeout;
   private stopDeadline?: NodeJS.Timeout;
   private startedTurn = false;
+  private failureState?: "pending" | "reported";
   private waitingForImageEditor = false;
   private geminiInputs = new Set<string>();
   private readonly steering = new Map<
@@ -1193,8 +1195,7 @@ export class AppServerSession {
       if (!waiter) return;
       this.pending.delete(message.id);
       clearTimeout(waiter.timer);
-      if (message.error)
-        waiter.reject(new Error("Codex rejected the requested operation"));
+      if (message.error) waiter.reject(new RunnerRequestError(message.error));
       else {
         try {
           waiter.resolve(record(message.result));
@@ -1282,6 +1283,7 @@ export class AppServerSession {
       if (!root) return this.startAgentTurn(threadId, id);
       this.code = undefined;
       this.startedTurn = true;
+      this.failureState = undefined;
       clearTimeout(this.settle);
       this.active.set(threadId, id);
       if (this.requestedStop) this.sendInterrupt();
@@ -1401,7 +1403,7 @@ export class AppServerSession {
       this.dirty.add(key);
       if (Date.now() - this.lastFlush >= 100) await this.flush();
     } else if (method === "error" && params.willRetry !== true) {
-      if (root) await this.emit("runner.error", {});
+      if (root) await this.reportFailure(params.error);
     } else if (method === "turn/completed") {
       const turn = record(params.turn);
       if (turn.id !== activeTurn) return;
@@ -1416,10 +1418,26 @@ export class AppServerSession {
           codexTurnId: activeTurn,
         });
       } else {
+        // Some runners send the terminal error only with turn/completed.
+        if (turn.status === "failed" || this.failureState === "pending")
+          await this.reportFailure(turn.error, true);
         this.code = turn.status === "completed" ? 0 : 1;
       }
       this.maybeFinish();
     }
+  }
+
+  private async reportFailure(error: unknown, terminal = false) {
+    if (this.failureState === "reported" || this.requestedStop) return;
+    const failure = runnerFailure(error);
+    // Preserve the failure marker even if a notification had no usable text.
+    // Give the completion frame a chance to supply it before emitting once.
+    if (!failure && !terminal) {
+      this.failureState = "pending";
+      return;
+    }
+    await this.emit("runner.error", failure ? { failure } : {});
+    this.failureState = "reported";
   }
 
   private async handleItem(

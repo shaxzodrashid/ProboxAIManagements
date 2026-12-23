@@ -548,6 +548,18 @@ export class PersistedSessionEventDto {
     type: "object",
     additionalProperties: true,
     properties: {
+      failure: {
+        type: "object",
+        description:
+          "Optional runner.error detail for the owning turn. Display as plain text only after server-confirmed failure. At least one of message and httpStatusCode is present.",
+        additionalProperties: false,
+        required: ["version"],
+        properties: {
+          version: { type: "integer", enum: [1] },
+          message: { type: "string", maxLength: 1024 },
+          httpStatusCode: { type: "integer", minimum: 400, maximum: 599 },
+        },
+      },
       toolDetails: {
         type: "object",
         additionalProperties: true,

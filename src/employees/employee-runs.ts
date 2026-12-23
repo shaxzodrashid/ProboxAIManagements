@@ -36,6 +36,7 @@ import type { Output } from "./employee-routing";
 import { scheduleList } from "./employee-calendar";
 import type { TaskReport, TaskFilter } from "./employee-task-check";
 import { attach, fileRef, type PreparedFile } from "./employee-attachments";
+import { failureText, planningFacts, planningText } from "./employee-failures";
 import { notifyAgentOwner } from "./employee-notifications";
 
 export const stoppedRuns = [...resolvedRuns, "stopping", "needs_verification"];
@@ -95,6 +96,97 @@ export async function cancelPending(tx: Tx, id: string) {
 
   return status;
 }
+// A failure receipt must not depend on the very model or tool that failed.
+// Keep source material out of durable messages, even for a denied proposal.
+export async function reportFailure(
+  tx: Tx,
+  e: ProjectEmployee,
+  run: EmployeeRun,
+  step: Pick<EmployeeWork, "id" | "kind" | "fence" | "target">,
+  code: string | null,
+  delayed = false,
+  facts?: ReturnType<typeof planningFacts>,
+) {
+  const key = delayed
+    ? "attention:delay:" + step.id
+    : "attention:" + step.id + ":" + step.fence;
+  const existing = await tx.employeeMessage.findUnique({
+    where: { requestKey: run.id + ":" + key },
+    select: { id: true },
+  });
+  if (existing) return;
+  const message = await tx.employeeMessage.findUniqueOrThrow({
+    where: { id: run.messageId },
+    select: { language: true, timezone: true, replyToId: true },
+  });
+  const language = message.language as Language;
+  const lines = [failureText(code, language)];
+  if (code === "REPEATED_PLAN" && facts)
+    lines.push(planningText(facts, language));
+  if (delayed)
+    lines.push(
+      run.lane === "chat"
+        ? {
+            en: "I’ll retry this message automatically. You don’t need to resend it.",
+            uz: "Bu xabarni avtomatik qayta ishlayman. Uni yana yuborishingiz shart emas.",
+            ru: "Я автоматически повторю обработку этого сообщения. Отправлять его заново не нужно.",
+          }[language]
+        : {
+            en: "I’ll retry this step automatically. You don’t need to resend your request.",
+            uz: "Bu qadamni avtomatik qayta bajaraman. So‘rovni qayta yuborishingiz shart emas.",
+            ru: "Я повторю этот шаг автоматически. Отправлять запрос заново не нужно.",
+          }[language],
+    );
+  else if (step.kind === "route" || step.kind === "chat")
+    lines.push(
+      {
+        en: "I couldn’t answer this message. I didn’t change any assignments.",
+        uz: "Bu xabarga javob bera olmadim. Topshiriqlarni o‘zgartirmadim.",
+        ru: "Не удалось ответить на это сообщение. Задания остались без изменений.",
+      }[language],
+    );
+  if (run.lane === "chat" && code !== "AUTHORITY_CHANGED") {
+    // When the owner explicitly identified an assignment, they can still get
+    // its current state if either the classifier or the writer is offline.
+    const target = step.target as {
+      initiativeId?: string;
+      focusRunId?: string;
+    } | null;
+    const focus = target?.initiativeId
+      ? { initiativeId: target.initiativeId }
+      : target?.focusRunId || message.replyToId
+        ? await tx.employeeRun.findFirst({
+            where: {
+              lane: "work",
+              topic: { employeeId: e.id },
+              ...(target?.focusRunId
+                ? { id: target.focusRunId }
+                : { messageId: message.replyToId! }),
+            },
+            select: { initiativeId: true },
+          })
+        : null;
+    if (focus) {
+      const progress = await workProgress(tx, e, focus);
+      if (progress.items.length)
+        lines.push("\n\n" + progressText(progress, language, message.timezone));
+    }
+  }
+  const receipt = await notice(tx, e, run, key, lines.join(" "));
+  await notifyAgentOwner(
+    tx,
+    e,
+    run.id,
+    delayed
+      ? "agent.delayed"
+      : run.lane === "chat"
+        ? "agent.reply_failed"
+        : "agent.blocked",
+    delayed ? { workId: step.id } : { workId: step.id, fence: step.fence },
+    receipt.id,
+  );
+}
+
 export async function refreshRun(
   tx: Tx,
   e: ProjectEmployee,
@@ -110,6 +202,8 @@ export async function refreshRun(
       key: true,
       kind: true,
       state: true,
+      decision: true,
+      artifactId: true,
       dependencies: true,
     },
   });
@@ -132,6 +226,40 @@ export async function refreshRun(
           ? "waiting"
           : "blocked";
   await tx.employeeRun.update({ where: { id: r.id }, data: { status } });
+  // A failed branch needs attention even while its siblings are running.
+  const failed = steps.filter(
+    (step) =>
+      step.state === "blocked" ||
+      (step.state === "denied" && step.decision !== "deny"),
+  );
+  if (failed.length) {
+    const details = await tx.employeeWork.findMany({
+      where: { runId: r.id, id: { in: failed.map((s) => s.id) } },
+      select: {
+        id: true,
+        kind: true,
+        decision: true,
+        fence: true,
+        result: true,
+        target: true,
+      },
+    });
+    for (const step of details)
+      await reportFailure(
+        tx,
+        e,
+        r,
+        step,
+        step.decision === "auto_denied" ? "AUTO_DENIED" : step.result,
+        false,
+        step.kind === "plan" ? planningFacts(steps) : undefined,
+      );
+  } else if (
+    status === "blocked" &&
+    !steps.some((s) => s.decision === "deny")
+  ) {
+    await notifyAgentOwner(tx, e, r.id, "agent.blocked");
+  }
   if (r.lane === "work") {
     // Parallel work can still be running when another step needs a decision.
     for (const step of steps) {
@@ -145,8 +273,6 @@ export async function refreshRun(
         );
       }
     }
-    if (status === "blocked")
-      await notifyAgentOwner(tx, e, r.id, "agent.blocked");
     if (completed) {
       const message = await tx.employeeMessage.findUniqueOrThrow({
         where: { id: r.messageId },
@@ -542,6 +668,7 @@ export async function admit(
         target: {
           acceptedTopicId: topicId,
           language,
+          ...(focus ? { initiativeId: focus.initiativeId } : {}),
           ...(dto.focusRunId
             ? { focusRunId: dto.focusRunId.toLowerCase() }
             : {}),
@@ -680,16 +807,34 @@ export async function queueBrief(
   if (prior) {
     // A revision may arrive before the first plan, or after the initial
     // upload has fallen outside the transcript. Keep its live inputs.
+    // An upload selected in a previous turn may live on a separate chat
+    // message. Carry only selected, owner-authored versions of those files.
+    const selected = prior.work
+      .filter(
+        (w) =>
+          w.key === "_plan" ||
+          (w.kind === "question" && w.decision === "answer"),
+      )
+      .flatMap((w) => sourceRefs(w.sourceRefs))
+      .filter((r) => r.type === "attachment")
+      .map((r) => ({ id: r.id, sha256: r.version }));
     const files = await tx.employeeAttachment.findMany({
       where: {
         message: {
           role: "owner",
           topic: { employeeId: e.id },
-          run: {
-            initiativeId: prior.initiativeId,
-            revision: { lte: prior.revision },
-          },
         },
+        OR: [
+          {
+            message: {
+              run: {
+                initiativeId: prior.initiativeId,
+                revision: { lte: prior.revision },
+              },
+            },
+          },
+          ...selected,
+        ],
       },
       orderBy: [{ message: { sequence: "desc" } }, { position: "asc" }],
       take: 12,
@@ -989,13 +1134,15 @@ export async function topicContext(
         ...scope,
         NOT: [
           { requestKey: { endsWith: ":ack" } },
-          { requestKey: { endsWith: ":routing-delay" } },
-          { requestKey: { contains: ":attention:" } },
           // Preserve the employee's side of a status exchange for follow-ups.
           // Historical progress must never become an execution instruction.
           ...(r.lane === "chat"
             ? []
-            : [{ requestKey: { endsWith: ":status" } }]),
+            : [
+                { requestKey: { endsWith: ":status" } },
+                { requestKey: { endsWith: ":routing-delay" } },
+                { requestKey: { contains: ":attention:" } },
+              ]),
         ],
       },
       orderBy: { sequence: "desc" },
@@ -1036,9 +1183,23 @@ export async function topicContext(
           },
         })
       : null;
+  // A direct reply identifying an explicitly selected upload is useful
+  // evidence even if the intervening discussion was read-only chat.
+  const identification =
+    r.lane === "work" &&
+    anchor?.role === "owner" &&
+    context?.refs.some((ref) => ref.type === "attachment")
+      ? recent.find(
+          (m) =>
+            m.role === "employee" &&
+            m.replyToId === anchor.id &&
+            !!m.resultWorkId,
+        )
+      : undefined;
   const messages = [
     incoming,
     anchor,
+    identification,
     clarification,
     original,
     ...decisions,
@@ -1075,6 +1236,7 @@ export async function topicContext(
         m?.resultWorkId &&
         (r.lane === "chat" ||
           m.id === anchor?.id ||
+          m.id === identification?.id ||
           !conversationOnly.has(m.id))
           ? [m.resultWorkId]
           : [],
@@ -1110,6 +1272,14 @@ export async function topicContext(
       for (const w of recentResults) {
         const evidence = sourceRefs(w.sourceRefs);
         if (!w.result || evidence.some((v) => !readable.has(key(v)))) continue;
+        if (
+          w.id === identification?.resultWorkId &&
+          (!evidence.some((v) => v.type === "attachment") ||
+            evidence.some(
+              (v) => v.type === "attachment" && !present.has(key(v)),
+            ))
+        )
+          continue;
         hydrated.set(w.id, w.result.slice(0, 6000));
       }
       for (const m of messages) {
@@ -1125,7 +1295,12 @@ export async function topicContext(
   }
   for (const m of messages) {
     if (!m || selected.has(m.id) || left <= 0) continue;
-    if (r.lane !== "chat" && conversationOnly.has(m.id) && m.id !== anchor?.id)
+    if (
+      r.lane !== "chat" &&
+      conversationOnly.has(m.id) &&
+      m.id !== anchor?.id &&
+      m.id !== identification?.id
+    )
       continue;
     const content =
       context && m.resultWorkId
