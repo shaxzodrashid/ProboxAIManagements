@@ -1,7 +1,8 @@
 # Deploy backend v0.13.0 on app2
 
-Upgrade from v0.12.1 in a quiet window. The [release job](../deploy/app2-release-0.13.0.sh)
-retains the active Codex 0.179.0 package. The service must run both employee
+Upgrade from v0.12.1 in a quiet window. The original release job
+retains the active Codex 0.179.0 package. The [recovery job](../deploy/app2-release-0.13.0.sh)
+selects the verified build from the combined rollout. The service must run both employee
 lanes together. If you run separate consumers, drain and upgrade them together
 with the API before resuming work.
 
@@ -20,7 +21,50 @@ with the API before resuming work.
   [agent alerts](notifications.md#agent-failures) after the switch. Existing
   browser and Telegram settings apply.
 
-## Launch from a root Bash shell
+## Resume the combined Codex rollout after migration
+
+Use only GitHub for deployment. Run this from a root Bash shell on app2 with
+`RELEASE` set to the independently verified 40-character recovery commit on
+`ProboxAIManagements/main`. The annotated `v0.13.0` tag stays at `02c881c`.
+The job checks that only the integration test, release script and this runbook
+differ from the tag. This procedure supersedes the original launch below for
+an already migrated app2 with the completed CLI build.
+
+The job requires the installed package and archive built on app2 from
+[the GitHub fork](https://github.com/shaxzodrashid/ProboxAI/commit/9168af2b235ff52cb7ffe46d51a18542d4adc399).
+It verifies the archive, host launcher and rootless worker, then runs a local
+Astra test with temporary credentials and a loopback provider. It stops if a
+migration is pending. It neither rebuilds Rust nor changes the Docker context.
+Keep the existing database backup. Check queued work before restarting because
+unpaused steps may use paid provider calls.
+
+```bash
+(
+  set -euo pipefail
+  cd /
+  umask 077
+  : "${RELEASE:?Set RELEASE to the verified recovery commit}"
+  [[ $RELEASE =~ ^[0-9a-f]{40}$ ]]
+  mountpoint -q /srv/proboxai
+  api() { runuser -u proboxai -- env GIT_TERMINAL_PROMPT=0 git -C /srv/proboxai/api "$@"; }
+  api fetch --quiet origin refs/heads/main
+  [[ $(api rev-parse 'FETCH_HEAD^{commit}') == "$RELEASE" ]]
+  job=$(mktemp /run/proboxai-astra.XXXXXXXX)
+  api show "$RELEASE:deploy/app2-release-0.13.0.sh" > "$job"
+  echo "5cea5958ae194ee625461896f8cc20d308333d193a50b4375fed4d35cf0241d5  $job" | sha256sum -c -
+  systemd-run --unit=proboxai-astra-0130 --collect /bin/bash -o pipefail -c \
+    '/bin/bash "$1" "$2" --resume-codex 2>&1 | cat' _ "$job" "$RELEASE"
+)
+journalctl -fu proboxai-astra-0130
+```
+
+`ASTRA CHECK OK` confirms the early test. A new candidate repeats it after
+the full API checks. Wait for `APP2 OK: API 0.13.0` with the recovery commit
+and the CLI path ending in `9168af2b235ff52cb7ffe46d51a18542d4adc399`.
+If verification fails, inspect the journal and the private preparation log
+before retrying.
+
+## Original launch while main matches the tag
 
 Set `RELEASE` to the verified 40-character backend commit. The job checks
 the annotated tag and remote main before updating. A transient systemd service
