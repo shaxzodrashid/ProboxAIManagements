@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.14.0",
+      "gitRef": "refs/tags/v0.14.0",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.13.0",
       "gitRef": "refs/tags/v0.13.0",
       "channel": "production",
@@ -391,6 +397,20 @@
     }
   ],
   "features": [
+    {
+      "id": "session-run-limits",
+      "title": "Configurable Session run duration and a two-hour inactivity limit",
+      "since": "0.14.0",
+      "state": "supported",
+      "contract": "Docs/session-app-server.md"
+    },
+    {
+      "id": "session-timeout-details",
+      "title": "Session timeout reasons and durations in live events, history and archives",
+      "since": "0.14.0",
+      "state": "supported",
+      "contract": "Docs/session-ui-event-catalogue.md"
+    },
     {
       "id": "agent-failure-alerts",
       "title": "Private alerts for agent failures, delayed work and unconfirmed stops",

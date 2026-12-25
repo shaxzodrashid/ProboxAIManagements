@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { ServiceUnavailableException } from "@nestjs/common";
+import { sessionMaxMinutes } from "../sessions/session-run-limits";
 import type { Install, PluginActor } from "./plugin-types";
 
 const exec = promisify(execFile);
@@ -109,7 +110,9 @@ export async function startVideoBroker(
       "timeout",
       image,
       "--kill-after=10s",
-      "2h",
+      // Child close normally removes the broker. Allow for startup and
+      // shutdown around the Session cap while keeping orphan cleanup bounded.
+      `${sessionMaxMinutes() + 5}m`,
       "/opt/video/.venv/bin/video-broker",
     ]);
     for (let i = 0; i < 40; i++) {

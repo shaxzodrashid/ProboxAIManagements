@@ -220,6 +220,29 @@ describe("ProboxAiRunner start", () => {
     );
   });
 
+  it("keeps the Video broker available for the entire configured run", async () => {
+    jest.replaceProperty(process, "env", {
+      PROBOXAI_PLUGIN_IMAGE: "fixture",
+      PROBOXAI_VIDEO_DATABASE_URL: "fixture",
+      PROBOXAI_SESSION_MAX_MINUTES: "360",
+    });
+    const { startVideoBroker } = jest.requireActual<
+      typeof import("../src/plugins/video-broker")
+    >("../src/plugins/video-broker");
+    const broker = await startVideoBroker(
+      { projectId: "project", userId: "owner" },
+      "session",
+      { approvals: [] } as unknown as Install,
+      "/workspace",
+      true,
+    );
+    const launch = execFileMock.mock.calls.find(
+      ([, args]) => Array.isArray(args) && args[0] === "run",
+    );
+    expect(launch?.[1]).toContain("365m");
+    await broker.stop();
+  });
+
   it("binds the Context socket only to the leased project turn and cleans up before a failed spawn", async () => {
     const home = process.env.PROBOXAI_ARCHIVE_DIR!;
     jest.spyOn(os, "homedir").mockReturnValue(home);

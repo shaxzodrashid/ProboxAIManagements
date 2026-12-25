@@ -21,7 +21,7 @@ host CLI or the worker image. Astra rejects older versions before login.
 To opt in to Persistent, select `providerId: "openai"`, `model: "gpt-6.3-astra"`
 and `reasoningEffort: "persistent"` on creation or a follow-up. Like other
 efforts, it stays selected until changed. The seeded default remains `medium`.
-The normal two-hour Session limit and approval policies still apply.
+The usual [Session time limits](#session-time-limits) and approval policies still apply.
 `mode: "goal"` uses the separate Codex goal API and accepts a text objective
 with workspace references. Use a normal turn for native media.
 
@@ -221,10 +221,29 @@ restart. Reconnecting to SSE during a run can replay events and refresh the
 live interaction list. A restarted worker follows the existing unconfirmed-exit
 recovery path and never automatically replays a started turn.
 
-Codex goal token budgets are advisory. The backend separately bounds an
-unattended run to two hours, requests native interruption and terminates an
-unresponsive local process. The saved goal can resume with the next authorized
-turn. Verify the deployed custom Codex binary against the real integration test
+## Session time limits
+
+The backend stops an App Server run after two hours without reported progress.
+Messages, command output, tool progress, plan changes and accepted user input
+reset that timer. Polling, lease renewals, retries and token counts do not.
+A silent render can still hit this limit. Goal token budgets remain advisory.
+
+The absolute limit is 12 hours by default. Set `PROBOXAI_SESSION_MAX_MINUTES`
+to a whole number from 1 to 1440 to change it for new runs. A value of 120
+restores the previous fixed two-hour limit. Invalid nonempty values fall back
+to 120. The Video broker's orphan guard allows five extra minutes for startup
+and shutdown. Normal process exit still triggers prompt cleanup.
+
+When either limit expires, the backend records a [timeout reason](session-ui-event-catalogue.md#failed-turns-in-view-details)
+and requests a native interruption. After ten seconds it terminates an
+unresponsive local process. The turn fails even if the runner acknowledges
+the interruption. An explicit user stop remains separate. No work is replayed
+automatically. Once the stop is confirmed, check saved outputs before resuming
+the thread or goal with another authorized turn.
+
+## CLI verification
+
+Verify the deployed custom Codex binary against the real integration test
 before switching traffic. To run the smoke test on a development host, set
 `PROBOXAI_APP_SERVER_TEST_BIN` to the absolute CLI path and run
 `pnpm exec jest --runInBand test/app-server-real.integration.spec.ts` with

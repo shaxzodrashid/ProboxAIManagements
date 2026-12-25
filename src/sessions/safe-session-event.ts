@@ -3,6 +3,7 @@ import { toolDisclosure } from "./tool-disclosure";
 import { archiveHash, historyJson } from "./session-history";
 import { isImageEditorFailure } from "./image-editor-readiness";
 import { storedRunnerFailure } from "./runner-failure";
+import { MAX_SESSION_MINUTES } from "./session-run-limits";
 export const publicSessionEventSelect = {
   projectionVersion: true,
   id: true,
@@ -146,6 +147,18 @@ export const appServerEventTypes = new Set([
 /** Both the archive and the public event keep only explicitly disclosed errors. */
 export function runnerErrorPayload(payload: Record<string, unknown>) {
   const code = payload.code;
+  if (
+    code === "SESSION_RUN_TIME_LIMIT" ||
+    code === "SESSION_RUN_IDLE_TIMEOUT"
+  ) {
+    const minutes = payload.limitMinutes;
+    return typeof minutes === "number" &&
+      Number.isInteger(minutes) &&
+      minutes >= 1 &&
+      minutes <= MAX_SESSION_MINUTES
+      ? { code, limitMinutes: minutes }
+      : { code };
+  }
   if (
     isImageEditorFailure(code) ||
     code === "CODEX_ASTRA_RUNTIME_UNAVAILABLE" ||

@@ -20,6 +20,7 @@ import {
   getSchemaPath,
 } from "@nestjs/swagger";
 import { SAFE_COMMAND_LABELS } from "./command-disclosure";
+import { MAX_SESSION_MINUTES } from "./session-run-limits";
 import { LayerAnnotationFields } from "./layer-annotations";
 import {
   PERMISSION_MODES,
@@ -548,6 +549,17 @@ export class PersistedSessionEventDto {
     type: "object",
     additionalProperties: true,
     properties: {
+      code: {
+        type: "string",
+        description:
+          "Optional public runner.error code. SESSION_RUN_TIME_LIMIT and SESSION_RUN_IDLE_TIMEOUT identify the total and inactivity limits on the failed turn.",
+      },
+      limitMinutes: {
+        type: "integer",
+        minimum: 1,
+        maximum: MAX_SESSION_MINUTES,
+        description: "Configured time limit for a runner timeout, in minutes.",
+      },
       failure: {
         type: "object",
         description:

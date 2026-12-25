@@ -107,7 +107,7 @@ describe("controlled handoff target restrictions", () => {
             events.push(event);
             if (
               event.type === "session.state" &&
-              event.data.sessionStatus === "COMPLETED"
+              ["COMPLETED", "FAILED"].includes(event.data.sessionStatus)
             )
               return events;
           }
@@ -180,6 +180,75 @@ describe("controlled handoff target restrictions", () => {
           (s: any) => s.id === created.id,
         ),
       ).toBe(true);
+    }, 20000);
+    it("keeps a time limit on the failed turn across SSE, history and archive without replay", async () => {
+      h.runner.holdOutput(true);
+      const { id, initialTurn } = await create();
+      const reason = { code: "SESSION_RUN_TIME_LIMIT", limitMinutes: 720 };
+      try {
+        await untilFixture(async () =>
+          h.runner.starts.some((s) => s.sessionId === id),
+        );
+        await h.runner.emitForTest(id, "runner.error", {
+          ...reason,
+          message: "private process details",
+        });
+        await h.runner.emitForTest(id, "turn.failed", {
+          usage: { total_tokens: 42 },
+          byAgent: [],
+          incomplete: true,
+        });
+        // Stop the fixture process without creating a user interruption request.
+        expect(h.runner.interrupt(id, initialTurn.id)).toBe(true);
+      } finally {
+        h.runner.holdOutput(false);
+      }
+      const events = await stream(id);
+      expect(events.at(-1)?.data).toMatchObject({
+        turnStatus: "FAILED",
+        stopConfirmation: "LOCAL_EXIT_OBSERVED",
+      });
+      const failures = events.filter((e) => e.type === "runner.error");
+      expect(failures).toHaveLength(1);
+      const failure = failures[0]!;
+      expect(failure).toMatchObject({
+        turnId: initialTurn.id,
+        data: { projectionVersion: 1, ...reason },
+      });
+      expect(failure.data).not.toHaveProperty("message");
+      const history = await call(
+        "GET",
+        `/sessions/${id}/events?direction=backward`,
+      );
+      expect(history.events).toContainEqual(failure);
+      const archive = await call(
+        "GET",
+        `/sessions/${id}/archive?after=${failure.sequence - 1}`,
+      );
+      expect(archive.archiveEvents[0].data.data).toEqual(reason);
+      expect(h.runner.starts.filter((s) => s.sessionId === id)).toHaveLength(1);
+
+      const followUp = await call(
+        "POST",
+        `/sessions/${id}/turns`,
+        { requestId: randomUUID(), prompt: "Continue the controlled fixture" },
+        202,
+      );
+      const resumed = await completed(id);
+      expect(resumed.turns).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: initialTurn.id, status: "FAILED" }),
+          expect.objectContaining({ id: followUp.turnId, status: "COMPLETED" }),
+        ]),
+      );
+      expect(
+        h.runner.starts.filter((s) => s.sessionId === id).map((s) => s.turnId),
+      ).toEqual([initialTurn.id, followUp.turnId]);
+      const replay = await call("GET", `/sessions/${id}/events?after=0`);
+      expect(replay.events).toContainEqual(failure);
+      const next = await stream(id, events.at(-1)!.sequence);
+      expect(next.at(-1)?.data.turnStatus).toBe("COMPLETED");
+      expect(next.some((e) => e.type === "runner.error")).toBe(false);
     }, 20000);
     it("reconnects by Last-Event-ID without duplicate persisted sequences", async () => {
       const created = await create();

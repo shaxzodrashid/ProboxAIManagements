@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.13.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.14.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -113,6 +113,8 @@ Available since refers to the first tracked Git release containing this bounded 
 | One-time MCP tool approvals for active sessions                                             | 0.4.2           | supported  | [Contract](../Docs/session-app-server.md)                      |
 | Runner permission preset discovery and follow-up sandbox preconditions                      | 0.4.4           | supported  | [Contract](../Docs/session-app-server.md)                      |
 | Session permission presets with isolated-runner enforcement                                 | 0.4.3           | supported  | [Contract](../Docs/session-app-server.md)                      |
+| Configurable Session run duration and a two-hour inactivity limit                           | 0.14.0          | supported  | [Contract](../Docs/session-app-server.md)                      |
+| Session timeout reasons and durations in live events, history and archives                  | 0.14.0          | supported  | [Contract](../Docs/session-ui-event-catalogue.md)              |
 | Redacted background command labels for an active root turn                                  | 0.4.4           | supported  | [Contract](../Docs/session-app-server.md)                      |
 | Shared checklist tree admission and validation                                              | 0.3.0           | foundation | [Contract](../Docs/shared-checklist-tree-contracts.md)         |
 | Shared human task reads and revision-safe collaboration                                     | 0.3.0           | foundation | [Contract](../Docs/shared-human-task-contracts.md)             |
@@ -129,6 +131,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.14.0**: `refs/tags/v0.14.0`, production, not-deployed.
 - **0.13.0**: `refs/tags/v0.13.0`, production, not-deployed.
 - **0.12.1**: `refs/tags/v0.12.1`, production, not-deployed.
 - **0.12.0**: `refs/tags/v0.12.0`, production, not-deployed.

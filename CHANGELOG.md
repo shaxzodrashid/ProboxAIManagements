@@ -1,5 +1,16 @@
 # Backend changelog
 
+## 0.14.0 — Longer AI Sessions and timeout details
+
+- Let active App Server runs continue for up to 12 hours by default. Stop
+  runs after two hours without progress. Operators can set the total limit
+  with `PROBOXAI_SESSION_MAX_MINUTES`. The Video broker follows that limit
+  with five minutes for startup and shutdown.
+- Report which limit expired and its duration on the failed turn in live
+  events, history and archives. A user stop remains a separate outcome.
+- Follow the [app2 rollout](Docs/release-0.14.0-rollout.md) to upgrade from
+  0.13.0. It keeps the active Codex package and requires no database migration.
+
 ## 0.13.0 — Agent recovery and failed Session details
 
 - Explain blocked steps, failed replies, delayed schedules and unconfirmed

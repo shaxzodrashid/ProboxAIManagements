@@ -17,6 +17,7 @@ import { videoSelector } from "../plugins/video-broker";
 import { contextSelector, contextServer } from "../plugins/plugin-types";
 import { historyText } from "./session-history";
 import { runnerFailure, RunnerRequestError } from "./runner-failure";
+import { SESSION_IDLE_MINUTES, sessionMaxMinutes } from "./session-run-limits";
 import { toolDisclosure } from "./tool-disclosure";
 import {
   attachmentNames,
@@ -103,6 +104,27 @@ const types: Record<string, string> = {
   collabAgentToolCall: "collab_tool_call",
   webSearch: "web_search",
 };
+
+// Only accepted work on this run counts. Polls, lease renewals, retries
+// and usage snapshots must not keep a stalled runner alive.
+const progressEvents = new Set([
+  "turn.started",
+  "item.started",
+  "item.updated",
+  "item.completed",
+  "agent.turn.started",
+  "agent.turn.completed",
+  "agent.activity",
+  "agent.message.started",
+  "agent.message.updated",
+  "agent.message.completed",
+  "input.steered",
+  "interaction.requested",
+  "interaction.resolved",
+  "question.async",
+  "plan.updated",
+  "plan.proposed",
+]);
 
 export interface LiveQuestion {
   id: string;
@@ -252,7 +274,9 @@ export class AppServerSession {
   private code?: number;
   private goalState: string | undefined;
   private settle?: NodeJS.Timeout;
-  private deadline?: NodeJS.Timeout;
+  private readonly deadline: NodeJS.Timeout;
+  private readonly idleDeadline?: NodeJS.Timeout;
+  private timeoutReport?: Promise<void>;
   private stopDeadline?: NodeJS.Timeout;
   private startedTurn = false;
   private failureState?: "pending" | "reported";
@@ -284,9 +308,16 @@ export class AppServerSession {
       throw error;
     });
     void this.pump.catch(() => undefined);
-    // A token budget is advisory. Bound unattended work independently.
-    this.deadline = setTimeout(() => this.interrupt(), 2 * 60 * 60 * 1000);
-    this.deadline.unref();
+    const maximum = sessionMaxMinutes();
+    this.deadline = setTimeout(
+      () => this.expire("SESSION_RUN_TIME_LIMIT", maximum),
+      maximum * 60_000,
+    ).unref();
+    if (maximum > SESSION_IDLE_MINUTES)
+      this.idleDeadline = setTimeout(
+        () => this.expire("SESSION_RUN_IDLE_TIMEOUT", SESSION_IDLE_MINUTES),
+        SESSION_IDLE_MINUTES * 60_000,
+      ).unref();
   }
 
   async run(openaiApiKey?: string) {
@@ -568,9 +599,16 @@ export class AppServerSession {
       return this.code;
     } catch (error) {
       this.abort(error as Error);
+      // A broken pipe or rejected request during forced shutdown must not
+      // displace the reason we stopped. The runner still waits for child close.
+      if (this.timeoutReport) {
+        await this.timeoutReport;
+        return 1;
+      }
       throw error;
     } finally {
       clearTimeout(this.deadline);
+      clearTimeout(this.idleDeadline);
       clearTimeout(this.stopDeadline);
       clearTimeout(this.settle);
       this.clearInteractions();
@@ -684,10 +722,34 @@ export class AppServerSession {
     return receipt;
   }
 
+  private expire(
+    code: "SESSION_RUN_TIME_LIMIT" | "SESSION_RUN_IDLE_TIMEOUT",
+    limitMinutes: number,
+  ) {
+    if (this.closing || this.requestedStop) return;
+    // The root may have finished just before the limit while we're draining
+    // the last frames. Do not turn an observed completion into a timeout.
+    if (
+      this.code !== undefined &&
+      !this.active.size &&
+      !this.awaitingGoalTurn
+    ) {
+      this.finish();
+      return;
+    }
+    // Start recording before sending the interrupt. Do not delay the native
+    // stop or its kill timer on storage, but join this write before terminal.
+    this.timeoutReport = this.emit("runner.error", { code, limitMinutes });
+    void this.timeoutReport.catch(() => undefined);
+    this.interrupt();
+  }
+
   interrupt() {
     if (this.closing) return false;
     if (this.requestedStop) return true;
     this.requestedStop = true;
+    clearTimeout(this.deadline);
+    clearTimeout(this.idleDeadline);
     this.clearInteractions();
     this.stopDeadline = setTimeout(
       () => this.abort(new Error("Runner interruption timed out")),
@@ -713,7 +775,10 @@ export class AppServerSession {
     if (turnId === this.interruptingTurn) return true;
     this.interruptingTurn = turnId;
     void this.request("turn/interrupt", { threadId: this.root, turnId }).catch(
-      () => this.abort(new Error("Runner interruption was unconfirmed")),
+      () => {
+        if (!this.closing)
+          this.abort(new Error("Runner interruption was unconfirmed"));
+      },
     );
     return true;
   }
@@ -910,6 +975,8 @@ export class AppServerSession {
   }
 
   private emit(type: string, payload: Json) {
+    if (!this.closing && !this.requestedStop && progressEvents.has(type))
+      this.idleDeadline?.refresh();
     return this.onEvent({ type, payload, rawLine: "" });
   }
 
@@ -1535,13 +1602,16 @@ export class AppServerSession {
     await this.emitItem(completed ? "completed" : "started", item);
   }
 
+  private get awaitingGoalTurn() {
+    return (
+      this.goalState === "active" && this.code === 0 && !this.requestedStop
+    );
+  }
+
   private maybeFinish() {
     if (this.code === undefined || (this.active.size && !this.requestedStop))
       return;
-    const delay =
-      this.goalState === "active" && this.code === 0 && !this.requestedStop
-        ? 15000
-        : 250;
+    const delay = this.awaitingGoalTurn ? 15000 : 250;
 
     clearTimeout(this.settle);
     this.settle = setTimeout(() => this.finish(), delay);
@@ -1568,6 +1638,11 @@ export class AppServerSession {
     this.rejectPending(
       new Error("Runner closed without a terminal turn event"),
     );
+    const missingCompletion = this.code === undefined;
+    if (this.timeoutReport) {
+      await this.timeoutReport;
+      this.code = 1;
+    }
     if (this.code === undefined)
       throw new Error("Runner closed without a terminal turn event");
     const byAgent = [...this.usage].map(([threadId, total]) => ({
@@ -1582,13 +1657,14 @@ export class AppServerSession {
     await this.emit(
       this.code === 0
         ? "turn.completed"
-        : this.requestedStop
+        : this.requestedStop && !this.timeoutReport
           ? "turn.interrupted"
           : "turn.failed",
       {
         usage,
         byAgent,
         incomplete:
+          missingCompletion ||
           this.estimatedRootBaseline ||
           [this.root, ...this.agents.keys()].some((id) => !this.usage.has(id)),
       },

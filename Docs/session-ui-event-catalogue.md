@@ -22,10 +22,17 @@ supply this detail. The message is redacted plain text, capped at 1,024 characte
 The HTTP status is optional and comes from structured status fields (400–599).
 At least one field is present. The same restricted fields go into the archive.
 
-Show this message on demand above the activity for its turn. Preserve the existing
-localized startup codes. For older events with no retained detail, indicate that
-no message is available even when the timeline contains successful actions.
-The event alone never determines the final turn status.
+For a backend timeout, REST, SSE and the archive retain a public code and
+the configured duration in whole minutes (1–1440). For example, the API returns
+`{"projectionVersion":1,"code":"SESSION_RUN_IDLE_TIMEOUT","limitMinutes":120}`.
+`SESSION_RUN_IDLE_TIMEOUT` measures time without progress.
+`SESSION_RUN_TIME_LIMIT` measures total run time. Display the applicable
+duration and a localized explanation in View details.
+
+Show the detail on demand above the activity for its turn. Preserve the existing
+localized startup codes. If no reason was recorded, indicate that and suggest
+checking the last action and saved files. Never infer a timeout from elapsed
+time alone. The event alone never determines the final turn status.
 
 ## Earlier updates
 

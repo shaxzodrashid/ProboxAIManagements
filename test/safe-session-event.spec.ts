@@ -8,6 +8,44 @@ import { runnerFailure } from "../src/sessions/runner-failure";
 import { archiveRunnerEvent } from "../src/sessions/session-history";
 
 describe("bounded persisted session projection", () => {
+  it.each(["SESSION_RUN_TIME_LIMIT", "SESSION_RUN_IDLE_TIMEOUT"])(
+    "retains only the public duration for %s in live, archived, and replayed diagnostics",
+    (code) => {
+      const event = {
+        type: "runner.error",
+        payload: {
+          code,
+          limitMinutes: 120,
+          message: "private",
+          stack: "private",
+        },
+        rawLine: "private",
+      };
+      const data = { code, limitMinutes: 120 };
+      expect(archiveRunnerEvent(event).data).toEqual(data);
+      expect(projectAppServerEvent(event).payload).toEqual({
+        projectionVersion: 1,
+        ...data,
+      });
+      expect(
+        eventResponse({
+          id: "e",
+          type: event.type,
+          projectionVersion: 1,
+          rawPayload: event.payload,
+        } as never).data,
+      ).toEqual({ projectionVersion: 1, ...data });
+      for (const limitMinutes of [0, 1441, 7.5, "120", null]) {
+        expect(
+          archiveRunnerEvent({
+            ...event,
+            payload: { ...event.payload, limitMinutes },
+          }).data,
+        ).toEqual({ code });
+      }
+    },
+  );
+
   it("publishes only versioned, bounded runner error text and valid HTTP status", () => {
     const replay = (rawPayload: unknown, projectionVersion = 1) =>
       eventResponse({

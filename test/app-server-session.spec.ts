@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { AppServerSession } from "../src/sessions/app-server-session";
+import { sessionMaxMinutes } from "../src/sessions/session-run-limits";
 import type { RunnerEvent } from "../src/sessions/proboxai-runner.service";
 import { requestsImageEditor } from "../src/sessions/image-editor-readiness";
 import { safeRunnerEvent } from "../src/sessions/safe-session-event";
@@ -47,6 +48,207 @@ const options = {
   providerId: "openai",
 };
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+describe("Session time limits", () => {
+  const minute = 60_000;
+  const ids = { threadId: "thread", turnId: "turn" };
+  beforeEach(() => {
+    jest.useFakeTimers({
+      doNotFake: ["nextTick", "queueMicrotask", "setImmediate"],
+    });
+    jest.replaceProperty(process, "env", { ...process.env });
+    delete process.env.PROBOXAI_SESSION_MAX_MINUTES;
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  it("bounds operator settings and falls back to the old cap on invalid values", () => {
+    expect(sessionMaxMinutes()).toBe(720);
+    for (const value of ["0", "-10", "1.5", "1441", "Infinity", "2h", "1e3"]) {
+      process.env.PROBOXAI_SESSION_MAX_MINUTES = value;
+      expect(sessionMaxMinutes()).toBe(120);
+    }
+    process.env.PROBOXAI_SESSION_MAX_MINUTES = " 1440 ";
+    expect(sessionMaxMinutes()).toBe(1440);
+  });
+
+  async function start(heldMethod?: string, saveError?: Promise<void>) {
+    const f = fixture({}, heldMethod);
+    const events: RunnerEvent[] = [];
+    const session = new AppServerSession(
+      f.child as never,
+      { ...options, providerId: "anthropic" },
+      async (event) => {
+        if (event.type === "runner.error" && saveError) await saveError;
+        events.push(event);
+      },
+      async (item) => item,
+    );
+    const run = session.run();
+    await tick();
+    f.notify("turn/started", { threadId: "thread", turn: { id: "turn" } });
+    await tick();
+    const interrupts = () =>
+      f.requests.filter((r) => r.method === "turn/interrupt");
+    const complete = async (status: string) => {
+      f.notify("turn/completed", {
+        threadId: "thread",
+        turn: { id: "turn", status },
+      });
+      await tick();
+      await jest.advanceTimersByTimeAsync(251);
+      return run;
+    };
+    return { ...f, session, run, events, interrupts, complete };
+  }
+
+  it("lets a progressing render cross two hours and complete without a stop", async () => {
+    const f = await start();
+    f.notify("item/started", {
+      ...ids,
+      item: { id: "render", type: "commandExecution", status: "inProgress" },
+    });
+    await tick();
+    await jest.advanceTimersByTimeAsync(119 * minute);
+    f.notify("item/commandExecution/outputDelta", {
+      ...ids,
+      itemId: "render",
+      delta: "Rendered frame 42",
+    });
+    await tick();
+    await jest.advanceTimersByTimeAsync(2 * minute);
+    expect(f.interrupts()).toHaveLength(0);
+    await expect(f.complete("completed")).resolves.toBe(0);
+    expect(f.events.at(-1)?.type).toBe("turn.completed");
+    await jest.advanceTimersByTimeAsync(24 * 60 * minute);
+    expect(f.interrupts()).toHaveLength(0);
+  });
+
+  it("measures inactivity from the last valid progress even when interruption is acknowledged", async () => {
+    const f = await start();
+    await jest.advanceTimersByTimeAsync(30 * minute);
+    f.notify("item/completed", {
+      ...ids,
+      item: { id: "a", type: "agentMessage", text: "Working" },
+    });
+    await tick();
+    await jest.advanceTimersByTimeAsync(119 * minute);
+    expect(f.interrupts()).toHaveLength(0);
+    for (const stale of [{ turnId: "old" }, { threadId: "foreign" }])
+      f.notify("item/completed", {
+        ...ids,
+        ...stale,
+        item: { id: "old", type: "agentMessage", text: "stale" },
+      });
+    f.notify("error", { ...ids, willRetry: true, error: { message: "retry" } });
+    f.notify("thread/tokenUsage/updated", {
+      ...ids,
+      tokenUsage: { total: { totalTokens: 42 } },
+    });
+    await tick();
+    await jest.advanceTimersByTimeAsync(minute);
+    expect(f.interrupts()).toHaveLength(1);
+    await expect(f.complete("interrupted")).resolves.toBe(1);
+    expect(f.events.slice(-2)).toMatchObject([
+      {
+        type: "runner.error",
+        payload: { code: "SESSION_RUN_IDLE_TIMEOUT", limitMinutes: 120 },
+      },
+      { type: "turn.failed" },
+    ]);
+  });
+
+  it("preserves the deadline and partial usage when forced to terminate without a completion frame", async () => {
+    process.env.PROBOXAI_SESSION_MAX_MINUTES = "180";
+    const f = await start("turn/interrupt");
+    f.child.kill.mockImplementationOnce(() => f.child.stdout.end());
+    await jest.advanceTimersByTimeAsync(119 * minute);
+    f.notify("item/completed", {
+      ...ids,
+      item: { id: "a", type: "agentMessage", text: "Working" },
+    });
+    f.notify("thread/tokenUsage/updated", {
+      ...ids,
+      tokenUsage: { total: { totalTokens: 123 } },
+    });
+    await tick();
+    await jest.advanceTimersByTimeAsync(61 * minute + 9999);
+    expect(f.interrupts()).toHaveLength(1);
+    expect(f.child.kill).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+    await expect(f.run).resolves.toBe(1);
+    expect(f.child.kill).toHaveBeenCalledTimes(1);
+    expect(f.events.filter((event) => event.type === "runner.error")).toEqual([
+      {
+        type: "runner.error",
+        payload: { code: "SESSION_RUN_TIME_LIMIT", limitMinutes: 180 },
+        rawLine: "",
+      },
+    ]);
+    expect(f.events.at(-1)).toMatchObject({
+      type: "turn.failed",
+      payload: { usage: { total_tokens: 123 }, incomplete: true },
+    });
+  });
+
+  it("stops on time even if saving the reason is slow, then publishes failure in order", async () => {
+    process.env.PROBOXAI_SESSION_MAX_MINUTES = "1";
+    let saved!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      saved = resolve;
+    });
+    const f = await start("turn/interrupt", pending);
+    f.child.kill.mockImplementationOnce(() => f.child.stdout.end());
+    await jest.advanceTimersByTimeAsync(minute + 10_000);
+    expect(f.child.kill).toHaveBeenCalledTimes(1);
+    expect(f.events.at(-1)?.type).toBe("turn.started");
+    saved();
+    await expect(f.run).resolves.toBe(1);
+    expect(f.events.slice(-2).map((e) => e.type)).toEqual([
+      "runner.error",
+      "turn.failed",
+    ]);
+  });
+
+  it("does not overwrite an explicit Stop with a simultaneous deadline", async () => {
+    const f = await start();
+    await jest.advanceTimersByTimeAsync(120 * minute - 1);
+    expect(f.session.interrupt()).toBe(true);
+    await jest.advanceTimersByTimeAsync(2);
+    await expect(f.complete("interrupted")).resolves.toBe(1);
+    expect(f.interrupts()).toHaveLength(1);
+    expect(f.events.at(-1)?.type).toBe("turn.interrupted");
+    expect(f.events.some((e) => e.type === "runner.error")).toBe(false);
+  });
+
+  it("does not fail an already completed turn during the final settle delay", async () => {
+    process.env.PROBOXAI_SESSION_MAX_MINUTES = "1";
+    const f = await start();
+    await jest.advanceTimersByTimeAsync(minute - 1);
+    await expect(f.complete("completed")).resolves.toBe(0);
+    expect(f.events.at(-1)?.type).toBe("turn.completed");
+  });
+
+  it("reports the limit when a goal is waiting for its next native turn", async () => {
+    process.env.PROBOXAI_SESSION_MAX_MINUTES = "1";
+    const f = await start();
+    f.notify("thread/goal/updated", {
+      threadId: "thread",
+      goal: { status: "active" },
+    });
+    await jest.advanceTimersByTimeAsync(minute - 1);
+    await expect(f.complete("completed")).resolves.toBe(1);
+    expect(f.events.slice(-2)).toMatchObject([
+      {
+        type: "runner.error",
+        payload: { code: "SESSION_RUN_TIME_LIMIT", limitMinutes: 1 },
+      },
+      { type: "turn.failed" },
+    ]);
+  });
+});
 
 describe("terminal runner diagnostics", () => {
   const message =
