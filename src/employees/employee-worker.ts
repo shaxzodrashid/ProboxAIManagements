@@ -24,7 +24,7 @@ import {
   type Conversation,
 } from "./employee-conversation";
 import { applyDecision } from "./employee-apply-decision";
-import { decisionsModel } from "./employee-routing";
+import { clarificationDecision, decisionsModel } from "./employee-routing";
 import {
   reviewEvidence,
   askOwner,
@@ -50,7 +50,11 @@ import {
   createEmployeeTask,
   reviewTask,
 } from "./employee-effects";
-import { EmployeeModel, EmployeeModelError } from "./employee-model";
+import {
+  EmployeeModel,
+  EmployeeModelError,
+  invalidRoutingOutput,
+} from "./employee-model";
 import { EmployeeModelCatalog, ModelRoute } from "./employee-model-catalog";
 import {
   notice,
@@ -130,6 +134,9 @@ type Job =
       route: true;
       model: ModelRoute;
       decisions: boolean;
+      messageId: string;
+      attempt: number;
+      previous: string | null;
       context: Conversation;
       refs: SourceRef[];
     }
@@ -518,7 +525,16 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           data: catalog.defaults(),
         });
       await this.recordAttempt(tx, s, model.key);
-      return { route: true, context, model, decisions: !!fast, refs };
+      return {
+        route: true,
+        context,
+        model,
+        decisions: !!fast,
+        messageId: s.run.messageId,
+        attempt: s.attempts + 1,
+        previous: s.result,
+        refs,
+      };
     }
     if (s.kind === "browser") {
       const target = browserTarget(s.target);
@@ -1237,9 +1253,43 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+  private async route(job: Extract<Job, { route: true }>, signal: AbortSignal) {
+    try {
+      return await this.models.decide(
+        job.model,
+        job.context.input,
+        signal,
+        job.decisions,
+        job.previous,
+      );
+    } catch (err) {
+      if (!(err instanceof EmployeeModelError)) throw err;
+      this.logger.warn(
+        JSON.stringify({
+          event: "employee_route_failure",
+          messageId: job.messageId,
+          provider: job.model.providerId,
+          attempt: job.attempt,
+          code: err.code,
+          transport: err.transport,
+        }),
+      );
+      // Keep the normal first retry and the optional Decisions fallback.
+      // An unusable decision never gets to dispatch an action. The existing
+      // fenced path rechecks access and sources before asking the owner.
+      if (job.decisions || job.attempt < 2 || !invalidRoutingOutput(err.code))
+        throw err;
+      signal.throwIfAborted();
+      return {
+        value: clarificationDecision(job.context.input.language),
+        inputTokens: null,
+        outputTokens: null,
+      };
+    }
+  }
+
   private async execute(claim: Claim) {
     let usingDecisions = false;
-    let routingProvider: ModelRoute["providerId"] | undefined;
     let binaryRequest = false;
     let submittingSession = false;
     let savingFile = false;
@@ -1301,13 +1351,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         });
       } else if ("route" in job) {
         usingDecisions = job.decisions;
-        routingProvider = job.model.providerId;
-        const result = await this.models.decide(
-          job.model,
-          job.context.input,
-          ac.signal,
-          job.decisions,
-        );
+        const result = await this.route(job, ac.signal);
         usingDecisions = false;
         await this.fenced(claim, async (tx, s, e, grants) => {
           if (
@@ -1664,27 +1708,18 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           });
           return;
         }
-        if (s.kind === "route") {
-          if (err instanceof EmployeeModelError)
-            this.logger.warn(
-              JSON.stringify({
-                event: "employee_route_failure",
-                messageId: s.run.messageId,
-                provider: routingProvider,
-                attempt: s.attempts,
-                code: err.code,
-                transport: err.transport,
-              }),
-            );
-          if (usingDecisions && failure !== "MODEL_REFUSED") {
-            // A distinct reservation accounts for the selected planner fallback.
-            await this.settle(tx, s, e, {
-              state: "queued",
-              result: failure,
-              dueAt: new Date(),
-            });
-            return;
-          }
+        if (
+          s.kind === "route" &&
+          usingDecisions &&
+          failure !== "MODEL_REFUSED"
+        ) {
+          // A distinct reservation accounts for the selected planner fallback.
+          await this.settle(tx, s, e, {
+            state: "queued",
+            result: failure,
+            dueAt: new Date(),
+          });
+          return;
         }
         if (
           (s.kind === "route" && err instanceof HttpException) ||

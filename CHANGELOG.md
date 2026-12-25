@@ -1,5 +1,15 @@
 # Backend changelog
 
+## 0.14.1 — Clarification for ambiguous agent requests
+
+- Ask the owner to clarify when the router is unsure or its corrected reply
+  is still unusable. Keep existing work unchanged and use the owner's actual
+  assignments for numbered choices.
+- Distinguish malformed JSON from a decision with invalid fields. Give the
+  router a correction on retry without repeating private provider output.
+- Follow the [app2 rollout](Docs/release-0.14.1-rollout.md) to upgrade from
+  0.14.0. The patch keeps the active Session CLI and requires no migration.
+
 ## 0.14.0 — Longer AI Sessions and timeout details
 
 - Let active App Server runs continue for up to 12 hours by default. Stop

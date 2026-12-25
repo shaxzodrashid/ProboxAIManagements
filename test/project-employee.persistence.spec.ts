@@ -1495,7 +1495,10 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     });
     const correction =
       "Please use Uzbek for the headline and keep the product name in English.";
-    route(correction, "clarify");
+    route(correction, "clarify", undefined, {
+      question: "Which campaign?",
+      options: [{ label: "Invented choice" }],
+    });
     const ambiguous = await brief(correction);
     await worker.one();
     const expected = [first.runId, second.runId];
@@ -1509,6 +1512,15 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         where: { replyToId: ambiguous.messageId, role: "employee" },
       }),
     ).toMatchObject({ text: expect.stringContaining("Which assignment") });
+    expect(
+      await db.employeeWork.findFirstOrThrow({
+        where: { runId: ambiguous.runId, kind: "route" },
+      }),
+    ).toMatchObject({
+      attempts: 1,
+      state: "done",
+      target: { action: "clarify", options: [second.runId, first.runId] },
+    });
     expect(
       await db.employeeWork.count({
         where: { runId: ambiguous.runId, kind: { not: "route" } },
@@ -1526,6 +1538,108 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       await db.employeeRun.findUnique({ where: { id: second.runId } }),
     ).toMatchObject({ status: "queued", revision: 1 });
     plan = { answer: "Revised" };
+    await drain();
+  });
+  it("asks once after a malformed reply and invalid retry, then applies only the owner's selected video edit", async () => {
+    const first = await workBrief("Create a landscape video");
+    const second = await workBrief("Create a portrait video");
+    const message = "Can we finish that work? The video, I mean";
+    const item = await brief(message);
+    const where = { runId: item.runId };
+    const response = (content: string) =>
+      Response.json({
+        choices: [{ finish_reason: "stop", message: { content } }],
+      });
+    const transport = jest
+      .spyOn(global, "fetch")
+      .mockResolvedValueOnce(response('{"action":'))
+      .mockResolvedValueOnce(
+        response(
+          JSON.stringify(
+            decision("cancel", "A1", { question: "private provider text" }),
+          ),
+        ),
+      );
+    try {
+      await worker.one();
+      const retry = await db.employeeWork.findFirstOrThrow({ where });
+      expect(retry).toMatchObject({
+        state: "queued",
+        attempts: 1,
+        result: "MODEL_JSON_INVALID",
+      });
+      await db.employeeWork.update({
+        where: { id: retry.id },
+        data: { dueAt: new Date(0) },
+      });
+      await worker.one();
+      expect(transport).toHaveBeenCalledTimes(2);
+      const body = JSON.parse(String(transport.mock.calls[1]![1]!.body));
+      expect(body.messages[0].content).toContain("not valid JSON");
+    } finally {
+      transport.mockRestore();
+    }
+    const replies = await db.employeeMessage.findMany({
+      where: { replyToId: item.messageId },
+    });
+    expect(replies).toHaveLength(1);
+    const prompt = replies[0]!;
+    expect(prompt.requestKey).toBe(item.runId + ":clarify");
+    expect(prompt.text).toContain("1. Create a portrait video");
+    expect(prompt.text).toContain("2. Create a landscape video");
+    expect(prompt.text).not.toContain("private provider text");
+    expect(
+      (
+        await notificationInbox(db, { id: owner, workspaceId }, "en")
+      ).items.some((row) => row.path.endsWith(prompt.id)),
+    ).toBe(false);
+    expect(
+      await db.employeeRun.findUniqueOrThrow({
+        where: { id: item.runId },
+        include: { work: true },
+      }),
+    ).toMatchObject({
+      lane: "chat",
+      status: "completed",
+      calls: 2,
+      work: [
+        {
+          kind: "route",
+          state: "done",
+          attempts: 2,
+          result: null,
+          target: {
+            action: "clarify",
+            options: [second.runId, first.runId],
+            deliverables: [],
+          },
+        },
+      ],
+    });
+    expect(
+      await db.employeeRun.count({
+        where: {
+          id: { in: [first.runId, second.runId] },
+          status: "queued",
+          revision: 1,
+        },
+      }),
+    ).toBe(2);
+    const reply = "Finish the second video";
+    routed.set(reply, (ctx) =>
+      decision("revise", ctx.pendingChange.options[1], {
+        resolvesChange: true,
+      }),
+    );
+    const selected = await brief(reply, { replyToId: prompt.id });
+    await worker.one();
+    expect(
+      await db.employeeRun.findUniqueOrThrow({ where: { id: selected.runId } }),
+    ).toMatchObject({ topicId: first.topicId, revision: 2 });
+    expect(
+      await db.employeeRun.findUniqueOrThrow({ where: { id: second.runId } }),
+    ).toMatchObject({ status: "queued", revision: 1 });
+    plan = { answer: "Updated fixture" };
     await drain();
   });
   it("replans a revised brief without letting a side question direct the worker", async () => {
@@ -4860,6 +4974,68 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       .expect(201);
   });
 
+  it.each([
+    { failure: "MODEL_RESPONSE_INVALID", clarification: true },
+    { failure: "MODEL_OUTPUT_TRUNCATED", clarification: true },
+    { failure: "MODEL_OUTPUT_TOO_LONG", clarification: true },
+    { failure: "MODEL_JSON_INVALID", clarification: true },
+    { failure: "MODEL_REFUSED", clarification: false },
+  ] as const)(
+    "handles $failure on a routing retry for a quoted assignment",
+    async ({ failure, clarification }) => {
+      const source = await workBrief("Prepare a video brief for the owner");
+      const item = await brief("Продолжим?", {
+        replyToId: source.messageId,
+        language: "ru",
+      });
+      const where = { runId: item.runId, kind: "route" };
+      const router = jest
+        .spyOn(app.get(EmployeeModel), "decide")
+        .mockRejectedValueOnce(
+          new EmployeeModelError("MODEL_RESPONSE_INVALID", true),
+        )
+        .mockRejectedValueOnce(new EmployeeModelError(failure, clarification));
+      try {
+        await worker.one();
+        await db.employeeWork.updateMany({
+          where,
+          data: { dueAt: new Date(0) },
+        });
+        await worker.one();
+        expect(router).toHaveBeenCalledTimes(2);
+      } finally {
+        router.mockRestore();
+      }
+      const step = await db.employeeWork.findFirstOrThrow({ where });
+      const replies = await db.employeeMessage.findMany({
+        where: { replyToId: item.messageId },
+      });
+      expect(replies).toHaveLength(1);
+      if (clarification) {
+        expect(step).toMatchObject({
+          state: "done",
+          result: null,
+          target: { action: "clarify", language: "ru" },
+        });
+        expect(replies[0]?.text).toContain("Что мне сделать дальше");
+      } else {
+        expect(step).toMatchObject({
+          state: "blocked",
+          result: "MODEL_REFUSED",
+        });
+        expect(replies[0]?.text).toContain("Модель отклонила");
+        await api()
+          .post(root + "/runs/" + item.runId + "/control")
+          .send({ action: "cancel", expectedRevision: 1 })
+          .expect(201);
+      }
+      expect(
+        await db.employeeRun.findUniqueOrThrow({ where: { id: source.runId } }),
+      ).toMatchObject({ revision: 1, status: "queued" });
+      plan = { answer: "Fixture" };
+      await drain();
+    },
+  );
   it.each([
     { name: "temporary outage", statuses: [503], alerts: [0] },
     { name: "invalid routing response", statuses: [200], alerts: [0] },

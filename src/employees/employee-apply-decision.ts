@@ -128,13 +128,19 @@ export async function applyDecision(
       "clarify",
       options.length > 1
         ? [prompt, ...choices].join("\n")
-        : options.length || context.anchor || context.missingAnchor
-          ? clarifications[d.language]
-          : {
-              en: "What would you like me to do? If you mean an earlier request, reply to that message so I can pick it up.",
-              uz: "Nima qilishimni xohlaysiz? Avvalgi so‘rovni nazarda tutgan bo‘lsangiz, o‘sha xabarga javob yozing.",
-              ru: "Что мне нужно сделать? Если речь о прошлом поручении, ответьте на то сообщение.",
-            }[d.language],
+        : d.action === "clarify" && context.input.focus
+          ? {
+              en: "What would you like me to do next with this assignment? I’ve left it unchanged.",
+              ru: "Что мне сделать дальше с этим заданием? Я ничего не изменил.",
+              uz: "Bu topshiriq bo‘yicha keyin nima qilay? Hech narsani o‘zgartirmadim.",
+            }[d.language]
+          : options.length || context.anchor || context.missingAnchor
+            ? clarifications[d.language]
+            : {
+                en: "What would you like me to do? If you mean an earlier request, reply to that message so I can pick it up.",
+                uz: "Nima qilishimni xohlaysiz? Avvalgi so‘rovni nazarda tutgan bo‘lsangiz, o‘sha xabarga javob yozing.",
+                ru: "Что мне нужно сделать? Если речь о прошлом поручении, ответьте на то сообщение.",
+              }[d.language],
     );
     await refreshRun(tx, e, s.run);
   }

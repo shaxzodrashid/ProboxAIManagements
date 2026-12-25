@@ -252,6 +252,30 @@ describe("Employee chat, retrieval and tool contracts", () => {
     language: "en",
     deliverables: [],
   };
+  it("keeps an explicit clarification inert even when the model adds a question, choices or action fields", () => {
+    const decision = parseDecision({
+      ...edit,
+      action: "clarify",
+      language: "uz",
+      question: "Which video?",
+      options: [{ label: "Guess" }],
+      reply: "Already done!",
+      upload: "U1",
+      resolvesChange: true,
+      deliverables: ["video"],
+    });
+    expect(decision).toEqual({
+      action: "clarify",
+      target: "none",
+      confidence: 0.96,
+      language: "uz",
+      deliverables: [],
+    });
+    expect(checkedDecision(input, decision)).toEqual(decision);
+    expect(() =>
+      parseDecision({ ...edit, question: "Which video?" }),
+    ).toThrow();
+  });
   it.each([
     { target: "none" },
     { target: "A2" },

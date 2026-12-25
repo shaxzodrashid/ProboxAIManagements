@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.14.1",
+      "gitRef": "refs/tags/v0.14.1",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.14.0",
       "gitRef": "refs/tags/v0.14.0",
       "channel": "production",
@@ -397,6 +403,13 @@
     }
   ],
   "features": [
+    {
+      "id": "employee-routing-clarification",
+      "title": "Read-only clarification when the agent cannot interpret a request after retry",
+      "since": "0.14.1",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
     {
       "id": "session-run-limits",
       "title": "Configurable Session run duration and a two-hour inactivity limit",

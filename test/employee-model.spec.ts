@@ -196,13 +196,83 @@ it("uses the selected provider for routing and never treats an answer or actions
   jest.mocked(fetch).mockResolvedValueOnce(Response.json(response.anthropic));
   await expect(
     model.decide(await route("anthropic"), routing, signal),
-  ).rejects.toMatchObject({ code: "MODEL_JSON_INVALID" });
+  ).rejects.toMatchObject({ code: "MODEL_RESPONSE_INVALID" });
   expect(jest.mocked(fetch).mock.calls[0]?.[0]).toBe(
     "https://api.anthropic.com/v1/messages",
   );
   await expect(
     model.decide(await route("deepmind"), routing, signal, true),
   ).rejects.toMatchObject({ code: "MODEL_UNCONFIGURED" });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+it.each([
+  ["{", "MODEL_JSON_INVALID", "not valid JSON"],
+  ['{"action":"approve"}', "MODEL_RESPONSE_INVALID", "routing format"],
+  [
+    '{"action":"cancel","target":"A1"}',
+    "MODEL_RESPONSE_INVALID",
+    "routing format",
+  ],
+] as const)(
+  "distinguishes invalid routing output %s and requests a safe correction",
+  async (text, code, issue) => {
+    const planner = await route("openai");
+    const input = { ...routing, language: "ru" as const };
+    const reply = (value: string) =>
+      Response.json({
+        status: "completed",
+        output: [
+          { type: "message", content: [{ type: "output_text", text: value }] },
+        ],
+      });
+    const safe = {
+      action: "clarify",
+      target: "none",
+      language: "ru",
+      confidence: 0,
+      deliverables: [],
+    };
+    const mock = jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(reply(text))
+      .mockResolvedValueOnce(reply(JSON.stringify(safe)));
+    await expect(model.decide(planner, input, signal)).rejects.toMatchObject({
+      code,
+      retryable: true,
+    });
+    await expect(
+      model.decide(planner, input, signal, false, code),
+    ).resolves.toMatchObject({ value: safe });
+    const [first, retry] = mock.mock.calls.map(([, init]) =>
+      JSON.parse(String(init?.body)),
+    );
+    expect(first.instructions).not.toContain(issue);
+    expect(retry.instructions).toContain(issue);
+    expect(retry.instructions).toContain(JSON.stringify(safe));
+    expect(retry.input).toEqual(first.input);
+    expect(retry.model).toBe(first.model);
+  },
+);
+it("honors a clarification even when the provider omits the routing metadata", async () => {
+  const text = JSON.stringify({ action: "clarify", question: "Which video?" });
+  jest.mocked(fetch).mockResolvedValueOnce(
+    Response.json({
+      status: "completed",
+      output: [{ type: "message", content: [{ type: "output_text", text }] }],
+    }),
+  );
+  const result = await model.decide(
+    await route("openai"),
+    { ...routing, language: "uz" },
+    signal,
+  );
+  expect(result.value).toEqual({
+    action: "clarify",
+    target: "none",
+    language: "uz",
+    confidence: 0,
+    deliverables: [],
+  });
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 it("distinguishes a Gemini routing timeout from an interrupted response and a bad decision", async () => {
@@ -233,7 +303,7 @@ it("distinguishes a Gemini routing timeout from an interrupted response and a ba
     });
   }
   await expect(model.decide(planner, routing, signal)).rejects.toMatchObject({
-    code: "MODEL_JSON_INVALID",
+    code: "MODEL_RESPONSE_INVALID",
     retryable: true,
   });
 });
