@@ -1,10 +1,18 @@
 import { operationError } from "../openapi/operation-errors";
 
-export interface DraftArticle {
+// Lengths in the editor and retained article format count UTF-16 code units.
+export const MAX_ARTICLE_TEXT_LENGTH = 10_000_000;
+const uuid =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+interface ArticlePosition {
   id: string;
+  parentId: string | null;
+  publishedParentId?: string | null;
+}
+export interface DraftArticle extends ArticlePosition {
   title: string;
   text: string;
-  parentId: string | null;
 }
 export interface DraftForest {
   format: 1;
@@ -16,6 +24,29 @@ export const emptyForest = (): DraftForest => ({
   articles: [],
   readingOrder: [],
 });
+
+// Deleting a group never deletes its contents. The display order of surviving
+// siblings and their independent reading sequence are both preserved.
+export function removeArticle<T extends ArticlePosition>(
+  forest: { articles: T[]; readingOrder: string[] },
+  id: string,
+) {
+  const removed = forest.articles.find((article) => article.id === id);
+  if (!removed) return false;
+  forest.articles = forest.articles.filter((article) => article.id !== id);
+  for (const article of forest.articles) {
+    if (article.parentId !== id) continue;
+    article.parentId = removed.parentId;
+    if (removed.publishedParentId !== undefined)
+      article.publishedParentId =
+        removed.publishedParentId === article.id
+          ? null
+          : removed.publishedParentId;
+  }
+  forest.readingOrder = forest.readingOrder.filter((key) => key !== id);
+  return true;
+}
+
 export function decodeForest(value: unknown, forWrite = false): DraftForest {
   try {
     const f = value as DraftForest;
@@ -39,24 +70,37 @@ export function decodeForest(value: unknown, forWrite = false): DraftForest {
           forWrite &&
           a &&
           Object.keys(a).some(
-            (key) => !["id", "title", "text", "parentId"].includes(key),
+            (key) =>
+              ![
+                "id",
+                "title",
+                "text",
+                "parentId",
+                "publishedParentId",
+              ].includes(key),
           )
         )
           throw invalid();
         if (
           typeof a?.id !== "string" ||
-          !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
-            a.id,
-          ) ||
+          !uuid.test(a.id) ||
           typeof a.title !== "string" ||
           a.title.length < 1 ||
           a.title.length > 200 ||
           typeof a.text !== "string" ||
-          a.text.length > 10000 ||
+          a.text.length > MAX_ARTICLE_TEXT_LENGTH ||
           (a.parentId !== null && typeof a.parentId !== "string")
         )
           throw invalid();
-        return { id: a.id, title: a.title, text: a.text, parentId: a.parentId };
+        return {
+          id: a.id,
+          title: a.title,
+          text: a.text,
+          parentId: a.parentId,
+          ...(a.publishedParentId !== undefined && {
+            publishedParentId: a.publishedParentId,
+          }),
+        };
       }),
       readingOrder: [...f.readingOrder],
     };
@@ -92,6 +136,15 @@ export function validateForest(forest: DraftForest) {
     throw invalid();
   const parents = new Map(forest.articles.map((a) => [a.id, a.parentId]));
   for (const article of forest.articles) {
+    const published = article.publishedParentId;
+    if (
+      published != null &&
+      (article.parentId !== null ||
+        typeof published !== "string" ||
+        !uuid.test(published) ||
+        published === article.id)
+    )
+      throw invalid();
     const seen = new Set<string>();
     let current: string | null = article.id;
     while (current !== null) {

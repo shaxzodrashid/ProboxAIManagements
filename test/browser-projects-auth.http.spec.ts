@@ -134,19 +134,21 @@ describe("project browser allowlist", () => {
     expect(browserProxyAllowed("GET", `projects/${id}/article-tree`)).toBe(
       true,
     );
-    expect(
-      browserProxyAllowed(
-        "GET",
-        `projects/${id}/article-documents/${id}/publication`,
-      ),
-    ).toBe(true);
+    const publication = `projects/${id}/article-documents/${id}/publication`;
     const drafts = `projects/${id}/article-drafts`;
     for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE"]) {
+      expect(browserProxyAllowed(method, publication)).toBe(
+        ["GET", "DELETE"].includes(method),
+      );
+      expect(browserProxyAllowed(method, publication + "/extra")).toBe(false);
+      expect(browserProxyAllowed(method, `projects/${id}/article-tree`)).toBe(
+        method === "GET",
+      );
       expect(browserProxyAllowed(method, drafts)).toBe(
         ["GET", "POST"].includes(method),
       );
       expect(browserProxyAllowed(method, `${drafts}/${id}`)).toBe(
-        ["GET", "PUT"].includes(method),
+        ["GET", "PUT", "DELETE"].includes(method),
       );
       expect(browserProxyAllowed(method, `${drafts}/latest`)).toBe(false);
     }
@@ -268,19 +270,24 @@ integration("real browser authentication and project creation", () => {
       },
     };
   }
-  it("creates and revises a private Spaces draft through the browser gateway", async () => {
+  it("creates, revises and removes a large private Spaces draft through the browser gateway", async () => {
     const c = client();
     expect((await c.login()).status).toBe(200);
     const project = `/browser/api/projects/${f.manifest.projectId}`;
     const collection = project + "/article-drafts";
     const id = randomUUID();
-    const draft = { id, title: "First article", text: "Initial draft" };
+    const draft = {
+      id,
+      title: "First article",
+      text: "Initial draft\n".repeat(10_000),
+    };
     const update = { title: "Revised title", text: "Edited draft" };
     const read = await c.call(collection);
     expect(read.status).toBe(200);
     const revision = read.value.revision;
     const before = { "If-Match": `"${revision}"` };
     expect((await c.call(collection, "POST", draft, before)).status).toBe(201);
+    expect((await c.call(collection + "/" + id)).value.text).toBe(draft.text);
     expect(
       (await c.call(collection + "/" + id, "PUT", update, before)).status,
     ).toBe(409);
@@ -296,6 +303,19 @@ integration("real browser authentication and project creation", () => {
     const published = await c.call(project + "/article-tree");
     expect(published.status).toBe(200);
     expect(published.value.forest.readingOrder).not.toContain(id);
+    const path = collection + "/" + id;
+    expect((await c.call(path, "DELETE", {}, after)).status).toBe(409);
+    const removed = await c.call(
+      path,
+      "DELETE",
+      {},
+      {
+        "If-Match": `"${revision + 2}"`,
+      },
+    );
+    expect(removed.status).toBe(200);
+    expect(removed.value.readingOrder).not.toContain(id);
+    expect((await c.call(path)).status).toBe(404);
   });
   it("atomically submits a saved draft, freezes reviewers and publishes only the reviewed snapshot", async () => {
     const c = client();
@@ -465,6 +485,54 @@ integration("real browser authentication and project creation", () => {
         .comparison.before.article,
     ).toEqual(draft);
     expect((await c.call(head)).value.article).toEqual(draft);
+    expect((await c.call(head, "DELETE", {})).status).toBe(428);
+    expect((await c.call(head, "DELETE", {}, match(0))).status).toBe(409);
+    expect((await c.call(head, "DELETE", {}, match(1))).value.code).toBe(
+      "ARTICLE_QUEUE_BLOCKED",
+    );
+    const editReviewId = randomUUID();
+    const editDispatch =
+      project +
+      "/article-proposal-candidates/" +
+      edit.id +
+      "/reviewer-resolution";
+    expect(
+      (
+        await c.call(
+          editDispatch,
+          "POST",
+          { ...selection, id: editReviewId },
+          match(1),
+        )
+      ).status,
+    ).toBe(201);
+    expect((await c.call(head, "DELETE", {}, match(1))).value.code).toBe(
+      "ARTICLE_QUEUE_BLOCKED",
+    );
+    const reject = await c.call(
+      reviews + "/" + editReviewId + "/approval",
+      "POST",
+      { approved: false },
+      match(0),
+    );
+    expect(reject.status).toBe(201);
+    const removed = await c.call(head, "DELETE", {}, match(1));
+    expect(removed.status).toBe(200);
+    expect(removed.value).toEqual({
+      revision: 2,
+      forest: { format: 1, articles: [], readingOrder: [] },
+      documents: [],
+    });
+    expect((await c.call(tree)).value).toEqual(removed.value);
+    expect((await c.call(head)).status).toBe(404);
+    expect((await c.call(drafts + "/" + id)).value.text).toBe(
+      "Newer private edit",
+    );
+    expect(
+      (await c.call(review + "/publication", "POST", {})).value.publication
+        .versionId,
+    ).toBe(approval.value.publication.versionId);
+    expect((await c.call(head)).status).toBe(404);
   });
   it("signs in, creates once, reads committed metadata and directories, and preserves guards", async () => {
     const c = client();

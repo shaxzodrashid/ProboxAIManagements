@@ -208,6 +208,43 @@ describe("private article FIFO staging service without database", () => {
     ).rejects.toMatchObject({ status: 409 });
     expect(tx.articleProposalCandidate.update).not.toHaveBeenCalled();
   });
+  it("keeps staged work out of the queue after its published target or group was removed", async () => {
+    const r = setupSubmission();
+    const { before, after } = r.contribution.comparison;
+    Object.assign(before, {
+      ...after,
+      article: { ...after.article, text: "Published" },
+    });
+    await expect(
+      service.submit(actor, projectId, r.id, 0),
+    ).rejects.toMatchObject({
+      response: { code: "STALE_REVISION" },
+    });
+    const groupId = randomUUID();
+    const group = { id: groupId, parentId: null };
+    Object.assign(before, {
+      article: null,
+      forest: { format: 1, articles: [group], readingOrder: [groupId] },
+    });
+    Object.assign(after, {
+      forest: {
+        format: 1,
+        articles: [group, { id: documentId, parentId: groupId }],
+        readingOrder: [groupId, documentId],
+      },
+    });
+    await expect(
+      service.submit(actor, projectId, r.id, 0),
+    ).rejects.toMatchObject({
+      response: { code: "STALE_REVISION" },
+    });
+    expect(tx.articleProposalCandidate.update).not.toHaveBeenCalled();
+    expect(tx.articlePublicationSpace.update).not.toHaveBeenCalled();
+    tx.articleDocument.count.mockResolvedValue(1);
+    expect(await service.submit(actor, projectId, r.id, 0)).toMatchObject({
+      state: "QUEUED_FOR_REVIEW",
+    });
+  });
   it("stages exact selected content, explicit placement, provenance and unavailable dispatch", async () => {
     const r = await service.stage(actor, projectId, 2, dto());
     expect(r).toMatchObject({

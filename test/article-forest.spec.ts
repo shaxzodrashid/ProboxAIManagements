@@ -4,6 +4,7 @@ import { validateSync } from "class-validator";
 import {
   decodeForest,
   DraftForest,
+  MAX_ARTICLE_TEXT_LENGTH,
   validateForest,
 } from "../src/articles/article-forest";
 import {
@@ -142,6 +143,37 @@ describe("private article forest contract", () => {
       readingOrder: [],
     });
     expect(validateSync(dto).length).toBeGreaterThan(0);
+  });
+  it("accepts ten million UTF-16 units without treating surrogate pairs as one", () => {
+    const saved = article();
+    saved.text = "🚀".repeat(MAX_ARTICLE_TEXT_LENGTH / 2);
+    const dto = plainToInstance(CreateArticleDraftDto, saved);
+    expect(validateSync(dto)).toEqual([]);
+    dto.text += "a";
+    expect(validateSync(dto)).toHaveLength(1);
+    dto.text = "bad\0text";
+    expect(validateSync(dto)).toHaveLength(1);
+  });
+  it("preserves the distinction between legacy and explicit top-level placement", () => {
+    const older = article(),
+      explicit = { ...article(), publishedParentId: null };
+    const saved = {
+      format: 1,
+      articles: [older, explicit],
+      readingOrder: [older.id, explicit.id],
+    };
+    expect(decodeForest(saved, true)).toStrictEqual(saved);
+    for (const invalid of [
+      { publishedParentId: explicit.id },
+      { publishedParentId: "bad-id" },
+      { parentId: older.id, publishedParentId: randomUUID() },
+    ])
+      expect(() =>
+        decodeForest({
+          ...saved,
+          articles: [older, { ...explicit, ...invalid }],
+        }),
+      ).toThrow();
   });
   it("rejects unknown disclosure/publishing fields and rich content payloads", () => {
     const dto = plainToInstance(CreateArticleDraftDto, {

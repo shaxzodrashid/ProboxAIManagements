@@ -1,5 +1,7 @@
 import {
+  Body,
   Controller,
+  Delete,
   Get,
   Header,
   Param,
@@ -14,10 +16,12 @@ import { AuthenticatedUser } from "../auth/auth.types";
 import {
   ApiAccessToken,
   ApiAuthenticationErrors,
+  ApiOperationErrors,
   ApiReadAvailability,
   ApiResourceErrors,
   ApiValidationErrors,
 } from "../openapi/api-docs";
+import { ApiRevision, ExpectedRevision } from "../openapi/revision";
 import { ArticleFoundationEmptyQueryDto } from "./article-proposals.dto";
 import {
   CanonicalArticlePublicationDto,
@@ -67,5 +71,31 @@ export class ArticleCanonicalController {
     @Query() _query: ArticleFoundationEmptyQueryDto,
   ) {
     return this.service.read(actor, projectId.toLowerCase(), id);
+  }
+  @Delete("article-documents/:documentId/publication")
+  @Header("Cache-Control", "no-store")
+  @RequirePermissions("projects.read", "articles.edit")
+  @ApiOperationErrors()
+  @ApiRevision("published article tree")
+  @ApiOkResponse({ type: CanonicalArticleTreeDto })
+  @ApiOperation({
+    summary: "Remove one published article as the active project owner",
+    description:
+      "Direct children move up one level. Preserves draft copies, reviews and version history. Conflicting pending work must be resolved first.",
+  })
+  remove(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Param("projectId", new ParseUUIDPipe({ version: "4" })) projectId: string,
+    @Param("documentId", new ParseUUIDPipe({ version: "4" })) id: string,
+    @ExpectedRevision() revision: number,
+    @Body() _body: ArticleFoundationEmptyQueryDto,
+    @Query() _query: ArticleFoundationEmptyQueryDto,
+  ) {
+    return this.service.remove(
+      actor,
+      projectId.toLowerCase(),
+      id.toLowerCase(),
+      revision,
+    );
   }
 }

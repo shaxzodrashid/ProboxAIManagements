@@ -258,11 +258,17 @@ export function browserProxyAllowed(method: string, path: string) {
   if (new RegExp(`^projects/${id}/article-drafts$`).test(path))
     return method === "GET" || method === "POST";
   if (new RegExp(`^projects/${id}/article-drafts/${id}$`).test(path))
-    return method === "GET" || method === "PUT";
+    return method === "GET" || method === "PUT" || method === "DELETE";
+  if (
+    new RegExp(`^projects/${id}/article-documents/${id}/publication$`).test(
+      path,
+    )
+  )
+    return method === "GET" || method === "DELETE";
   if (
     method === "GET" &&
     new RegExp(
-      `^(?:users/me/profile/(?:edit|operations/${id})|projects/${id}/(?:files(?:/layer-inspection(?:/preview|/pick-map)?)?|article-tree|article-documents/${id}/publication))$`,
+      `^(?:users/me/profile/(?:edit|operations/${id})|projects/${id}/(?:files(?:/layer-inspection(?:/preview|/pick-map)?)?|article-tree))$`,
     ).test(path)
   )
     return true;

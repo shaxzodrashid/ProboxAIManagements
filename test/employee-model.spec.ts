@@ -658,17 +658,25 @@ it("combines only visible text blocks and requests plain writing within the sele
     model.generate("plan", r, context, signal),
   ).resolves.toMatchObject({ value: { answer: "Received." } });
 });
-it("never dispatches a truncated write or a draft exceeding native article capacity", async () => {
+it("allows longer drafts while retaining task and model output limits", async () => {
   const mock = jest.mocked(fetch);
-  mock.mockResolvedValueOnce(
+  const longResponse = () =>
     Response.json({
       ...response.anthropic,
       content: [{ type: "text", text: "x".repeat(10001) }],
-    }),
-  );
+    });
+  mock.mockResolvedValueOnce(longResponse());
   await expect(
     model.generate("analysis", await route("anthropic"), context, signal, {
       step: "draft",
+      attempts: 0,
+      reason: null,
+    }),
+  ).resolves.toMatchObject({ value: "x".repeat(10001) });
+  mock.mockResolvedValueOnce(longResponse());
+  await expect(
+    model.generate("analysis", await route("anthropic"), context, signal, {
+      step: "task",
       attempts: 0,
       reason: null,
     }),

@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.14.1**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.15.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -17,9 +17,11 @@ Available since refers to the first tracked Git release containing this bounded 
 | Localized Telegram fallback for unconfirmed project agent alerts                            | 0.12.1          | supported  | [Contract](../Docs/notifications.md)                           |
 | Canonical article publication                                                               | 0.3.0           | foundation | [Contract](../Docs/article-canonical-publication-contracts.md) |
 | Article conflict ballots                                                                    | 0.3.0           | foundation | [Contract](../Docs/article-conflict-ballot-contracts.md)       |
+| Spaces draft grouping, deletion and article text up to 10,000,000 UTF-16 units              | 0.15.0          | supported  | [Contract](../Docs/article-private-draft-contracts.md)         |
 | Frozen keep-both comparison and bounded pending article coordination                        | 0.3.3           | foundation | [Contract](../Docs/article-keep-both-coordination.md)          |
 | Private article drafts and independent reading order                                        | 0.3.0           | foundation | [Contract](../Docs/article-private-draft-contracts.md)         |
 | Article proposal foundations                                                                | 0.3.0           | foundation | [Contract](../Docs/article-proposal-foundations-contracts.md)  |
+| Owner removal of published Spaces articles with child and history preservation              | 0.15.0          | supported  | [Contract](../Docs/article-canonical-publication-contracts.md) |
 | Snapshot article publication review and electorate decisions                                | 0.3.0           | foundation | [Contract](../Docs/article-publication-review-contracts.md)    |
 | Article reviewer resolution                                                                 | 0.3.0           | foundation | [Contract](../Docs/article-reviewer-resolution-contracts.md)   |
 | Atomic human Profile Save with stale-draft protection and whole-operation receipts          | 0.3.0-dev.9     | supported  | [Contract](../Docs/atomic-profile-save-contracts.md)           |
@@ -132,6 +134,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.15.0**: `refs/tags/v0.15.0`, production, not-deployed.
 - **0.14.1**: `refs/tags/v0.14.1`, production, not-deployed.
 - **0.14.0**: `refs/tags/v0.14.0`, production, not-deployed.
 - **0.13.0**: `refs/tags/v0.13.0`, production, not-deployed.

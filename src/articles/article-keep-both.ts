@@ -6,8 +6,9 @@ import {
 } from "./article-comparison";
 type Edit = { start: number; end: number; lines: string[]; side: 0 | 1 };
 const lines = (s: string) => s.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g) ?? [];
-// Bounded exact line LCS. No normalization or truncation is permitted.
-function alignment(a: string[], b: string[]) {
+// Stream exact line matches and a final end marker. The LCS table covers only
+// the changed region, even when the common prefix spans millions of lines.
+function* alignment(a: string[], b: string[]): Generator<[number, number]> {
   let prefix = 0,
     aEnd = a.length,
     bEnd = b.length;
@@ -16,51 +17,42 @@ function alignment(a: string[], b: string[]) {
     aEnd--;
     bEnd--;
   }
-  const suffixLength = a.length - aEnd;
-  const middleA = a.slice(prefix, aEnd),
-    middleB = b.slice(prefix, bEnd);
-  const leading: [number, number][] = Array.from({ length: prefix }, (_, i) => [
-    i,
-    i,
-  ]);
-  a = middleA;
-  b = middleB;
-  if ((a.length + 1) * (b.length + 1) > 1_000_000)
-    throw new Error("TEXT_MERGE_CAPACITY");
-  const width = b.length + 1,
-    dp = new Uint16Array((a.length + 1) * width);
-  for (let i = a.length - 1; i >= 0; i--)
-    for (let j = b.length - 1; j >= 0; j--)
+  const height = aEnd - prefix + 1,
+    width = bEnd - prefix + 1;
+  if (height * width > 1_000_000) throw new Error("TEXT_MERGE_CAPACITY");
+  for (let i = 0; i < prefix; i++) yield [i, i];
+  const dp = new Uint16Array(height * width);
+  for (let i = height - 2; i >= 0; i--)
+    for (let j = width - 2; j >= 0; j--)
       dp[i * width + j] =
-        a[i] === b[j]
+        a[i + prefix] === b[j + prefix]
           ? 1 + dp[(i + 1) * width + j + 1]!
           : Math.max(dp[(i + 1) * width + j]!, dp[i * width + j + 1]!);
-  const pairs: [number, number][] = [];
   let i = 0,
     j = 0;
-  while (i < a.length && j < b.length) {
-    if (a[i] === b[j]) {
-      pairs.push([i++, j++]);
+  while (i < height - 1 && j < width - 1) {
+    if (a[i + prefix] === b[j + prefix]) {
+      yield [i++ + prefix, j++ + prefix];
     } else if (dp[(i + 1) * width + j]! >= dp[i * width + j + 1]!) i++;
     else j++;
   }
-  return [
-    ...leading,
-    ...pairs.map(([x, y]) => [x + prefix, y + prefix] as [number, number]),
-    ...Array.from(
-      { length: suffixLength },
-      (_, i) => [aEnd + i, bEnd + i] as [number, number],
-    ),
-  ];
+  for (let k = 0; k <= a.length - aEnd; k++) yield [aEnd + k, bEnd + k];
+}
+
+// Spread arguments to Array.push overflow the call stack on long articles.
+function appendLines(
+  target: string[],
+  lines: string[],
+  start = 0,
+  end = lines.length,
+) {
+  for (let i = start; i < end; i++) target.push(lines[i]!);
 }
 function edits(base: string[], after: string[], side: 0 | 1): Edit[] {
   const result: Edit[] = [];
   let i = 0,
     j = 0;
-  for (const [x, y] of [
-    ...alignment(base, after),
-    [base.length, after.length] as [number, number],
-  ]) {
+  for (const [x, y] of alignment(base, after)) {
     if (x !== i || y !== j)
       result.push({ start: i, end: x, lines: after.slice(j, y), side });
     i = x + 1;
@@ -76,14 +68,11 @@ function both(a: string[], b: string[]) {
     if (!parts.length) return;
     if (result.length && !/[\r\n]$/.test(result[result.length - 1]!))
       result.push("\n");
-    result.push(...parts);
+    appendLines(result, parts);
   };
-  for (const [x, y] of [
-    ...alignment(a, b),
-    [a.length, b.length] as [number, number],
-  ]) {
-    append(a.slice(i, x));
-    append(b.slice(j, y));
+  for (const [x, y] of alignment(a, b)) {
+    if (x > i) append(a.slice(i, x));
+    if (y > j) append(b.slice(j, y));
     if (x < a.length) append([a[x]!]);
     i = x + 1;
     j = y + 1;
@@ -121,26 +110,26 @@ export function keepBothText(
       end = Math.max(end, e.end);
       index++;
     }
-    result.push(...base.slice(cursor, start));
+    appendLines(result, base, cursor, start);
     const render = (side: 0 | 1) => {
       const out: string[] = [];
       let at = start;
       for (const e of group.filter((e) => e.side === side)) {
-        out.push(...base.slice(at, e.start), ...e.lines);
+        appendLines(out, base, at, e.start);
+        appendLines(out, e.lines);
         at = e.end;
       }
-      out.push(...base.slice(at, end));
+      appendLines(out, base, at, end);
       return out;
     };
     const sides = new Set(group.map((e) => e.side));
-    result.push(
-      ...(sides.size === 1
-        ? render(group[0]!.side)
-        : both(render(0), render(1))),
+    appendLines(
+      result,
+      sides.size === 1 ? render(group[0]!.side) : both(render(0), render(1)),
     );
     cursor = end;
   }
-  result.push(...base.slice(cursor));
+  appendLines(result, base, cursor);
   return result.join("");
 }
 function forestBoth(

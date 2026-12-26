@@ -530,9 +530,7 @@ export class EmployeeModel {
   ) {
     const plan = kind === "plan";
     const json = plan || route.providerId === "gateway";
-    const limit = ["draft", "task"].includes(recovery?.step ?? "")
-      ? 10000
-      : 100000;
+    const limit = recovery?.step === "task" ? 10000 : 100000;
     const growth = Math.min(5, recovery?.attempts ?? 0);
     const maxTokens = Math.min(
       route.maxTokens,

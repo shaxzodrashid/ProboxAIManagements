@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { MAX_ARTICLE_TEXT_LENGTH } from "../src/articles/article-forest";
 import {
   keepBothComparison,
   keepBothText,
@@ -56,6 +57,12 @@ describe("single immutable keep-both result", () => {
     expect(keepBothText(base.join(""), a.join(""), b.join(""))).toBe(
       expected.join(""),
     );
+  });
+  it("preserves very long shared context without exceeding the argument stack", () => {
+    const prefix = "note\n".repeat(150_000);
+    expect(
+      keepBothText(prefix + "base", prefix + "left", prefix + "right"),
+    ).toBe(prefix + "left\nright");
   });
   const doc = randomUUID(),
     p = randomUUID(),
@@ -119,8 +126,8 @@ describe("single immutable keep-both result", () => {
     expect(() => keepBothComparison(a, b, doc)).toThrow();
   });
   it("rejects oversized combined title/text rather than truncating or selecting one side", () => {
-    const a = comparison("A".repeat(6000)),
-      b = comparison("B".repeat(6000));
+    const a = comparison("A".repeat(MAX_ARTICLE_TEXT_LENGTH / 2)),
+      b = comparison("B".repeat(MAX_ARTICLE_TEXT_LENGTH / 2));
     expect(() => keepBothComparison(a, b, doc)).toThrow();
     a.after.article.text = "A";
     b.after.article.text = "B";

@@ -4,11 +4,12 @@ import { JwtService } from "@nestjs/jwt";
 import { SwaggerModule, DocumentBuilder } from "@nestjs/swagger";
 import { HEADERS_METADATA } from "@nestjs/common/constants";
 import { ArticlesController } from "../src/articles/articles.controller";
+import { MAX_ARTICLE_TEXT_LENGTH } from "../src/articles/article-forest";
 import { ArticlesService } from "../src/articles/articles.service";
 import { PrismaService } from "../src/prisma/prisma.service";
 
 describe("private article route contracts without a listening socket", () => {
-  it("documents exactly the five draft operations with bearer security and explicit response DTOs", async () => {
+  it("documents all draft operations with bearer security and explicit response DTOs", async () => {
     const module = await Test.createTestingModule({
       controllers: [ArticlesController],
       providers: [
@@ -30,7 +31,32 @@ describe("private article route contracts without a listening socket", () => {
       const operations = Object.values(document.paths).flatMap((path) =>
         Object.values(path!),
       );
-      expect(operations).toHaveLength(5);
+      expect(operations).toHaveLength(6);
+      expect(
+        document.paths["/projects/{projectId}/article-drafts/{articleId}"]
+          ?.delete?.responses,
+      ).toHaveProperty("428");
+      for (const schema of [
+        "CreateArticleDraftDto",
+        "EditArticleDraftDto",
+        "ArticleDraftResponseDto",
+      ]) {
+        expect(document.components?.schemas?.[schema]).toHaveProperty(
+          "properties.text.maxLength",
+          MAX_ARTICLE_TEXT_LENGTH,
+        );
+        expect(document.components?.schemas?.[schema]).toHaveProperty(
+          "properties.parentId.nullable",
+          true,
+        );
+      }
+      expect(document.components?.schemas?.EditArticleDraftDto).toHaveProperty(
+        "required",
+        ["title", "text"],
+      );
+      expect(
+        document.components?.schemas?.ArticleDraftResponseDto,
+      ).toHaveProperty("required", expect.arrayContaining(["parentId"]));
       for (const operation of operations) {
         expect(operation.security).toEqual([{ "access-token": [] }]);
         expect(operation.responses["401"]).toBeDefined();
@@ -54,6 +80,7 @@ describe("private article route contracts without a listening socket", () => {
       "create",
       "arrange",
       "edit",
+      "remove",
     ] as const)
       expect(
         Reflect.getMetadata(

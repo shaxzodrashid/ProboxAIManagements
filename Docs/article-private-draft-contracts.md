@@ -1,7 +1,7 @@
 # Individual article draft foundation — 20 October 2026
 
-As of backend 0.4.1, the authenticated browser gateway exposes collection GET
-and POST and individual draft GET and PUT under
+The authenticated browser gateway exposes collection GET and POST and
+individual draft GET, PUT and DELETE under
 `/api/v1/browser/api/projects/:projectId/article-drafts`. Browser writes use
 the session CSRF token and the same quoted `If-Match` revision as the bearer
 API. An empty space starts at revision zero. Saving creates a private draft.
@@ -62,13 +62,14 @@ no-store`. Unknown body fields are rejected by the normal global validation pipe
 | ------------------------------------------------- | --------------- | -------------------------------------------------------------------------------------------- |
 | GET `/`                                           | projects.read   | Individual space: format, revision, articles, readingOrder                                   |
 | GET `/:articleId`                                 | projects.read   | Own plain-text draft, parentId, revision, previousId, nextId                                 |
-| POST `/`                                          | articles.create | Explicit UUIDv4 id, title, text; append a new root and append its reading order entry        |
-| PUT `/:articleId`                                 | articles.edit   | Replace own title/text, preserve identity and placement                                      |
+| POST `/`                                          | articles.create | UUIDv4 id, title, text and optional parent. Append to the reading sequence                   |
+| PUT `/:articleId`                                 | articles.edit   | Save title, text and optional parent together. Omit placement to keep the current group       |
+| DELETE `/:articleId`                              | articles.edit   | Remove one owned draft and move its direct children up one level                              |
 | PUT `/`                                           | articles.edit   | Explicit complete placement and complete reading sequence, preserving all identities/content |
 
 Mutation responses return the current complete individual space. The content
 format is a minimal version-1 plain-text draft envelope, not a rich editor/block
-contract. Title length is 1–200 and text length is 0–10,000 characters. Responses
+contract. Title length is 1–200 and text length is 0–10,000,000 UTF-16 code units. Responses
 project only explicit fields; stored future/internal fields are not disclosed.
 Unknown retained fields are omitted from read projections; mutations refuse to
 rewrite such snapshots so future content cannot silently disappear.
@@ -86,8 +87,16 @@ claim of exact request-receipt idempotency.
 
 ## Forest, reading order and preservation
 
-A space supports at most100 drafts, multiple roots and depth8 (root counts as1).
-Every parent must be in this same individual's project forest; self-parenting,
+A space supports at most 100 drafts, multiple roots and depth 8 (root counts as 1).
+Set `parentId` to another private draft or `publishedParentId` to a published
+article in this project. Only one may be non-null. Set both to null for an
+explicit top-level placement. Legacy documents omit `publishedParentId` entirely.
+New published placements require `projects.read` and a valid parent in the
+current published tree. The reference stays private and does not publish text
+or copy the parent. An unavailable published group does not prevent later edits
+to the draft. Submission still requires an explicit complete published placement.
+
+Every private parent must be in this same individual's project forest. Self-parenting,
 cycles, missing/foreign parents and excessive depth fail with400. Placement must
 retain every existing draft exactly once. The articles array supplies display
 order within each sibling group. Reading order is a separate exact permutation
@@ -98,9 +107,11 @@ The Workspace lock, fresh checks, common revision, forest snapshot and append-on
 revision snapshot commit together. No filesystem/provider effect runs in that
 transaction. Competing revisions have one winner in the real separate-client
 PostgreSQL verification case. Failed revision persistence rolls
-back the snapshot in the synthetic test. No delete, restore, pruning or historical
-snapshot mutation endpoint exists. Stored snapshots are internal preservation,
-not a selected version-history disclosure or restoration policy.
+back the snapshot in the synthetic test. Deleting a private draft removes just
+that identity from the current space and reading order. Its children inherit
+its parent, including a published group reference if present. Published
+articles, submissions and prior revision snapshots remain intact. There is no
+restore, pruning or historical snapshot mutation endpoint.
 
 Migration `20261020050000_article_private_drafts` is additive: two new tables and
 nullable reference links. It rewrites no old records, publishes nothing and grants

@@ -1,5 +1,18 @@
 # Backend changelog
 
+## 0.15.0 — Grouped articles and longer drafts in Spaces
+
+- Save, review and publish articles with up to 10,000,000 UTF-16 code units
+  of text. The larger request limit applies only to draft creation and edits.
+- Create and move private drafts under another draft or a published article.
+  Deleting a draft moves its children up one level and keeps prior revisions.
+- Let project owners with editing permission remove a published article
+  after resolving conflicting reviews. Child articles move up one level.
+  Private drafts and version history stay intact.
+- Follow the [Spaces rollout](Docs/spaces-rollout.md) to upgrade from 0.14.1.
+  Check the proxy body limit before releasing the frontend. The upgrade
+  keeps the active Session CLI and requires no database migration.
+
 ## 0.14.1 — Clarification for ambiguous agent requests
 
 - Ask the owner to clarify when the router is unsure or its corrected reply

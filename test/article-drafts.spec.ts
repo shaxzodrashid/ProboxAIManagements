@@ -29,6 +29,11 @@ function fixture() {
   const journal: unknown[] = [];
   const tx = {
     $queryRaw: jest.fn(async () => []),
+    articlePublicationSpace: {
+      findUnique: jest.fn<Promise<{ forest: unknown } | null>, [unknown]>(
+        async () => null,
+      ),
+    },
     user: {
       findFirst: jest.fn(async (args) =>
         args.where.id === actor.id &&
@@ -154,6 +159,9 @@ describe("article draft authority and atomic preservation", () => {
         readingOrder: s.readingOrder,
       }),
     ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      f.service.remove(f.actor, f.projectId, s.articles[0]!.id, 1),
+    ).rejects.toMatchObject({ status: 403 });
     expect(f.journal.length).toBe(1);
   });
   it("edit grant alone permits existing owned edits but never creation", async () => {
@@ -215,6 +223,9 @@ describe("article draft authority and atomic preservation", () => {
         text: "",
       }),
     ).rejects.toMatchObject({ status: 404 });
+    await expect(
+      f.service.remove(f.actor, f.projectId, s.articles[0]!.id, 0),
+    ).rejects.toMatchObject({ status: 404 });
     expect(f.spaces.get(f.projectId + ":" + original)?.revision).toBe(1);
   });
   it("returns Previous/Next from explicit reading order and preserves content during reparenting", async () => {
@@ -255,6 +266,209 @@ describe("article draft authority and atomic preservation", () => {
     expect(await f.service.read(f.actor, f.projectId)).toEqual(s);
     expect(f.journal.length).toBe(1);
   });
+  it("creates and moves long articles atomically and keeps placement on text-only edits", async () => {
+    const f = fixture();
+    const parent = (await f.create()).articles[0]!;
+    const id = randomUUID();
+    const content = {
+      title: "Long article",
+      text: "Notes 🌲\n".repeat(30_000),
+    };
+    const grouped = await f.service.create(f.actor, f.projectId, 1, {
+      id,
+      ...content,
+      parentId: parent.id.toUpperCase(),
+    });
+    expect(grouped.articles[1]).toEqual({
+      ...content,
+      id,
+      parentId: parent.id,
+    });
+    expect(await f.service.read(f.actor, f.projectId)).toEqual(grouped);
+    for (const parentId of [randomUUID(), parent.id, id]) {
+      await expect(
+        f.service.edit(f.actor, f.projectId, parent.id, 2, {
+          title: "Invalid move",
+          text: "",
+          parentId,
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+    }
+    expect(await f.service.read(f.actor, f.projectId)).toEqual(grouped);
+    const edited = await f.service.edit(f.actor, f.projectId, id, 2, {
+      ...content,
+      title: "Updated",
+    });
+    expect(edited.articles[1]!.parentId).toBe(parent.id);
+    const root = await f.service.edit(f.actor, f.projectId, id, 3, {
+      ...content,
+      parentId: null,
+    });
+    expect(root.articles[1]!.parentId).toBeNull();
+    expect(root.readingOrder).toEqual(grouped.readingOrder);
+  });
+  it("keeps a draft in a published group without copying it, even when that group is later removed", async () => {
+    const f = fixture();
+    const group = randomUUID();
+    const id = randomUUID();
+    const content = { title: "Draft", text: "Notes" };
+    const published = f.tx.articlePublicationSpace.findUnique;
+    published.mockResolvedValueOnce({
+      forest: {
+        format: 1,
+        articles: [{ id: group, parentId: null }],
+        readingOrder: [group],
+      },
+    });
+    const saved = await f.service.create(f.actor, f.projectId, 0, {
+      id,
+      ...content,
+      publishedParentId: group.toUpperCase(),
+    });
+    expect(published).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { projectId: f.projectId } }),
+    );
+    expect(saved.articles).toEqual([
+      { id, ...content, parentId: null, publishedParentId: group },
+    ]);
+    const child = randomUUID();
+    await f.service.create(f.actor, f.projectId, 1, {
+      id: child,
+      ...content,
+      parentId: id,
+    });
+    await f.service.edit(f.actor, f.projectId, id, 2, {
+      ...content,
+      title: "New title",
+      publishedParentId: group,
+    });
+    expect(published).toHaveBeenCalledTimes(1);
+    const removed = await f.service.remove(f.actor, f.projectId, id, 3);
+    expect(removed.articles).toEqual([
+      { id: child, ...content, parentId: null, publishedParentId: group },
+    ]);
+    await f.service.edit(f.actor, f.projectId, child, 4, {
+      ...content,
+      publishedParentId: null,
+    });
+    expect(await f.service.read(f.actor, f.projectId, child)).toHaveProperty(
+      "publishedParentId",
+      null,
+    );
+  });
+  it("rejects missing, conflicting, cyclic and excessively deep published groups atomically", async () => {
+    const f = fixture();
+    const original = await f.create();
+    const id = original.articles[0]!.id;
+    const readingOrder = Array.from({ length: 8 }, () => randomUUID());
+    const published = f.tx.articlePublicationSpace.findUnique;
+    published.mockResolvedValue({
+      forest: {
+        format: 1,
+        readingOrder,
+        articles: readingOrder.map((key, i) => ({
+          id: key,
+          parentId: readingOrder[i - 1] ?? null,
+        })),
+      },
+    });
+    for (const draft of [
+      { id: randomUUID(), parentId: id, publishedParentId: readingOrder[0] },
+      { id: readingOrder[1]!, publishedParentId: readingOrder[2] },
+      { id: randomUUID(), publishedParentId: randomUUID() },
+      { id: randomUUID(), publishedParentId: readingOrder[7] },
+    ]) {
+      await expect(
+        f.service.create(f.actor, f.projectId, 1, {
+          ...draft,
+          title: "Invalid",
+          text: "",
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+    }
+    expect(await f.service.read(f.actor, f.projectId)).toEqual(original);
+    await f.service.edit(f.actor, f.projectId, id, 1, {
+      title: "Valid",
+      text: "",
+      publishedParentId: readingOrder[6],
+    });
+    expect(await f.service.read(f.actor, f.projectId, id)).toHaveProperty(
+      "publishedParentId",
+      readingOrder[6],
+    );
+  });
+  it("removes only the requested group and promotes its children without disturbing other relationships or reading order", async () => {
+    const f = fixture();
+    const root = randomUUID(),
+      group = randomUUID(),
+      a = randomUUID(),
+      b = randomUUID(),
+      leaf = randomUUID();
+    const nodes = [
+      { id: root, parentId: null },
+      { id: group, parentId: root },
+      { id: a, parentId: group },
+      { id: b, parentId: group },
+      { id: leaf, parentId: a },
+    ];
+    for (const [revision, node] of nodes.entries())
+      await f.service.create(f.actor, f.projectId, revision, {
+        ...node,
+        title: node.id,
+        text: "Contents",
+      });
+    const before = await f.service.arrange(f.actor, f.projectId, 5, {
+      articles: nodes,
+      readingOrder: [b, group, leaf, root, a],
+    });
+    await expect(
+      f.service.remove(f.actor, f.projectId, group, 5),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(await f.service.read(f.actor, f.projectId)).toEqual(before);
+    const result = await f.service.remove(f.actor, f.projectId, group, 6);
+    expect(result).toMatchObject({
+      revision: 7,
+      articles: [
+        { id: root, parentId: null },
+        { id: a, parentId: root },
+        { id: b, parentId: root },
+        { id: leaf, parentId: a },
+      ],
+      readingOrder: [b, leaf, root, a],
+    });
+    expect(f.journal[5]).toMatchObject({
+      forest: { articles: before.articles },
+    });
+    await expect(
+      f.service.remove(f.actor, f.projectId, group, 7),
+    ).rejects.toMatchObject({ status: 404 });
+    expect(f.journal).toHaveLength(7);
+    const promoted = await f.service.remove(f.actor, f.projectId, root, 7);
+    expect(promoted.articles.map((node) => node.parentId)).toEqual([
+      null,
+      null,
+      a,
+    ]);
+  });
+  it("retains a revision after removing the last draft and rolls back failed deletion writes", async () => {
+    const f = fixture();
+    const before = await f.create();
+    const id = before.articles[0]!.id;
+    f.tx.articleDraftRevision.create.mockRejectedValueOnce(
+      new Error("synthetic persistence failure"),
+    );
+    await expect(
+      f.service.remove(f.actor, f.projectId, id, 1),
+    ).rejects.toThrow();
+    expect(await f.service.read(f.actor, f.projectId)).toEqual(before);
+    expect(await f.service.remove(f.actor, f.projectId, id, 1)).toEqual({
+      format: 1,
+      revision: 2,
+      articles: [],
+      readingOrder: [],
+    });
+    expect(await f.create(2)).toMatchObject({ revision: 3 });
+  });
   it("admits one concurrent writer and leaves the stale writer's content unapplied", async () => {
     const f = fixture(),
       s = await f.create(),
@@ -294,6 +508,9 @@ describe("article draft authority and atomic preservation", () => {
     f.archive();
     expect(await f.service.read(f.actor, f.projectId)).toEqual(s);
     await expect(f.create(1)).rejects.toMatchObject({ status: 409 });
+    await expect(
+      f.service.remove(f.actor, f.projectId, s.articles[0]!.id, 1),
+    ).rejects.toMatchObject({ status: 409 });
   });
   it("does not expose dependency metadata through recognized read availability failures", async () => {
     const f = fixture();

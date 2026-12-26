@@ -295,16 +295,156 @@ describe("exact reviewed canonical promotion and authorized reads without databa
       canonical.read(actor, projectId, randomUUID()),
     ).rejects.toMatchObject({ status: 404 });
   });
-  it("validates a full tree without one origin lookup per document and fails closed on inconsistent evidence", async () => {
-    await promoteReviewedArticle(tx, r);
-    const canonical = new ArticleCanonicalService(db);
-    const ids = Array.from({ length: 100 }, () => randomUUID());
-    space.forest = {
-      format: 1,
-      articles: ids.map((id) => ({ id, parentId: null })),
-      readingOrder: ids,
-    };
-    const rows = ids.map((id) => {
+  describe("removing a published article", () => {
+    let canonical: ArticleCanonicalService;
+    beforeEach(async () => {
+      await promoteReviewedArticle(tx, r);
+      tx.project.findFirst.mockResolvedValue({ creatorId: voterId });
+      tx.articleDocument.update.mockClear();
+      tx.articleResolutionReview.findFirst = jest.fn().mockResolvedValue(null);
+      tx.articlePublicationSpace.update = jest
+        .fn()
+        .mockImplementation(({ data }: any) => {
+          space.forest = data.forest;
+          space.revision += data.revision.increment;
+        });
+      canonical = new ArticleCanonicalService(db);
+    });
+    it("clears the head, retains its decision and version, and cannot be restored by a retried approval", async () => {
+      const saved = structuredClone(version);
+      const result = await canonical.remove(actor, projectId, documentId, 1);
+      expect(result).toEqual({
+        revision: 2,
+        forest: { format: 1, articles: [], readingOrder: [] },
+        documents: [],
+      });
+      expect(tx.articleDocument.update).toHaveBeenCalledWith({
+        where: { id: documentId, projectId },
+        data: { headVersionId: null },
+      });
+      expect(space).toMatchObject({
+        revision: 2,
+        forest: result.forest,
+        nextSequence: 2,
+      });
+      expect(await promoteReviewedArticle(tx, r)).toEqual({
+        state: "PUBLISHED",
+        versionId: saved.id,
+        number: 1,
+      });
+      expect(document.headVersionId).toBeNull();
+      expect(r.phase).toBe("APPROVED");
+      expect(version).toEqual(saved);
+      tx.articleDocument.findMany.mockResolvedValue([]);
+      await expect(
+        canonical.read(actor, projectId, documentId),
+      ).rejects.toMatchObject({ status: 404 });
+      await expect(
+        canonical.remove(actor, projectId, documentId, 1),
+      ).rejects.toMatchObject({ status: 409 });
+      expect(tx.articlePublicationSpace.update).toHaveBeenCalledTimes(1);
+    });
+    it("promotes only direct children and keeps the independent published reading order", async () => {
+      const root = randomUUID(),
+        child = randomUUID(),
+        leaf = randomUUID();
+      const ids = [root, documentId, child, leaf];
+      space.forest = {
+        format: 1,
+        articles: ids.map((id, index) => ({
+          id,
+          parentId: ids[index - 1] ?? null,
+        })),
+        readingOrder: [child, documentId, leaf, root],
+      };
+      const rows = reviewedRows(ids);
+      tx.articleDocument.findMany.mockResolvedValue(rows);
+      const result = await canonical.remove(actor, projectId, documentId, 1);
+      const survivors = rows.filter((row) => row.id !== documentId);
+      expect(result.documents).toEqual(
+        survivors.map(({ id }) => ({ id, title: "Reviewed " + id })),
+      );
+      expect(result.forest).toEqual({
+        format: 1,
+        articles: [
+          { id: root, parentId: null },
+          { id: child, parentId: root },
+          { id: leaf, parentId: child },
+        ],
+        readingOrder: [child, leaf, root],
+      });
+      tx.articleDocument.findMany.mockResolvedValue(survivors);
+      await expect(
+        canonical.read(actor, projectId, leaf),
+      ).resolves.toMatchObject({
+        nextId: root,
+        previousId: child,
+        forestRevision: 2,
+      });
+    });
+    it("requires a current owner with both grants in an active project", async () => {
+      const remove = () => canonical.remove(actor, projectId, documentId, 1);
+      tx.project.findFirst.mockResolvedValueOnce({ creatorId: authorId });
+      await expect(remove()).rejects.toMatchObject({ status: 404 });
+      tx.user.findFirst
+        .mockResolvedValueOnce({ id: voterId })
+        .mockResolvedValueOnce(null);
+      await expect(remove()).rejects.toMatchObject({ status: 403 });
+      expect(tx.user.findFirst).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            roleAssignments: {
+              some: {
+                role: {
+                  permissions: { some: { permissionKey: "articles.edit" } },
+                },
+              },
+            },
+          }),
+        }),
+      );
+      for (const state of [
+        { archivedAt: new Date() },
+        { status: "DELETING" },
+      ]) {
+        tx.project.findFirst.mockResolvedValueOnce({
+          ...state,
+          creatorId: voterId,
+        });
+        await expect(remove()).rejects.toMatchObject({
+          response: { code: "ARTICLE_PROJECT_INACTIVE" },
+        });
+      }
+      expect(tx.articleDocument.update).not.toHaveBeenCalled();
+      expect(tx.articlePublicationSpace.update).not.toHaveBeenCalled();
+    });
+    it("protects the current tree and submitted work before any writes", async () => {
+      await expect(
+        canonical.remove(actor, projectId, documentId, 0),
+      ).rejects.toMatchObject({ response: { code: "STALE_REVISION" } });
+      await expect(
+        canonical.remove(actor, projectId, randomUUID(), 1),
+      ).rejects.toMatchObject({ status: 404 });
+      tx.articleResolutionReview.findFirst.mockResolvedValueOnce({
+        id: randomUUID(),
+      });
+      const remove = () => canonical.remove(actor, projectId, documentId, 1);
+      await expect(remove()).rejects.toMatchObject({
+        response: { code: "ARTICLE_QUEUE_BLOCKED" },
+      });
+      tx.$queryRaw
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ id: randomUUID() }]);
+      await expect(remove()).rejects.toMatchObject({
+        response: { code: "ARTICLE_QUEUE_BLOCKED" },
+      });
+      expect(tx.articleDocument.update).not.toHaveBeenCalled();
+      expect(tx.articlePublicationSpace.update).not.toHaveBeenCalled();
+      expect(document.headVersionId).toBe(version.id);
+    });
+  });
+  function reviewedRows(ids: string[]) {
+    return ids.map((id) => {
       const reviewId = randomUUID(),
         article = { id, title: "Reviewed " + id, text: "Content" };
       return {
@@ -331,6 +471,17 @@ describe("exact reviewed canonical promotion and authorized reads without databa
         },
       };
     });
+  }
+  it("validates a full tree without one origin lookup per document and fails closed on inconsistent evidence", async () => {
+    await promoteReviewedArticle(tx, r);
+    const canonical = new ArticleCanonicalService(db);
+    const ids = Array.from({ length: 100 }, () => randomUUID());
+    space.forest = {
+      format: 1,
+      articles: ids.map((id) => ({ id, parentId: null })),
+      readingOrder: ids,
+    };
+    const rows = reviewedRows(ids);
     tx.articleDocument.findMany.mockResolvedValue(rows);
     expect((await canonical.tree(actor, projectId)).documents).toHaveLength(
       100,

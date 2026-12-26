@@ -17,6 +17,7 @@ import { ConfigurationTemplatesService } from "../../src/configuration-templates
 import "reflect-metadata";
 import { BrowserAuthController } from "../../src/browser-sessions/browser-auth.controller";
 import { ArticlesController } from "../../src/articles/articles.controller";
+import { configureArticleBodyParser } from "../../src/articles/article-body-parser";
 import { ArticlesService } from "../../src/articles/articles.service";
 import { ArticleReviewsController } from "../../src/articles/article-reviews.controller";
 import { ArticleReviewsService } from "../../src/articles/article-reviews.service";
@@ -26,7 +27,8 @@ import { ArticleResolutionController } from "../../src/articles/article-resoluti
 import { ArticleResolutionService } from "../../src/articles/article-resolution.service";
 import { ArticleCanonicalService } from "../../src/articles/article-canonical.service";
 import { ArticleCanonicalController } from "../../src/articles/article-canonical.controller";
-import { INestApplication, ValidationPipe } from "@nestjs/common";
+import { ValidationPipe } from "@nestjs/common";
+import type { NestExpressApplication } from "@nestjs/platform-express";
 import { Test } from "@nestjs/testing";
 import { JwtService } from "@nestjs/jwt";
 import { PrismaClient } from "@prisma/client";
@@ -223,7 +225,7 @@ export async function createFrontendSessionHarness(
   const previousRoots = process.env.PROBOXAI_ALLOWED_WORKSPACE_ROOTS;
   process.env.PROBOXAI_ALLOWED_WORKSPACE_ROOTS = root;
   let workspaceId: string | undefined;
-  let app: INestApplication | undefined;
+  let app: NestExpressApplication | undefined;
   const runner = new ControlledFrontendRunner();
   const browserConfig: BrowserSessionConfig = {
     enabled: true,
@@ -478,9 +480,10 @@ export async function createFrontendSessionHarness(
         { provide: SessionEventsService, useValue: events },
       ],
     }).compile();
-    app = module.createNestApplication();
+    app = module.createNestApplication<NestExpressApplication>();
     app.useLogger(false);
     app.setGlobalPrefix("api/v1");
+    configureArticleBodyParser(app);
     app.useGlobalPipes(
       new ValidationPipe({
         transform: true,
@@ -490,9 +493,9 @@ export async function createFrontendSessionHarness(
     );
     await app.init();
     await app.listen(port, "127.0.0.1");
-    const address = app.getHttpServer().address();
-    const baseUrl = `http://127.0.0.1:${address.port}/api/v1`;
-    browserConfig.origin = browserOrigin ?? `http://127.0.0.1:${address.port}`;
+    const origin = await app.getUrl();
+    const baseUrl = `${origin}/api/v1`;
+    browserConfig.origin = browserOrigin ?? origin;
     return {
       app,
       prisma,

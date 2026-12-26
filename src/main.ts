@@ -2,20 +2,23 @@ import cookieParser = require("cookie-parser");
 import helmet from "helmet";
 import { ValidationPipe } from "@nestjs/common";
 import { NestFactory } from "@nestjs/core";
+import type { NestExpressApplication } from "@nestjs/platform-express";
 import { DocumentBuilder, SwaggerModule } from "@nestjs/swagger";
 import { AppModule } from "./app.module";
+import { configureArticleBodyParser } from "./articles/article-body-parser";
 import { backendReleaseVersion } from "./release-version";
 import type { Server } from "node:http";
 import { SESSION_ATTACHMENT_TIMEOUT_MS } from "./sessions/session-attachments";
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create<NestExpressApplication>(AppModule);
   (app.getHttpServer() as Server).requestTimeout =
     SESSION_ATTACHMENT_TIMEOUT_MS;
   app.enableShutdownHooks(["SIGINT", "SIGTERM"]);
   app.setGlobalPrefix("api/v1");
   app.use(helmet());
   app.use(cookieParser());
+  configureArticleBodyParser(app);
   app.useGlobalPipes(
     new ValidationPipe({
       transform: true,

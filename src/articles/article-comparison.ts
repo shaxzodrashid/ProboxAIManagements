@@ -1,5 +1,5 @@
 import { operationError } from "../openapi/operation-errors";
-import { validateForest } from "./article-forest";
+import { MAX_ARTICLE_TEXT_LENGTH, validateForest } from "./article-forest";
 
 export interface PublishedArticleText {
   id: string;
@@ -119,7 +119,7 @@ export function decodePublicationSnapshot(
     s.article.title.length < 1 ||
     s.article.title.length > 200 ||
     typeof s.article.text !== "string" ||
-    s.article.text.length > 10000 ||
+    s.article.text.length > MAX_ARTICLE_TEXT_LENGTH ||
     !forest.articles.some((a) => a.id === documentId)
   )
     throw fail();

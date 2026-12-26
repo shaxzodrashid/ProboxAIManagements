@@ -241,7 +241,7 @@ export class ArticleProposalsService {
         include: { contribution: true },
       });
       if (!r) throw missing();
-      this.detail(r);
+      const { comparison, changes } = this.detail(r);
       if (r.revision !== revision) throw stale();
       if (r.submittedAt !== null)
         throw operationError(
@@ -250,6 +250,25 @@ export class ArticleProposalsService {
           "Contribution already submitted; reread its state",
           action,
         );
+      // A staged edit must not recreate a removed head. A placement change
+      // also depends on all the articles in the original published tree.
+      const required =
+        changes.forest || changes.readingOrder
+          ? comparison.before.forest.readingOrder
+          : comparison.before.article
+            ? [r.documentId]
+            : [];
+      if (
+        required.length &&
+        (await tx.articleDocument.count({
+          where: {
+            projectId,
+            id: { in: required },
+            headVersionId: { not: null },
+          },
+        })) !== required.length
+      )
+        throw stale();
       return this.enqueue(tx, actor, projectId, r);
     });
   }

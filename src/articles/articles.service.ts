@@ -15,11 +15,15 @@ import {
   EditArticleDraftDto,
 } from "./articles.dto";
 import {
+  DraftArticle,
   DraftForest,
   decodeForest,
   emptyForest,
+  MAX_ARTICLE_TEXT_LENGTH,
+  removeArticle,
   validateForest,
 } from "./article-forest";
+import { decodePublishedForest } from "./article-comparison";
 
 const missing = () =>
   operationError(
@@ -98,7 +102,10 @@ export class ArticlesService {
     projectId: string,
     revision: number,
     capability: string,
-    change: (forest: DraftForest) => void,
+    change: (
+      forest: DraftForest,
+      tx: Prisma.TransactionClient,
+    ) => void | Promise<void>,
   ) {
     try {
       return await this.prisma.$transaction(async (tx) => {
@@ -116,7 +123,7 @@ export class ArticlesService {
           articles: current.articles,
           readingOrder: current.readingOrder,
         };
-        change(forest);
+        await change(forest, tx);
         const key = { projectId, ownerId: actor.id };
         await persistForest(tx, key, forest, revision + 1);
         return { ...forest, revision: revision + 1 };
@@ -172,7 +179,7 @@ export class ArticlesService {
       projectId,
       revision,
       "articles.create",
-      (forest) => {
+      async (forest, tx) => {
         const id = dto.id.toLowerCase();
         if (forest.articles.some((a) => a.id === id))
           throw operationError(
@@ -181,12 +188,14 @@ export class ArticlesService {
             "Draft identity already exists",
             "createArticleDraft",
           );
-        forest.articles.push({
+        const article = {
           id,
           title: dto.title,
           text: dto.text,
           parentId: null,
-        });
+        };
+        await placeDraft(tx, actor, projectId, article, dto);
+        forest.articles.push(article);
         forest.readingOrder.push(id);
       },
     );
@@ -203,11 +212,28 @@ export class ArticlesService {
       projectId,
       revision,
       "articles.edit",
-      (forest) => {
+      async (forest, tx) => {
         const article = forest.articles.find((a) => a.id === articleId);
         if (!article) throw missing();
         article.title = dto.title;
         article.text = dto.text;
+        await placeDraft(tx, actor, projectId, article, dto);
+      },
+    );
+  }
+  remove(
+    actor: AuthenticatedUser,
+    projectId: string,
+    articleId: string,
+    revision: number,
+  ) {
+    return this.mutate(
+      actor,
+      projectId,
+      revision,
+      "articles.edit",
+      (forest) => {
+        if (!removeArticle(forest, articleId)) throw missing();
       },
     );
   }
@@ -238,14 +264,67 @@ export class ArticlesService {
             "Placement must retain every current draft exactly once",
             "arrangeArticleDrafts",
           );
-        forest.articles = positions.map((p) => ({
-          ...forest.articles.find((a) => a.id === p.id)!,
-          parentId: p.parentId,
-        }));
+        forest.articles = positions.map((p) => {
+          const article = forest.articles.find((a) => a.id === p.id)!;
+          article.parentId = p.parentId;
+          if (p.parentId) delete article.publishedParentId;
+          return article;
+        });
         forest.readingOrder = dto.readingOrder.map((id) => id.toLowerCase());
       },
     );
   }
+}
+
+async function placeDraft(
+  tx: Prisma.TransactionClient,
+  actor: AuthenticatedUser,
+  projectId: string,
+  article: DraftArticle,
+  dto: EditArticleDraftDto,
+) {
+  const invalid = () =>
+    operationError(
+      400,
+      "ARTICLE_TREE_INVALID",
+      "Invalid article group",
+      "articleDrafts",
+    );
+  if (dto.parentId && dto.publishedParentId) throw invalid();
+  if (dto.parentId !== undefined) {
+    article.parentId = dto.parentId?.toLowerCase() ?? null;
+    if (article.parentId) delete article.publishedParentId;
+  }
+  if (dto.publishedParentId === undefined) return;
+  const published = dto.publishedParentId?.toLowerCase() ?? null;
+  // A publication may be removed after the draft was saved. A stale link
+  // must not block unrelated edits or force a move without the author's input.
+  if (published && published !== article.publishedParentId) {
+    await assertCurrentManagement(
+      tx,
+      actor.workspaceId,
+      actor.id,
+      "projects.read",
+    );
+    const space = await tx.articlePublicationSpace.findUnique({
+      where: { projectId },
+      select: { forest: true },
+    });
+    if (!space) throw invalid();
+    const tree = decodePublishedForest(space.forest);
+    const parents = new Map(
+      tree.articles.map(({ id, parentId }) => [id, parentId]),
+    );
+    let depth = 1;
+    let current: string | null = published;
+    while (current) {
+      if (!parents.has(current) || current === article.id || ++depth > 8)
+        throw invalid();
+      current = parents.get(current)!;
+    }
+  }
+  article.publishedParentId = published;
+  if (published) article.parentId = null;
 }
 
 async function persistForest(
@@ -261,7 +340,9 @@ async function persistForest(
   if (
     forest.articles.some(
       ({ title, text }) =>
-        !title.length || title.length > 200 || text.length > 10000,
+        !title.length ||
+        title.length > 200 ||
+        text.length > MAX_ARTICLE_TEXT_LENGTH,
     )
   )
     throw operationError(

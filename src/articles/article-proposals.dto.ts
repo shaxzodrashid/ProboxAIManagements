@@ -1,4 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
+import { MAX_ARTICLE_TEXT_LENGTH } from "./article-forest";
 import { Type } from "class-transformer";
 import {
   ArrayMaxSize,
@@ -83,7 +84,7 @@ export class ReservedArticleDocumentResponseDto {
 export class PublishedArticleTextDto {
   @ApiProperty({ format: "uuid" }) id!: string;
   @ApiProperty({ maxLength: 200 }) title!: string;
-  @ApiProperty({ maxLength: 10000 }) text!: string;
+  @ApiProperty({ maxLength: MAX_ARTICLE_TEXT_LENGTH }) text!: string;
 }
 export class PublishedArticlePositionDto {
   @ApiProperty({ format: "uuid" }) @IsUUID("4") id!: string;

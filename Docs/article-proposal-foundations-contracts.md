@@ -76,8 +76,8 @@ Only one selected own draft's title/text is copied. The caller explicitly suppli
 the entire proposed published forest positions, including their order, and the
 independent reading sequence. They must retain exactly the current published
 identities plus this document, without duplicate/missing IDs, private additions,
-cycles, excessive depth or excessive count. Existing limits remain100 articles,
-depth8, title200 and text10000 UTF-16 units. No sibling placement is silently
+cycles, excessive depth or excessive count. The current limits are 100 articles,
+depth 8, 200 UTF-16 units per title and 10,000,000 per body. No sibling placement is silently
 appended or inferred. Before/after data preserves Unicode, line endings and
 literal text; it does not fetch URLs or render HTML.
 

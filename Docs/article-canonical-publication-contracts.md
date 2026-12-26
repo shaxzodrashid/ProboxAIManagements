@@ -1,5 +1,29 @@
 # Canonical reviewed article publication — 20 October 2026
 
+## Spaces article removal
+
+`DELETE projects/:projectId/article-documents/:documentId/publication` takes
+the quoted `If-Match` revision from `GET projects/:projectId/article-tree`.
+The active project's creator must have both `projects.read` and `articles.edit`.
+The browser gateway exposes the same operation with its usual session and CSRF
+checks. No request body fields or query options select additional articles.
+
+Within the workspace lock, removal clears only the current head, promotes
+immediate children one level and removes the target from the reading order.
+It increments the published tree revision and returns the same shape as
+`GET article-tree`. Old versions, approval records and private drafts remain
+intact. Reconciling a previous approval cannot restore the removed head.
+A new publication requires a fresh submission and review.
+
+A stale tree revision returns `409 STALE_REVISION`. A pending review frozen
+against that revision, a queued edit of the target, or a queued structural
+change that still includes it returns `409 ARTICLE_QUEUE_BLOCKED`. Resolve
+that work before trying again. Unsubmitted proposals do not prevent removal.
+Submitting an older staged proposal that depends on a removed article returns
+`409 STALE_REVISION` before it can enter the review queue.
+
+## Original publication implementation record
+
 Status: local uncommitted implementation with database-free/static verification.
 The additive migration, real SQL preservation, HTTP/persistence tests and current
 full regression are blocked by automatic approval review. The latest completed

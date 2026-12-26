@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.15.0",
+      "gitRef": "refs/tags/v0.15.0",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.14.1",
       "gitRef": "refs/tags/v0.14.1",
       "channel": "production",
@@ -403,6 +409,20 @@
     }
   ],
   "features": [
+    {
+      "id": "article-draft-groups",
+      "title": "Spaces draft grouping, deletion and article text up to 10,000,000 UTF-16 units",
+      "since": "0.15.0",
+      "state": "supported",
+      "contract": "Docs/article-private-draft-contracts.md"
+    },
+    {
+      "id": "article-publication-removal",
+      "title": "Owner removal of published Spaces articles with child and history preservation",
+      "since": "0.15.0",
+      "state": "supported",
+      "contract": "Docs/article-canonical-publication-contracts.md"
+    },
     {
       "id": "employee-routing-clarification",
       "title": "Read-only clarification when the agent cannot interpret a request after retry",

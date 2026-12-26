@@ -1,12 +1,14 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Header,
   Param,
   ParseUUIDPipe,
   Post,
   Put,
+  Query,
   UseGuards,
 } from "@nestjs/common";
 import {
@@ -22,11 +24,13 @@ import { ApiRevision, ExpectedRevision } from "../openapi/revision";
 import {
   ApiAccessToken,
   ApiAuthenticationErrors,
+  ApiOperationErrors,
   ApiReadAvailability,
   ApiResourceErrors,
   ApiValidationErrors,
 } from "../openapi/api-docs";
 import { ArticlesService } from "./articles.service";
+import { ArticleFoundationEmptyQueryDto } from "./article-proposals.dto";
 import {
   ArticleDraftDetailResponseDto,
   ArticleDraftSpaceResponseDto,
@@ -119,6 +123,30 @@ export class ArticlesController {
       articleId.toLowerCase(),
       revision,
       dto,
+    );
+  }
+  @Delete(":articleId")
+  @Header("Cache-Control", "no-store")
+  @RequirePermissions("articles.edit")
+  @ApiOperationErrors()
+  @ApiRevision("individual draft space")
+  @ApiOperation({
+    summary: "Remove one private draft and move its children up one level",
+  })
+  @ApiOkResponse({ type: ArticleDraftSpaceResponseDto })
+  remove(
+    @CurrentUser() actor: AuthenticatedUser,
+    @Param("projectId", new ParseUUIDPipe({ version: "4" })) projectId: string,
+    @Param("articleId", new ParseUUIDPipe({ version: "4" })) articleId: string,
+    @ExpectedRevision() revision: number,
+    @Body() _body: ArticleFoundationEmptyQueryDto,
+    @Query() _query: ArticleFoundationEmptyQueryDto,
+  ) {
+    return this.articles.remove(
+      actor,
+      projectId.toLowerCase(),
+      articleId.toLowerCase(),
+      revision,
     );
   }
 }

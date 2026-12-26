@@ -340,6 +340,19 @@ server {
         proxy_read_timeout 90s;
     }
 
+    # Allow a complete Spaces article, including JSON escaping, on draft routes.
+    location ~ "^/api/v1/(?:browser/api/)?projects/[0-9a-fA-F-]{36}/article-drafts(?:/[0-9a-fA-F-]{36})?/?$" {
+        client_max_body_size 60m;
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 3600;
+    }
+
     location / {
         proxy_pass http://127.0.0.1:3000;
         proxy_http_version 1.1;

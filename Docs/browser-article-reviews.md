@@ -1,6 +1,6 @@
 # Review a Spaces article in the browser
 
-Backend 0.12.0 exposes the following operations under
+The browser API exposes the following operations under
 `/api/v1/browser/api/projects/:projectId`. Use the browser session cookie,
 allowed origin and current CSRF token for writes. The bearer API uses the
 same project routes under `/api/v1`. Project access and the caller's current
@@ -10,7 +10,7 @@ permissions are checked for each operation.
 
 Save the [private draft](article-private-draft-contracts.md) first. Titles must
 fit on one line and contain visible text. Titles and bodies are limited to
-200 and 10,000 UTF-16 code units respectively. Read the published tree and
+200 and 10,000,000 UTF-16 code units respectively. Read the published tree and
 the current version of the document, if any.
 
 Send `POST /article-submissions` with `If-Match` set to the quoted revision of

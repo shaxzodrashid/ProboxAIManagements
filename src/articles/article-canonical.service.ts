@@ -5,7 +5,11 @@ import { PrismaService } from "../prisma/prisma.service";
 import { lockWorkspace } from "../prisma/workspace-lock";
 import { assertCurrentManagement } from "../prisma/current-management";
 import { readDependency } from "../prisma/read-dependency";
-import { operationError } from "../openapi/operation-errors";
+import {
+  databaseOperationError,
+  operationError,
+} from "../openapi/operation-errors";
+import { removeArticle } from "./article-forest";
 import {
   decodePublishedForest,
   emptyPublishedForest,
@@ -47,9 +51,10 @@ export class ArticleCanonicalService {
           { members: { some: { userId: actor.id } } },
         ],
       },
-      select: { id: true },
+      select: { creatorId: true, archivedAt: true, status: true },
     });
     if (!p) throw missing();
+    return p;
   }
   private async publishedTree(tx: Prisma.TransactionClient, projectId: string) {
     const space = await tx.articlePublicationSpace.findUnique({
@@ -135,5 +140,113 @@ export class ArticleCanonicalService {
         };
       }),
     );
+  }
+  async remove(
+    actor: AuthenticatedUser,
+    projectId: string,
+    id: string,
+    expectedRevision: number,
+  ) {
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const project = await this.scope(tx, actor, projectId);
+        if (project.creatorId !== actor.id) throw missing();
+        await assertCurrentManagement(
+          tx,
+          actor.workspaceId,
+          actor.id,
+          "articles.edit",
+        );
+        if (project.archivedAt || project.status === "DELETING")
+          throw operationError(
+            409,
+            "ARTICLE_PROJECT_INACTIVE",
+            "Project lifecycle blocks article changes",
+            "removePublication",
+          );
+        const { revision, forest, heads } = await this.publishedTree(
+          tx,
+          projectId,
+        );
+        if (revision !== expectedRevision || revision >= 2147483646)
+          throw operationError(
+            409,
+            "STALE_REVISION",
+            "Reread the published article tree before deleting",
+            "removePublication",
+          );
+        if (!removeArticle(forest, id)) throw missing();
+        await this.checkPendingWork(tx, projectId, id, revision);
+
+        // Retain document identity and immutable versions. Reconciliation of an
+        // old approval can only return its prior version, never restore this head.
+        await tx.articleDocument.update({
+          where: { id, projectId },
+          data: { headVersionId: null },
+        });
+        await tx.articlePublicationSpace.update({
+          where: { projectId, revision },
+          data: {
+            revision: { increment: 1 },
+            forest: forest as unknown as Prisma.InputJsonValue,
+          },
+        });
+        return {
+          revision: revision + 1,
+          forest,
+          documents: heads
+            .filter((head) => head.id !== id)
+            .map(({ id, article }) => ({ id, title: article.title })),
+        };
+      });
+    } catch (error) {
+      databaseOperationError(error, "removePublication");
+    }
+  }
+  private async checkPendingWork(
+    tx: Prisma.TransactionClient,
+    projectId: string,
+    id: string,
+    revision: number,
+  ) {
+    // Reviews freeze the entire tree. Queued text edits to other articles
+    // are still safe because dispatch picks up the then-current tree.
+    const review = await tx.articleResolutionReview.findFirst({
+      where: {
+        projectId,
+        baseForestRevision: revision,
+        phase: { in: ["RESOLVING", "DECIDED"] },
+      },
+      select: { id: true },
+    });
+    // Match the latest source revisions used by materialization, checking
+    // structural changes in PostgreSQL without loading every article body.
+    const queued = await tx.$queryRaw<{ id: string }[]>`
+      WITH pending AS (
+        SELECT c.id, c."documentId", x."sourceRevision",
+          max(x."sourceRevision") OVER (
+            PARTITION BY c."documentId", c."authorId", x."sourceArticleId"
+          ) AS latest,
+          x.comparison #> '{before,forest}' AS previous,
+          x.comparison #> '{after,forest}' AS proposed
+        FROM "ArticleProposalCandidate" c
+        JOIN "ArticleProposalContribution" x ON x.id = c."contributionId"
+        WHERE c."projectId" = ${projectId} AND c."submittedAt" IS NOT NULL
+          AND c."resolutionReviewId" IS NULL AND c."coordinationRejectedAt" IS NULL
+      )
+      SELECT id FROM pending
+      WHERE "sourceRevision" = latest
+        AND ("documentId" = ${id} OR (
+          previous IS DISTINCT FROM proposed
+          AND (proposed -> 'readingOrder') ? ${id}
+        ))
+      LIMIT 1`;
+    if (review || queued.length)
+      throw operationError(
+        409,
+        "ARTICLE_QUEUE_BLOCKED",
+        "Resolve pending article submissions and reviews before deleting",
+        "removePublication",
+      );
   }
 }

@@ -298,6 +298,60 @@ if (url) requireFixtureDatabase(url);
         }),
       ).toBe(1);
     });
+    it("creates grouped drafts, moves them with their text and deletes only the parent", async () => {
+      const group = (await (await create()).json()).articles[0];
+      const item = {
+        id: randomUUID(),
+        title: "Child",
+        text: "Long article\n".repeat(12_000),
+      };
+      const grouped = await call(
+        base(),
+        "POST",
+        { ...item, parentId: group.id },
+        1,
+      );
+      expect(grouped.status).toBe(201);
+      expect((await grouped.json()).articles[1]).toEqual({
+        ...item,
+        parentId: group.id,
+      });
+      const path = base() + "/" + item.id;
+      const update = { title: "Updated child", text: item.text + "end" };
+      const moved = await call(
+        path,
+        "PUT",
+        { ...update, parentId: null, publishedParentId: null },
+        2,
+      );
+      expect(moved.status).toBe(200);
+      expect(await (await call(path)).json()).toMatchObject({
+        ...update,
+        parentId: null,
+        publishedParentId: null,
+      });
+      expect(
+        (await call(path, "PUT", { ...update, parentId: group.id }, 3)).status,
+      ).toBe(200);
+      const parentPath = base() + "/" + group.id;
+      expect((await call(parentPath, "DELETE")).status).toBe(428);
+      expect(
+        (await call(parentPath, "DELETE", { cascade: true }, 4)).status,
+      ).toBe(400);
+      expect(
+        (await call(parentPath + "?cascade=true", "DELETE", undefined, 4))
+          .status,
+      ).toBe(400);
+      expect((await call(parentPath, "DELETE", undefined, 3)).status).toBe(409);
+      const removed = await call(parentPath, "DELETE", undefined, 4);
+      expect(removed.status).toBe(200);
+      expect(await removed.json()).toMatchObject({
+        revision: 5,
+        articles: [{ id: item.id, ...update, parentId: null }],
+        readingOrder: [item.id],
+      });
+      expect((await call(parentPath)).status).toBe(404);
+    });
     it("rechecks revoked capability and membership despite a stale actor snapshot", async () => {
       const actor: AuthenticatedUser = {
         id: otherId,

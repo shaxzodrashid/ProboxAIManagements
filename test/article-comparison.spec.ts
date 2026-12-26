@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { MAX_ARTICLE_TEXT_LENGTH } from "../src/articles/article-forest";
 import {
   articleChanges,
   decodeArticleComparison,
@@ -76,6 +77,13 @@ describe("immutable exact article comparisons", () => {
     expect(c.before.article).toBeNull();
     expect(articleChanges(c).created).toBe(true);
   });
+  it("retains multi-megabyte drafts in publication and review snapshots", () => {
+    const c = comparison();
+    c.after.article.text = "中".repeat(MAX_ARTICLE_TEXT_LENGTH);
+    expect(decodeArticleComparison(c, id).after.article!.text.length).toBe(
+      MAX_ARTICLE_TEXT_LENGTH,
+    );
+  });
   it("marks exact no-op text and structural comparisons without claiming a UI diff", () => {
     const b = before();
     expect(
@@ -114,7 +122,8 @@ describe("immutable exact article comparisons", () => {
     (c: any) => (c.after.article.text = 3),
     (c: any) => (c.after.article.title = ""),
     (c: any) => (c.after.article.title = "x".repeat(201)),
-    (c: any) => (c.after.article.text = "x".repeat(10001)),
+    (c: any) =>
+      (c.after.article.text = "x".repeat(MAX_ARTICLE_TEXT_LENGTH + 1)),
     (c: any) => (c.after.article.extra = "future"),
     (c: any) => (c.after.forest.secret = "future"),
     (c: any) => (c.after.forest.articles[1].parentId = id),

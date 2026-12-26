@@ -9,7 +9,7 @@ import { CastArticleApprovalDto } from "../src/articles/article-resolution.dto";
 import { plainToInstance } from "class-transformer";
 import { validate } from "class-validator";
 describe("canonical published article contracts", () => {
-  it("exposes only authenticated current-tree and current-head reads without private provenance or history/restore actions", async () => {
+  it("exposes authenticated reads and revisioned current-head removal without private provenance or restore actions", async () => {
     const module = await Test.createTestingModule({
       controllers: [ArticleCanonicalController],
       providers: [
@@ -25,12 +25,28 @@ describe("canonical published article contracts", () => {
         new DocumentBuilder().addBearerAuth(undefined, "access-token").build(),
       );
       expect(Object.keys(d.paths)).toHaveLength(2);
-      for (const p of Object.values(d.paths)) {
-        expect(Object.keys(p!)).toEqual(["get"]);
+      for (const [path, p] of Object.entries(d.paths)) {
+        expect(Object.keys(p!).sort()).toEqual(
+          path.endsWith("/publication") ? ["delete", "get"] : ["get"],
+        );
         expect(p!.get!.security).toEqual([{ "access-token": [] }]);
         for (const status of ["403", "404", "503"])
           expect(p!.get!.responses[status]).toBeDefined();
       }
+      const removal =
+        d.paths[
+          "/projects/{projectId}/article-documents/{documentId}/publication"
+        ]!.delete!;
+      expect(removal.security).toEqual([{ "access-token": [] }]);
+      expect(removal.parameters).toContainEqual(
+        expect.objectContaining({
+          name: "If-Match",
+          in: "header",
+          required: true,
+        }),
+      );
+      for (const status of ["200", "403", "404", "409", "428"])
+        expect(removal.responses[status]).toBeDefined();
       const publicSchema = d.components!.schemas!
         .CanonicalArticlePublicationDto as any;
       expect(Object.keys(publicSchema.properties).sort()).toEqual([
