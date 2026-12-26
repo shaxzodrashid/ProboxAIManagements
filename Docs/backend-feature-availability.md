@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.15.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.16.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -49,6 +49,7 @@ Available since refers to the first tracked Git release containing this bounded 
 | Continue from answers, revise private drafts and append verified media revisions            | 0.5.0           | supported  | [Contract](../Docs/project-employee.md)                        |
 | Always-on agent inbox subscriptions and incremental conversation and settings reads         | 0.9.0           | supported  | [Contract](../Docs/project-employee.md)                        |
 | Sponsor-owned memory, source-linked retrieval and optional project-scoped semantic search   | 0.5.0           | supported  | [Contract](../Docs/project-employee.md)                        |
+| Link employee messages and explicit answers to the exact readable work step                 | 0.16.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Coding delegation in the owner's project with the normal Session runner and plugins         | 0.8.0           | supported  | [Contract](../Docs/project-employee.md)                        |
 | Numbered answers and file replies to pending employee questions                             | 0.7.0           | supported  | [Contract](../Docs/project-employee.md)                        |
 | Read-only clarification when the agent cannot interpret a request after retry               | 0.14.1          | supported  | [Contract](../Docs/project-employee.md)                        |
@@ -134,6 +135,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.16.0**: `refs/tags/v0.16.0`, production, not-deployed.
 - **0.15.0**: `refs/tags/v0.15.0`, production, not-deployed.
 - **0.14.1**: `refs/tags/v0.14.1`, production, not-deployed.
 - **0.14.0**: `refs/tags/v0.14.0`, production, not-deployed.

@@ -38,6 +38,7 @@ function setup(selectedProjectId?: string) {
       findUnique: jest.fn(async () => ({
         workspaceId: "workspace",
         status: "OPEN",
+        _count: { roleAssignments: 1 },
         roleAssignments: [
           { role: { permissions: [{ permissionKey: "sessions.manage" }] } },
         ],
@@ -52,7 +53,17 @@ function setup(selectedProjectId?: string) {
         session.status = "RUNNING";
         return { count: 1 };
       }),
-      update: jest.fn(async ({ data }) => Object.assign(session, data)),
+      update: jest.fn(async ({ data }) =>
+        Object.assign(
+          session,
+          data.lastSequence?.increment
+            ? {
+                lastSequence:
+                  session.lastSequence + data.lastSequence.increment,
+              }
+            : data,
+        ),
+      ),
     },
     proboxAiTurn: {
       findUnique: jest.fn(async ({ where }) =>
@@ -140,6 +151,7 @@ describe("Session continuity and terminal state", () => {
     prisma.user.findUnique.mockResolvedValue({
       workspaceId: "workspace",
       status: "OPEN",
+      _count: { roleAssignments: 1 },
       roleAssignments: [
         {
           role: {
@@ -178,6 +190,7 @@ describe("Session continuity and terminal state", () => {
     prisma.user.findUnique.mockResolvedValue({
       workspaceId: "workspace",
       status: "OPEN",
+      _count: { roleAssignments: 1 },
       roleAssignments: [
         { role: { permissions: [{ permissionKey: "sessions.read" }] } },
       ],

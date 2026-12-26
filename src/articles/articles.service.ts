@@ -2,7 +2,7 @@ import { ConflictException, Injectable } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { AuthenticatedUser } from "../auth/auth.types";
 import { PrismaService } from "../prisma/prisma.service";
-import { lockWorkspace } from "../prisma/workspace-lock";
+import { articleScope } from "./article-scope";
 import { assertCurrentManagement } from "../prisma/current-management";
 import {
   databaseOperationError,
@@ -32,39 +32,10 @@ const missing = () =>
     "Article scope not found",
     "articleDrafts",
   );
+const scope = articleScope(missing, "articleDrafts");
 @Injectable()
 export class ArticlesService {
   constructor(private readonly prisma: PrismaService) {}
-  private async scope(
-    tx: Prisma.TransactionClient,
-    actor: AuthenticatedUser,
-    projectId: string,
-    capability: string,
-    write: boolean,
-  ) {
-    if (actor.type !== undefined && actor.type !== "access") throw missing();
-    await lockWorkspace(tx, actor.workspaceId);
-    await assertCurrentManagement(tx, actor.workspaceId, actor.id, capability);
-    const project = await tx.project.findFirst({
-      where: {
-        id: projectId,
-        workspaceId: actor.workspaceId,
-        OR: [
-          { creatorId: actor.id },
-          { members: { some: { userId: actor.id } } },
-        ],
-      },
-      select: { archivedAt: true, status: true },
-    });
-    if (!project) throw missing();
-    if (write && (project.archivedAt || project.status === "DELETING"))
-      throw operationError(
-        409,
-        "ARTICLE_PROJECT_INACTIVE",
-        "Project lifecycle blocks article changes",
-        "articleDrafts",
-      );
-  }
   private async load(
     tx: Prisma.TransactionClient,
     actor: AuthenticatedUser,
@@ -82,7 +53,7 @@ export class ArticlesService {
   read(actor: AuthenticatedUser, projectId: string, articleId?: string) {
     return readDependency("readArticleDrafts", () =>
       this.prisma.$transaction(async (tx) => {
-        await this.scope(tx, actor, projectId, "projects.read", false);
+        await scope(tx, actor, projectId);
         const space = await this.load(tx, actor, projectId);
         if (!articleId) return space;
         const article = space.articles.find((a) => a.id === articleId);
@@ -109,7 +80,7 @@ export class ArticlesService {
   ) {
     try {
       return await this.prisma.$transaction(async (tx) => {
-        await this.scope(tx, actor, projectId, capability, true);
+        await scope(tx, actor, projectId, true, capability);
         const current = await this.load(tx, actor, projectId, true);
         if (current.revision !== revision || revision >= 2147483646)
           throw operationError(
@@ -253,10 +224,11 @@ export class ArticlesService {
           id: a.id.toLowerCase(),
           parentId: a.parentId?.toLowerCase() ?? null,
         }));
+        const byId = new Map(forest.articles.map((a) => [a.id, a]));
         if (
-          positions.length !== forest.articles.length ||
-          new Set(positions.map((a) => a.id)).size !== forest.articles.length ||
-          positions.some((a) => !forest.articles.some((b) => b.id === a.id))
+          positions.length !== byId.size ||
+          new Set(positions.map((a) => a.id)).size !== byId.size ||
+          positions.some((a) => !byId.has(a.id))
         )
           throw operationError(
             400,
@@ -265,7 +237,7 @@ export class ArticlesService {
             "arrangeArticleDrafts",
           );
         forest.articles = positions.map((p) => {
-          const article = forest.articles.find((a) => a.id === p.id)!;
+          const article = byId.get(p.id)!;
           article.parentId = p.parentId;
           if (p.parentId) delete article.publishedParentId;
           return article;
@@ -351,19 +323,28 @@ async function persistForest(
       "Invalid draft length",
       "articleDrafts",
     );
-  const json = forest as unknown as Prisma.InputJsonValue;
-  await tx.articleDraftSpace.upsert({
-    where: { projectId_ownerId: key },
-    create: {
-      ...key,
-      projectRefId: key.projectId,
-      ownerRefId: key.ownerId,
-      revision,
-      forest: json,
-    },
-    update: { revision, forest: json },
-  });
-  await tx.articleDraftRevision.create({
-    data: { ...key, revision, forest: json, ...attribution },
-  });
+  // Send one copy of the forest. Journal exactly the JSONB stored in the
+  // live row, without sending either large write result back to Node.
+  const { projectId, ownerId } = key;
+  const saved = await tx.$executeRaw`
+    WITH saved AS (
+      INSERT INTO "ArticleDraftSpace" ("projectId", "ownerId", "projectRefId", "ownerRefId", revision, forest)
+      VALUES (${projectId}, ${ownerId}, ${projectId}, ${ownerId}, ${revision}, ${JSON.stringify(forest)}::jsonb)
+      ON CONFLICT ("projectId", "ownerId") DO UPDATE
+      SET revision = EXCLUDED.revision, forest = EXCLUDED.forest
+      RETURNING "projectId", "ownerId", revision, forest
+    )
+    INSERT INTO "ArticleDraftRevision"
+      ("projectId", "ownerId", revision, forest, "employeeAuthorId", "employeeAuthorName")
+    SELECT "projectId", "ownerId", revision, forest,
+      ${attribution?.employeeAuthorId ?? null}, ${attribution?.employeeAuthorName ?? null}
+    FROM saved
+    ON CONFLICT ("projectId", "ownerId", revision) DO NOTHING`;
+  if (saved !== 1)
+    throw operationError(
+      409,
+      "CONSTRAINT_CONFLICT",
+      "The operation conflicts with an existing record",
+      "articleDrafts",
+    );
 }

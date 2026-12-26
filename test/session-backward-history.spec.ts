@@ -46,13 +46,7 @@ function fixture(sequenceCount = 0, canRead = true) {
       findUnique: jest.fn(async () => ({
         workspaceId: "workspace",
         status: "OPEN",
-        roleAssignments: [
-          {
-            role: {
-              permissions: canRead ? [{ permissionKey: "sessions.read" }] : [],
-            },
-          },
-        ],
+        _count: { roleAssignments: canRead ? 1 : 0 },
       })),
     },
     sessionEvent: {
@@ -61,6 +55,7 @@ function fixture(sequenceCount = 0, canRead = true) {
           .filter(
             (event) =>
               event.sessionId === where.sessionId &&
+              event.sequence > (where.sequence.gt ?? 0) &&
               event.sequence <= where.sequence.lte,
           )
           .sort((left, right) =>
@@ -147,6 +142,45 @@ describe("backward persisted session history", () => {
     expect(third.events.map((event) => event.sequence)).toEqual(
       Array.from({ length: 25 }, (_, index) => 25 - index),
     );
+  });
+
+  it("omits large archives on ordinary reads and skips event queries at the live cursor", async () => {
+    const { service, events, prisma } = fixture(2);
+    Object.assign(events[0]!, {
+      type: "runner.omitted",
+      archivePolicyVersion: 1,
+      archiveHash: "diff",
+    });
+    Object.assign(events[1]!, {
+      type: "item.completed",
+      projectionVersion: 4,
+      archivePolicyVersion: 1,
+      archiveHash: "tool",
+    });
+    await service.history("actor", "session");
+    await service.historyBackward("actor", "session");
+    await service.history("actor", "session", 2);
+    expect(prisma.sessionEvent.findMany).toHaveBeenCalledTimes(2);
+    for (const [query] of prisma.sessionEvent.findMany.mock.calls)
+      expect(query.omit.archivePayload).toBe(true);
+    expect(prisma.user.findUnique).toHaveBeenCalledTimes(3);
+  });
+
+  it("reads each archive page once and keeps the forward response shape", async () => {
+    const { service, prisma } = fixture(2);
+    const page = await service.history("actor", "session", 1, 1, 2, true);
+    expect(prisma.sessionEvent.findMany).toHaveBeenCalledTimes(1);
+    expect(
+      prisma.sessionEvent.findMany.mock.calls[0][0].omit.archivePayload,
+    ).toBe(false);
+    expect(page).toMatchObject({
+      after: 1,
+      nextCursor: 2,
+      hasMore: false,
+      archiveEvents: [{ sequence: 2 }],
+    });
+    expect(page).not.toHaveProperty("direction");
+    expect(page).not.toHaveProperty("before");
   });
 
   it("returns an empty first page and rejects missing read permission", async () => {

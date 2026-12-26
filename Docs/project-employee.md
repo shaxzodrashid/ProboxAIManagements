@@ -95,6 +95,10 @@ Use a fresh UUIDv4 for each intent. Retry with the same ID, text, file order, na
 
 ## Answering questions
 
+When a message has a `workId`, match it to the current `runs[].work[].id`. Several questions may share the same `runId` and `replyToId`. Use the current step and its enclosing run for the decision, since a revision can carry an unchanged step forward. Unlinked messages and unavailable sources have no usable `workId`. If the step is outside the live window, reload the anchored conversation before showing controls. Answering preserves the question text and records the answer separately.
+
+An answer sent through `POST /work/:id/decisions` has role `decision`. Its `replyToId` still points to the original brief. When the same response includes the readable answered step, the answer carries its `workId` so the conversation can quote that exact question. Otherwise use the original reply target. A direct chat reply already identifies the quoted message with `replyToId`.
+
 Each pending question has its own work ID, revision and fence. A client can display `work.question.options` as buttons and keep a free-text input available. The first option is a suggestion. Nothing is submitted automatically. Send `{"decision":"answer","expectedRevision":1,"expectedFence":1,"option":2}` using the displayed values at `POST /work/:id/decisions`. The option index starts at one. For custom text, replace `option` with `answer`.
 
 In the conversation, reply to the question with its number, a file, or `/answer your text` to resume it without a routing call. Natural replies still work through the router. Questions never approve an action. Independent work can continue while a question waits.

@@ -1,4 +1,4 @@
-import { historyText } from "./session-history";
+import { historyRedactor } from "./session-history";
 import type { Prisma } from "@prisma/client";
 
 const object = (v: unknown): Record<string, unknown> =>
@@ -10,12 +10,13 @@ const MAX_IMAGE = 512 * 1024;
 
 /** Bounded display snapshots for already authorized session readers. Never execute content. */
 export function toolDisclosure(item: Record<string, unknown>) {
+  const redact = historyRedactor();
   let truncated = false;
   let budget = 128 * 1024;
   const text = (v: unknown): string | null => {
     if (typeof v !== "string") return null;
     // Strip terminal escape sequences before redaction; leave no executable markup.
-    const clean = historyText(
+    const clean = redact(
       // eslint-disable-next-line no-control-regex
       v.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ""),
     ).replace(

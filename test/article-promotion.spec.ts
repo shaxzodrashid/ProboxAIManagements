@@ -472,6 +472,33 @@ describe("exact reviewed canonical promotion and authorized reads without databa
       };
     });
   }
+  it("reuses unchanged evidence across reads without changing tree order", async () => {
+    const canonical = new ArticleCanonicalService(db);
+    const ids = [documentId, randomUUID()];
+    space.forest = {
+      format: 1,
+      articles: ids.map((id) => ({ id, parentId: null })),
+      readingOrder: ids,
+    };
+    const rows = reviewedRows(ids);
+    tx.articleDocument.findMany.mockResolvedValue(rows);
+    const stamps = rows
+      .map(({ id, head }) => ({
+        ...head.comparison.after.article,
+        versionId: head.id,
+        number: head.number,
+        stamp: id,
+      }))
+      .reverse();
+    tx.$queryRaw.mockImplementation(async (sql: TemplateStringsArray) =>
+      sql.join(" ").includes("AS stamp") ? stamps : [],
+    );
+    const tree = await canonical.tree(actor, projectId);
+    expect(await canonical.tree(actor, projectId)).toEqual(tree);
+    const detail = await canonical.read(actor, projectId, documentId);
+    expect(detail.article).toEqual(rows[0]!.head.comparison.after.article);
+    expect(tx.articleDocument.findMany).toHaveBeenCalledTimes(1);
+  });
   it("validates a full tree without one origin lookup per document and fails closed on inconsistent evidence", async () => {
     await promoteReviewedArticle(tx, r);
     const canonical = new ArticleCanonicalService(db);

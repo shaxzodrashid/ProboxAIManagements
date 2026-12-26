@@ -317,6 +317,68 @@ async function until(fn: () => Promise<boolean>) {
         },
       });
     };
+    it("rechecks both file grants and active membership for managed session lists", async () => {
+      await prisma.project.update({
+        where: { id: projectId },
+        data: { status: "READY" },
+      });
+      await prisma.libraryEntry.create({
+        data: {
+          id: projectId,
+          projectId,
+          kind: "root",
+          name: "Root",
+          nameKey: "root",
+          ownerId: owner,
+        },
+      });
+      const job = await prisma.libraryEntry.create({
+        data: {
+          projectId,
+          parentId: projectId,
+          kind: "job",
+          name: "Job",
+          nameKey: "job",
+          ownerId: owner,
+        },
+      });
+      await prisma.proboxAiSession.update({
+        where: { id: sessionId },
+        data: {
+          managedWorkspaceId: randomUUID(),
+          selectedProjectId: projectId,
+          libraryBinding: {
+            create: {
+              projectId,
+              jobId: job.id,
+              expiresAt: new Date(Date.now() + 60_000),
+            },
+          },
+        },
+      });
+      try {
+        for (const key of ["projects.files.read", "projects.files.write"]) {
+          expect((await sessionList().expect(200)).body.items).toEqual([]);
+          await prisma.permission.upsert({
+            where: { key },
+            update: {},
+            create: { key, name: key, category: "test", description: "Test" },
+          });
+          await prisma.rolePermission.create({
+            data: { roleId, permissionKey: key },
+          });
+        }
+        expect((await sessionList().expect(200)).body.items).toEqual([
+          expect.objectContaining({ id: sessionId }),
+        ]);
+        await prisma.projectMember.delete({
+          where: { projectId_userId: { projectId, userId: owner } },
+        });
+        expect((await sessionList().expect(200)).body.items).toEqual([]);
+      } finally {
+        await prisma.libraryBinding.delete({ where: { sessionId } });
+      }
+    });
     it("returns narrow project task identity without task-read grants or global metadata expansion", async () => {
       await linkListedTask();
       await prisma.rolePermission.deleteMany({
@@ -432,12 +494,12 @@ async function until(fn: () => Promise<boolean>) {
         await linkListedTask();
         const client = prisma.$extends({
           query: {
-            task: {
-              findMany: async () => {
-                if (failure === "dependency")
-                  throw new Error("PRIVATE DATABASE SECRET");
-                return [];
-              },
+            async $queryRaw({ args, query }) {
+              const rows = await query(args);
+              if (!Array.isArray(rows) || !rows[0]?.taskId) return rows;
+              if (failure === "dependency")
+                throw new Error("PRIVATE DATABASE SECRET");
+              return rows.map((row) => ({ ...row, title: undefined }));
             },
           },
         });

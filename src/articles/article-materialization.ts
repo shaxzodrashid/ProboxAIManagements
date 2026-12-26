@@ -103,23 +103,18 @@ export function materializeArticleChanges(
   };
   const conflicts: ArticleFieldConflict[] = [];
   for (const field of ["title", "text", "forest"] as const) {
-    const alternatives = new Map<string, ConflictAlternative>();
+    // Group by exact decoded values first. Only conflicting alternatives need
+    // persistent IDs. A normal edit need never copy a 10M-character body.
+    const alternatives = new Map<string, Omit<ConflictAlternative, "id">>();
     for (const c of active) {
-      const after = value(c.comparison.after, field);
-      if (
-        JSON.stringify(after) ===
-        JSON.stringify(value(c.comparison.before, field))
-      )
+      const after = value(c.comparison.after, field)!;
+      const before = value(c.comparison.before, field);
+      const key = typeof after === "string" ? after : JSON.stringify(after);
+      if (key === (field === "forest" ? JSON.stringify(before) : before))
         continue;
-      const id = hash([documentId, field, after]);
-      const prior = alternatives.get(id);
+      const prior = alternatives.get(key);
       if (prior) prior.contributionIds.push(c.id);
-      else
-        alternatives.set(id, {
-          id,
-          value: after as string | PublishedForest,
-          contributionIds: [c.id],
-        });
+      else alternatives.set(key, { value: after, contributionIds: [c.id] });
     }
     const options = [...alternatives.values()];
     if (options.length === 1)
@@ -129,7 +124,10 @@ export function materializeArticleChanges(
       conflicts.push({
         id: hash([documentId, field]),
         field,
-        alternatives: options,
+        alternatives: options.map((option) => ({
+          id: hash([documentId, field, option.value]),
+          ...option,
+        })),
       });
     }
   }

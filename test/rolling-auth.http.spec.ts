@@ -207,7 +207,10 @@ integration("rolling per-device authentication HTTP", () => {
     const initial = await c.row();
     expect((await c.call("session")).status).toBe(200);
     expect((await c.call("api/users/me")).status).toBe(200);
-    expect((await c.row()).idleExpiresAt).toEqual(initial.idleExpiresAt);
+    expect(await c.row()).toMatchObject({
+      idleExpiresAt: initial.idleExpiresAt,
+      bundle: initial.bundle,
+    });
     expect(
       (await c.call("activity", "POST", {}, { "X-CSRF-Token": "wrong" }))
         .status,
@@ -227,6 +230,33 @@ integration("rolling per-device authentication HTTP", () => {
         })
       ).idleExpiresAt,
     ).toEqual(initial.idleExpiresAt);
+  });
+  it("migrates a retained key on the first GET without extending inactivity", async () => {
+    const c = client();
+    await c.signIn();
+    const initial = await c.row();
+    const config = service.config;
+    const previous = config.previousKeys;
+    const old = { ...config, keyId: "retained", key: randomBytes(32) };
+    const content = decryptBrowserBundle(config, initial.id, initial.bundle);
+    await f.prisma.browserSession.update({
+      where: { id: initial.id },
+      data: { bundle: encryptBrowserBundle(old, initial.id, content) },
+    });
+    config.previousKeys = { ...previous, retained: old.key };
+    try {
+      expect((await c.call("api/users/me")).status).toBe(200);
+      const updated = await c.row();
+      expect(updated.idleExpiresAt).toEqual(initial.idleExpiresAt);
+      expect(updated.bundle.startsWith(config.keyId + ".")).toBe(true);
+      expect(decryptBrowserBundle(config, updated.id, updated.bundle)).toEqual(
+        content,
+      );
+      expect((await c.call("api/users/me")).status).toBe(200);
+      expect((await c.row()).bundle).toBe(updated.bundle);
+    } finally {
+      config.previousKeys = previous;
+    }
   });
   it("serializes concurrent refresh and retries with one immutable server-held successor after a lost response", async () => {
     const c = client();

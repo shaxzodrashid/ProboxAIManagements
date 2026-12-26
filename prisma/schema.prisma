@@ -93,6 +93,7 @@ model ArticleProposalCandidate {
   @@unique([projectId, sequence])
   @@unique([projectId, submittedSequence])
   @@index([documentId, sequence])
+  @@index([resolutionReviewId, submittedSequence], map: "ArticleProposalCandidate_review_sequence_idx")
 }
 
 model ArticleResolutionReview {
@@ -1664,6 +1665,7 @@ model ProboxAiSession {
 
   @@unique([creatorId, creationRequestId])
   @@index([taskId, createdAt])
+  @@index([workspaceId, createdAt, id])
   @@index([status, createdAt])
   @@index([runLeaseExpiresAt])
   @@index([status, runLeaseExpiresAt, createdAt])
@@ -1717,6 +1719,7 @@ model SessionEvent {
 
   @@unique([sessionId, sequence])
   @@index([sessionId, type, sequence])
+  @@index([sessionId, turnId, sequence])
   @@index([sessionId, createdAt])
 }
 

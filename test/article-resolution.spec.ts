@@ -101,8 +101,8 @@ describe("reviewer resolution phase without publication decisions", () => {
       materialization,
       headSequence: 2,
       reviewers: [
-        { userId: reviewerId, choiceVersion: 0 },
-        { userId: otherId, choiceVersion: 0 },
+        { userId: reviewerId, choiceVersion: 0, ballots: [] },
+        { userId: otherId, choiceVersion: 0, ballots: [] },
       ],
       candidates: candidates.map((c) => ({
         ...c,
@@ -331,13 +331,33 @@ describe("reviewer resolution phase without publication decisions", () => {
     await expect(dispatch()).rejects.toMatchObject({ status: 409 });
   });
   it("uses selected-reviewer predicates and hides raw ordinals in discovery", async () => {
-    await service.list(actor(reviewerId), projectId);
-    expect(
-      tx.articleResolutionReview.findMany.mock.calls[0][0].where.reviewers,
-    ).toEqual({ some: { userId: reviewerId } });
-    expect(tx.articleResolutionReview.findMany.mock.calls[0][0].select).toEqual(
-      { id: true, documentId: true, phase: true, materialization: true },
-    );
+    tx.$queryRaw.mockResolvedValueOnce([]).mockResolvedValueOnce([
+      { id: reviewId, documentId, phase: "APPROVED", title: "Reviewed" },
+      { id: otherId, documentId, phase: "RESOLVING", title: 42 },
+    ]);
+    const result = await service.list(actor(reviewerId), projectId);
+    const [sql, ...params] = tx.$queryRaw.mock.calls[1];
+    expect(params).toEqual([projectId, 0, false, reviewerId]);
+    expect(sql.join("?")).toContain('v."reviewId" = r.id AND v."userId" = ?');
+    expect(result).toEqual({
+      items: [
+        {
+          id: reviewId,
+          documentId,
+          phase: "APPROVED",
+          title: "Reviewed",
+          finalVotingAvailable: false,
+        },
+        {
+          id: otherId,
+          documentId,
+          phase: "RESOLVING",
+          title: null,
+          finalVotingAvailable: false,
+        },
+      ],
+      nextAfter: null,
+    });
     tx.articleResolutionReview.findFirst.mockResolvedValue(null);
     await expect(
       service.read(actor(authorId), projectId, reviewId),
@@ -376,11 +396,7 @@ describe("reviewer resolution phase without publication decisions", () => {
   it("retains immutable own four-option ballots, waits for every reviewer and permits identical retries only", async () => {
     load();
     tx.articleResolutionBallot = {
-      create: jest.fn().mockImplementation(async ({ data }: any) => {
-        const v = bundle.reviewers.find((v: any) => v.userId === data.userId);
-        (v.ballots ??= []).push(data);
-        return data;
-      }),
+      create: jest.fn().mockImplementation(async ({ data }: any) => data),
     };
     tx.articleResolutionReview.update = jest
       .fn()
@@ -422,6 +438,7 @@ describe("reviewer resolution phase without publication decisions", () => {
     });
     expect(last!.materialization.conflicts).toHaveLength(1);
     expect(bundle.phase).toBe("DECIDED");
+    expect(tx.articleResolutionReview.findUniqueOrThrow).not.toHaveBeenCalled();
     await expect(
       service.vote(actor(ownerId), projectId, reviewId, 0, {
         option: "KEEP_BOTH",

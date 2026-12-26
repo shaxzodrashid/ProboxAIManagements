@@ -2,8 +2,7 @@ import { Injectable } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { AuthenticatedUser } from "../auth/auth.types";
 import { PrismaService } from "../prisma/prisma.service";
-import { lockWorkspace } from "../prisma/workspace-lock";
-import { assertCurrentManagement } from "../prisma/current-management";
+import { articleScope } from "./article-scope";
 import { readDependency } from "../prisma/read-dependency";
 import {
   databaseOperationError,
@@ -26,37 +25,23 @@ const missing = () =>
     "Published article scope unavailable",
     "articleCanonical",
   );
+const scope = articleScope(missing, "removePublication");
 @Injectable()
 export class ArticleCanonicalService {
   constructor(private readonly prisma: PrismaService) {}
-  private async scope(
+
+  // Remember only the PostgreSQL row versions that passed validation. A hit
+  // requires the exact same head and *all* its evidence under the workspace
+  // lock. Never retain article bodies, permissions, or responses here.
+  private readonly verified = new Map<
+    string,
+    { stamp: string; expires: number; order: string[] }
+  >();
+  private async publishedTree(
     tx: Prisma.TransactionClient,
-    actor: AuthenticatedUser,
     projectId: string,
+    selected?: string | null,
   ) {
-    if (actor.type !== undefined && actor.type !== "access") throw missing();
-    await lockWorkspace(tx, actor.workspaceId);
-    await assertCurrentManagement(
-      tx,
-      actor.workspaceId,
-      actor.id,
-      "projects.read",
-    );
-    const p = await tx.project.findFirst({
-      where: {
-        id: projectId,
-        workspaceId: actor.workspaceId,
-        OR: [
-          { creatorId: actor.id },
-          { members: { some: { userId: actor.id } } },
-        ],
-      },
-      select: { creatorId: true, archivedAt: true, status: true },
-    });
-    if (!p) throw missing();
-    return p;
-  }
-  private async publishedTree(tx: Prisma.TransactionClient, projectId: string) {
     const space = await tx.articlePublicationSpace.findUnique({
       where: { projectId },
     });
@@ -65,8 +50,86 @@ export class ArticleCanonicalService {
     const forest = space
       ? decodePublishedForest(space.forest)
       : emptyPublishedForest();
+    const revision = space?.revision ?? 0;
+    const ids = forest.readingOrder;
+    if (!ids.length) return { revision, forest, heads: [] };
+
+    if (selected === null)
+      return {
+        revision,
+        forest,
+        heads: await this.validateHeads(tx, projectId, ids),
+      };
+
+    // The row identity (inserting transaction and physical tuple) changes
+    // even on an evidence edit that leaves the forest revision unchanged.
+    // Keep this list in sync with validateLoadedVersion and resolutionInclude.
+    const prior = this.verified.get(projectId);
+    const reuse = prior && prior.expires > performance.now();
+    const detail = reuse ? (selected ?? null) : null;
+    const rows = await tx.$queryRaw<
+      {
+        id: string;
+        versionId: string;
+        number: number;
+        title: string | null;
+        text: string | null;
+        stamp: string;
+      }[]
+    >`
+      SELECT d.id, v.id AS "versionId", v.number,
+        CASE WHEN ${!!reuse && selected === undefined} OR d.id = ${detail}
+          THEN v.comparison #>> '{after,article,title}' END AS title,
+        CASE WHEN d.id = ${detail} THEN v.comparison #>> '{after,article,text}' END AS text,
+        jsonb_build_array(d.id, v.id, v.xmin, v.ctid, l.xmin, l.ctid, r.xmin, r.ctid,
+          (SELECT jsonb_agg(jsonb_build_array(c.xmin,c.ctid,x.xmin,x.ctid) ORDER BY c.id)
+           FROM "ArticleProposalCandidate" c
+           JOIN "ArticleProposalContribution" x ON x.id = c."contributionId"
+           WHERE c."resolutionReviewId" = r.id),
+          (SELECT jsonb_agg(jsonb_build_array(w.xmin,w.ctid,a.xmin,a.ctid,b.xmin,b.ctid)
+                            ORDER BY w."userId", b.round)
+           FROM "ArticleResolutionReviewer" w
+           LEFT JOIN "ArticleResolutionApproval" a USING ("reviewId","userId")
+           LEFT JOIN "ArticleResolutionBallot" b USING ("reviewId","userId")
+           WHERE w."reviewId" = r.id)
+        )::text AS stamp
+      FROM "ArticleDocument" d
+      JOIN "ArticlePublishedVersion" v ON v.id = d."headVersionId" AND v."documentId" = d.id
+      LEFT JOIN "ArticleReview" l ON l.id = v."reviewId"
+      LEFT JOIN "ArticleResolutionReview" r ON r.id = v."resolutionReviewId"
+      WHERE d."projectId" = ${projectId} AND d.id = ANY(${ids}::text[])`;
+    const stamp = JSON.stringify(rows.map((row) => row.stamp).sort());
+    if (reuse && rows.length === ids.length && prior.stamp === stamp) {
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      const heads = prior.order.flatMap((id) => {
+        if (selected !== undefined && selected !== id) return [];
+        const { versionId, number, title, text } = byId.get(id)!;
+        if (title === null) throw resolutionUnavailable();
+        return [{ id, versionId, number, article: { id, title, text } }];
+      });
+      return { revision, forest, heads };
+    }
+
+    const heads = await this.validateHeads(tx, projectId, ids);
+    if (rows.length === ids.length && stamp.length <= 32768) {
+      if (this.verified.size >= 64)
+        this.verified.delete(this.verified.keys().next().value!);
+      this.verified.set(projectId, {
+        stamp,
+        order: heads.map((head) => head.id),
+        expires: performance.now() + 60_000,
+      });
+    }
+    return { revision, forest, heads };
+  }
+
+  private async validateHeads(
+    tx: Prisma.TransactionClient,
+    projectId: string,
+    ids: string[],
+  ) {
     const documents = await tx.articleDocument.findMany({
-      where: { projectId, id: { in: forest.readingOrder } },
+      where: { projectId, id: { in: ids } },
       select: {
         id: true,
         head: {
@@ -84,9 +147,8 @@ export class ArticleCanonicalService {
         },
       },
     });
-    if (documents.length !== forest.readingOrder.length)
-      throw resolutionUnavailable();
-    const heads = documents.map((d) => {
+    if (documents.length !== ids.length) throw resolutionUnavailable();
+    return documents.map((d) => {
       if (!d.head || d.head.documentId !== d.id) throw resolutionUnavailable();
       const comparison = validateLoadedVersion(d.head, projectId, d.head);
       return {
@@ -96,12 +158,11 @@ export class ArticleCanonicalService {
         article: comparison.after.article!,
       };
     });
-    return { revision: space?.revision ?? 0, forest, heads };
   }
   tree(actor: AuthenticatedUser, projectId: string) {
     return readDependency("readPublishedArticleTree", () =>
       this.prisma.$transaction(async (tx) => {
-        await this.scope(tx, actor, projectId);
+        await scope(tx, actor, projectId);
         const { revision, forest, heads } = await this.publishedTree(
           tx,
           projectId,
@@ -120,15 +181,17 @@ export class ArticleCanonicalService {
   read(actor: AuthenticatedUser, projectId: string, id: string) {
     return readDependency("readCanonicalArticle", () =>
       this.prisma.$transaction(async (tx) => {
-        await this.scope(tx, actor, projectId);
+        await scope(tx, actor, projectId);
         const { revision, forest, heads } = await this.publishedTree(
             tx,
             projectId,
+            id.toLowerCase(),
           ),
           index = forest.readingOrder.indexOf(id.toLowerCase());
         if (index < 0) throw missing();
         const document = heads.find((d) => d.id === id.toLowerCase());
         if (!document) throw missing();
+        if (document.article.text === null) throw resolutionUnavailable();
         return {
           documentId: document.id,
           versionId: document.versionId,
@@ -149,24 +212,11 @@ export class ArticleCanonicalService {
   ) {
     try {
       return await this.prisma.$transaction(async (tx) => {
-        const project = await this.scope(tx, actor, projectId);
-        if (project.creatorId !== actor.id) throw missing();
-        await assertCurrentManagement(
-          tx,
-          actor.workspaceId,
-          actor.id,
-          "articles.edit",
-        );
-        if (project.archivedAt || project.status === "DELETING")
-          throw operationError(
-            409,
-            "ARTICLE_PROJECT_INACTIVE",
-            "Project lifecycle blocks article changes",
-            "removePublication",
-          );
+        await scope(tx, actor, projectId, "removePublication");
         const { revision, forest, heads } = await this.publishedTree(
           tx,
           projectId,
+          null,
         );
         if (revision !== expectedRevision || revision >= 2147483646)
           throw operationError(

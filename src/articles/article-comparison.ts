@@ -86,11 +86,7 @@ export function decodePublishedForest(value: unknown): PublishedForest {
       )
     )
       throw fail();
-    validateForest({
-      format: 1,
-      articles: f.articles.map((a) => ({ ...a, title: "_", text: "" })),
-      readingOrder: f.readingOrder,
-    });
+    validateForest(f);
     return {
       format: 1,
       articles: f.articles.map((a) => ({ id: a.id, parentId: a.parentId })),

@@ -129,8 +129,8 @@ export class BrowserSessionService {
   private async locked(tx: Prisma.TransactionClient, raw: string | undefined) {
     if (!raw) throw new UnauthorizedException("Browser session required");
     const id = browserDigest(raw);
-    await tx.$queryRaw`SELECT "id" FROM "BrowserSession" WHERE "id" = ${id} FOR UPDATE`;
-    const row = await tx.browserSession.findUnique({ where: { id } });
+    const [row] = await tx.$queryRaw<BrowserSession[]>`
+      SELECT * FROM "BrowserSession" WHERE id = ${id} FOR UPDATE`;
     if (
       !row ||
       row.revokedAt ||
@@ -184,7 +184,19 @@ export class BrowserSessionService {
     const refresh = row.refreshId
       ? await tx.sessionToken.findUnique({
           where: { id: row.refreshId },
-          include: { user: true },
+          include: {
+            user: {
+              select: {
+                id: true,
+                workspaceId: true,
+                status: true,
+                username: true,
+                passwordHash: true,
+                verifiedAt: true,
+                telegramChatId: true,
+              },
+            },
+          },
         })
       : null;
     if (
@@ -403,17 +415,18 @@ export class BrowserSessionService {
 
   /** PostgreSQL row lock serializes refresh with every browser logout across replicas. */
   async authorize(req: Request, touch: boolean, res?: Response) {
-    this.assertOrigin(req, !["GET", "HEAD"].includes(req.method));
+    const unsafe = !["GET", "HEAD"].includes(req.method);
+    this.assertOrigin(req, unsafe);
     const raw = this.cookie(req);
     const result = await this.transaction(async (tx) => {
-      const row = await this.locked(tx, this.cookie(req)),
+      const row = await this.locked(tx, raw),
         bundle = this.unpack(row);
-      if (!["GET", "HEAD"].includes(req.method)) this.csrf(req, row);
+      if (unsafe) this.csrf(req, row);
       const refresh = await this.current(tx, row, bundle);
-      if (
+      const renew =
         !bundle.accessExpiresAt ||
-        bundle.accessExpiresAt <= Date.now() + 60_000
-      ) {
+        bundle.accessExpiresAt <= Date.now() + 60_000;
+      if (renew) {
         if (refresh.managed) {
           const credential = await tx.refreshCredential.findUnique({
             where: { tokenHash: browserDigest(bundle.refreshToken!) },
@@ -464,13 +477,16 @@ export class BrowserSessionService {
           where: { id: refresh.id },
           data: { expiresAt: idleExpiresAt },
         });
-      await tx.browserSession.update({
-        where: { id: row.id },
-        data: {
-          bundle: encryptBrowserBundle(this.config, row.id, bundle),
-          idleExpiresAt,
-        },
-      });
+      // A read or SSE check still verifies both locked rows. Only persist
+      // changed credentials, activity, or migration from a retained key.
+      if (touch || renew || !row.bundle.startsWith(this.config.keyId + "."))
+        await tx.browserSession.update({
+          where: { id: row.id },
+          data: {
+            bundle: encryptBrowserBundle(this.config, row.id, bundle),
+            idleExpiresAt,
+          },
+        });
       return {
         browserId: row.id,
         actor: { id: refresh.user.id, workspaceId: refresh.user.workspaceId },
@@ -820,8 +836,8 @@ export class BrowserSessionService {
     if (raw)
       await this.transaction(async (tx) => {
         const id = browserDigest(raw);
-        await tx.$queryRaw`SELECT "id" FROM "BrowserSession" WHERE "id" = ${id} FOR UPDATE`;
-        const row = await tx.browserSession.findUnique({ where: { id } });
+        const [row] = await tx.$queryRaw<BrowserSession[]>`
+          SELECT * FROM "BrowserSession" WHERE id = ${id} FOR UPDATE`;
         if (row && !row.revokedAt) {
           this.csrf(req, row);
           await tx.browserSession.update({

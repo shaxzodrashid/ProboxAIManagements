@@ -1,6 +1,6 @@
 import { ProboxAiSession, ProboxAiTurn } from "@prisma/client";
 import { pluginProfileMismatch } from "../plugins/plugin-types";
-import { historyText } from "./session-history";
+import { historyRedactor } from "./session-history";
 import { attachmentNames } from "./session-attachments";
 import { availableSandboxModes, PERMISSION_MODES } from "./session-permissions";
 
@@ -45,15 +45,18 @@ export function sessionResponse(s: ProboxAiSession, viewerId: string) {
     updatedAt: s.updatedAt,
   };
 }
-export function turnResponse(t: ProboxAiTurn) {
-  const files = attachmentNames(t.attachmentPaths ?? []).map(historyText);
+export function turnResponse(
+  t: Omit<ProboxAiTurn, "usageProvenance">,
+  redact = historyRedactor(),
+) {
+  const files = attachmentNames(t.attachmentPaths ?? []).map(redact);
   if (t.encryptedPrompt?.startsWith("v2.")) files.push("PSD layer annotation");
   return {
     id: t.id,
     sessionId: t.sessionId,
     requestId: t.requestId,
     codexTurnId: t.codexTurnId,
-    prompt: historyText(t.prompt),
+    prompt: redact(t.prompt),
     ...(files.length ? { attachmentNames: files } : {}),
     status: t.status,
     inputTokens: t.inputTokens,

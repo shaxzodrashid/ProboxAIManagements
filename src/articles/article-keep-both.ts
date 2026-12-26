@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   ArticleComparison,
   decodeArticleComparison,
@@ -167,7 +168,7 @@ export function keepBothComparison(
   documentId: string,
 ): ArticleComparison {
   const before = a.before;
-  if (JSON.stringify(before) !== JSON.stringify(b.before))
+  if (!isDeepStrictEqual(before, b.before))
     throw new Error("INCOMPATIBLE_BASE");
   const left = a.after.article!,
     right = b.after.article!;

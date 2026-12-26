@@ -449,6 +449,15 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       required: expect.arrayContaining(["requestId", "text"]),
       properties: { replyToId: { format: "uuid" } },
     });
+    const messages = {
+      type: "array",
+      items: {
+        properties: {
+          workId: { type: "string", format: "uuid", nullable: true },
+        },
+        required: expect.not.arrayContaining(["workId"]),
+      },
+    };
     expect(
       spec.paths["/projects/{projectId}/employee"]?.get?.responses["200"],
     ).toMatchObject({
@@ -458,7 +467,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
             oneOf: [
               {
                 properties: {
-                  messages: { type: "array" },
+                  messages,
                   runs: { type: "array" },
                 },
               },
@@ -466,6 +475,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
                 properties: {
                   base: { type: "string" },
                   cursor: { type: "string" },
+                  messages,
                 },
               },
               { properties: { unchanged: { type: "boolean" } } },
@@ -1929,6 +1939,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       const findReply = (i: number) =>
         snapshot.messages.find((m: any) => m.id === replies[i]!.id);
       expect(findReply(0)).toMatchObject({
+        workId: results[0]!.id,
         text: "Report 0",
         sources: [{ id: original.id }],
       });
@@ -1937,6 +1948,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         sources: [{ id: original.id }],
       });
       expect(findReply(10)).toMatchObject({
+        workId: null,
         text: "Source unavailable",
         sources: [],
       });
@@ -1969,6 +1981,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       expect(
         redacted.messages.find((m: { id: string }) => m.id === replies[9]!.id),
       ).toMatchObject({
+        workId: null,
         text: "Source unavailable",
         sources: [],
       });
@@ -2455,8 +2468,25 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         });
     await answer({ option: 3 }).expect(400);
     await answer({ option: 1, answer: "mixed" }).expect(400);
+    const pending = await inbox();
     await answer({ option: 2 }).expect(201);
     await answer({ option: 1 }).expect(409);
+    const answered = (
+      await api()
+        .get(root + "/messages/" + accepted.messageId)
+        .query({ after: pending.cursor })
+        .expect(200)
+    ).body;
+    expect(answered.base).toBe(pending.cursor);
+    const reply = answered.messages.find(
+      (m: any) => m.role === "decision" && m.replyToId === accepted.messageId,
+    );
+    expect(reply).toMatchObject({
+      workId: q.id,
+      text: "Analysts",
+      sources: [],
+    });
+    expect(reply).not.toHaveProperty("requestKey");
     plan = {
       steps: [
         {
@@ -2484,7 +2514,13 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     });
     const done = await getRun();
     expect(done.status).toBe("completed");
-    const receipt = (await inbox()).messages.find(
+    const messages = (await inbox()).messages;
+    expect(messages.find((m: any) => m.id === reply.id)).toMatchObject({
+      workId: q.id,
+      text: "Analysts",
+      replyToId: accepted.messageId,
+    });
+    const receipt = messages.find(
       (m: any) =>
         m.role === "employee" &&
         m.attachments.some((f: any) => f.name === "report.md"),
@@ -2494,10 +2530,13 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       "Verified fixture output for Report verified totals",
     );
     expect(
-      (await inbox()).messages.find(
+      messages.find(
         (m: any) => m.replyToId === accepted.messageId && m.kind === "question",
-      ).text,
-    ).toContain("Who will read it?");
+      ),
+    ).toMatchObject({
+      workId: q.id,
+      text: expect.stringContaining("Who will read it?"),
+    });
     await brief("Explain the attached report", {
       mode: "chat",
       replyToId: receipt.id,
@@ -2514,9 +2553,16 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     await api().get(files[0].href).expect(404);
     await api().get(output.href).expect(404);
     expect((await getRun()).status).toBe("stale");
-    expect(
-      (await inbox()).messages.find((m: any) => m.id === receipt.id),
-    ).toMatchObject({ text: "Source unavailable", attachments: [] });
+    const redacted = (await inbox()).messages;
+    expect(redacted.find((m: any) => m.id === reply.id)).toMatchObject({
+      workId: null,
+      text: "Analysts",
+      replyToId: accepted.messageId,
+    });
+    expect(redacted.find((m: any) => m.id === receipt.id)).toMatchObject({
+      text: "Source unavailable",
+      attachments: [],
+    });
     plan = undefined;
   });
   it("handles files without captions, rejects invalid uploads and never delivers a result revoked during generation", async () => {
@@ -3200,6 +3246,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       );
       expect(emptyReceipt).toMatchObject({
         kind: "source_unavailable",
+        workId: null,
         sources: [],
       });
       await brief("What did you check here?", {
@@ -3366,6 +3413,23 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     expect(list).toHaveLength(2);
     const a = list.find((m) => m.text.startsWith("Which language?"))!,
       b = list.find((m) => m.id !== a.id)!;
+    const thread = root + "/messages/" + job.messageId;
+    const pending = (await api().get(thread).expect(200)).body;
+    expect(a.resultWorkId).not.toBe(b.resultWorkId);
+    for (const question of [a, b]) {
+      expect(
+        pending.messages.find((m: any) => m.id === question.id),
+      ).toMatchObject({
+        runId: job.runId,
+        workId: question.resultWorkId,
+        replyToId: job.messageId,
+        kind: "question",
+        text: question.text,
+      });
+    }
+    expect(
+      pending.messages.find((m: any) => m.id === job.messageId).workId,
+    ).toBeNull();
     const before = captures.length;
     await api()
       .post(root + "/messages")
@@ -3374,6 +3438,22 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     const dto = { replyToId: a.id, requestId: uuid() };
     const first = await brief("2", dto);
     expect(await brief("2", dto)).toEqual(first);
+    const answered = (
+      await api().get(thread).query({ after: pending.cursor }).expect(200)
+    ).body;
+    expect(answered.base).toBe(pending.cursor);
+    expect(answered.messages.find((m: any) => m.id === a.id)).toMatchObject({
+      workId: a.resultWorkId,
+      text: a.text,
+    });
+    expect(
+      answered.messages.find((m: any) => m.id === first.messageId),
+    ).toMatchObject({
+      role: "decision",
+      workId: null,
+      replyToId: a.id,
+      text: "Uzbek",
+    });
     await api()
       .post(root + "/messages")
       .send({ requestId: uuid(), text: "1", replyToId: a.id })

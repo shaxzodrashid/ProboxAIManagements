@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.16.0",
+      "gitRef": "refs/tags/v0.16.0",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.15.0",
       "gitRef": "refs/tags/v0.15.0",
       "channel": "production",
@@ -409,6 +415,13 @@
     }
   ],
   "features": [
+    {
+      "id": "employee-message-work-links",
+      "title": "Link employee messages and explicit answers to the exact readable work step",
+      "since": "0.16.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
     {
       "id": "article-draft-groups",
       "title": "Spaces draft grouping, deletion and article text up to 10,000,000 UTF-16 units",

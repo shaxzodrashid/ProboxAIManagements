@@ -96,8 +96,10 @@ export function resolutionMaterialization(r: ResolutionBundle) {
   }
   return computed;
 }
-export function resolutionDecision(r: ResolutionBundle) {
-  const materialization = resolutionMaterialization(r);
+export function resolutionDecision(
+  r: ResolutionBundle,
+  materialization = resolutionMaterialization(r),
+) {
   const conflictBallots = r.reviewers.flatMap((v) =>
     (v.ballots ?? []).map((b) => ({
       userId: v.userId,

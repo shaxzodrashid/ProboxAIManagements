@@ -14,19 +14,25 @@ export async function validatePublishedVersion(
   tx: Prisma.TransactionClient,
   v: ArticlePublishedVersion,
   projectId: string,
+  invalidLegacy = resolutionUnavailable,
 ) {
-  return validateLoadedVersion(v, projectId, {
-    review: v.reviewId
-      ? await tx.articleReview.findUnique({ where: { id: v.reviewId } })
-      : null,
-    resolutionReview:
-      v.resolutionReviewId && !v.reviewId
-        ? await tx.articleResolutionReview.findUnique({
-            where: { id: v.resolutionReviewId },
-            include: resolutionInclude,
-          })
+  return validateLoadedVersion(
+    v,
+    projectId,
+    {
+      review: v.reviewId
+        ? await tx.articleReview.findUnique({ where: { id: v.reviewId } })
         : null,
-  });
+      resolutionReview:
+        v.resolutionReviewId && !v.reviewId
+          ? await tx.articleResolutionReview.findUnique({
+              where: { id: v.resolutionReviewId },
+              include: resolutionInclude,
+            })
+          : null,
+    },
+    invalidLegacy,
+  );
 }
 
 // Tree reads load the same evidence in batches. Both paths verify the exact
@@ -41,10 +47,12 @@ export function validateLoadedVersion(
     > | null;
     resolutionReview: ResolutionBundle | null;
   },
+  invalidLegacy = resolutionUnavailable,
 ) {
   if (v.number < 1) throw resolutionUnavailable();
   const comparison = decodeArticleComparison(v.comparison, v.documentId);
-  if (v.reviewId && !v.resolutionReviewId) {
+  if (v.reviewId) {
+    if (v.resolutionReviewId) throw invalidLegacy();
     decodeArticleVersionProvenance(v.provenance, v.reviewId);
     const review = evidence.review;
     const snapshot = review?.snapshot as
@@ -58,10 +66,10 @@ export function validateLoadedVersion(
       snapshot.title !== comparison.after.article!.title ||
       snapshot.text !== comparison.after.article!.text
     )
-      throw resolutionUnavailable();
+      throw invalidLegacy();
     return comparison;
   }
-  if (v.reviewId || !v.resolutionReviewId) throw resolutionUnavailable();
+  if (!v.resolutionReviewId) throw resolutionUnavailable();
   const review = evidence.resolutionReview;
   if (
     !review ||

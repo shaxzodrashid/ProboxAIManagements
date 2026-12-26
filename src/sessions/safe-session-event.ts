@@ -4,22 +4,6 @@ import { archiveHash, historyJson } from "./session-history";
 import { isImageEditorFailure } from "./image-editor-readiness";
 import { storedRunnerFailure } from "./runner-failure";
 import { MAX_SESSION_MINUTES } from "./session-run-limits";
-export const publicSessionEventSelect = {
-  projectionVersion: true,
-  id: true,
-  sessionId: true,
-  turnId: true,
-  sequence: true,
-  type: true,
-  itemType: true,
-  rawPayload: true,
-  payloadHash: true,
-  previousHash: true,
-  createdAt: true,
-  archivePayload: true,
-  archiveHash: true,
-  archivePolicyVersion: true,
-} satisfies Prisma.SessionEventSelect;
 import { RunnerEvent } from "./proboxai-runner.service";
 import { commandDisclosure } from "./command-disclosure";
 
@@ -34,6 +18,7 @@ const toolTypes = new Set([
   "collab_tool_call",
   "web_search",
 ]);
+const itemEvents = new Set(["item.started", "item.updated", "item.completed"]);
 const statuses = new Set(["in_progress", "completed", "failed", "declined"]);
 function boundedText(value: string) {
   let redacted = value;
@@ -43,20 +28,33 @@ function boundedText(value: string) {
       secret &&
       secret.length >= 8
     )
-      redacted = redacted.split(secret).join("[REDACTED]");
+      redacted = redacted.replaceAll(secret, "[REDACTED]");
   }
   return { text: redacted.slice(0, 16384), truncated: redacted.length > 16384 };
+}
+function itemId(id: unknown) {
+  return typeof id === "string" &&
+    /^[a-zA-Z0-9_-]{1,128}$/.test(id) &&
+    boundedText(id).text === id
+    ? id
+    : null;
+}
+function toolItem(type: string, item: Record<string, unknown>) {
+  const status = String(item.status);
+  return {
+    id: itemId(item.id),
+    type: String(item.type),
+    status: statuses.has(status)
+      ? status
+      : type === "item.completed"
+        ? "completed"
+        : "in_progress",
+  };
 }
 /** Content projection, not an exhaustive secret detector. Raw tool details and reasoning are excluded. */
 export function metadataRunnerEvent(event: RunnerEvent) {
   const item = record(event.payload.item);
-  if (["item.started", "item.updated", "item.completed"].includes(event.type)) {
-    const candidate =
-      typeof item.id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(item.id)
-        ? item.id
-        : null;
-    const id =
-      candidate && boundedText(candidate).text === candidate ? candidate : null;
+  if (itemEvents.has(event.type)) {
     // codex exec 0.162.1 emits assistant text only as completed, full items.
     // Do not treat a future/alternate provider's partial event as a known snapshot.
     if (
@@ -69,7 +67,11 @@ export function metadataRunnerEvent(event: RunnerEvent) {
         type: event.type,
         payload: {
           projectionVersion: 2,
-          item: { id, type: "agent_message", text: projected.text },
+          item: {
+            id: itemId(item.id),
+            type: "agent_message",
+            text: projected.text,
+          },
           truncated: projected.truncated,
         },
       };
@@ -79,15 +81,7 @@ export function metadataRunnerEvent(event: RunnerEvent) {
         type: event.type,
         payload: {
           projectionVersion: item.type === "command_execution" ? 3 : 1,
-          item: {
-            id,
-            type: String(item.type),
-            status: statuses.has(String(item.status))
-              ? String(item.status)
-              : event.type === "item.completed"
-                ? "completed"
-                : "in_progress",
-          },
+          item: toolItem(event.type, item),
           omitted: true,
           omissionReason: "TOOL_DETAILS_EXCLUDED",
           ...(item.type === "command_execution"
@@ -192,7 +186,6 @@ export function safeRunnerEvent(event: RunnerEvent) {
       type: event.type,
       payload: historyJson({ ...event.payload, projectionVersion: 1 }),
     };
-  const base = metadataRunnerEvent(event);
   const agent =
     typeof item.agentId === "string"
       ? {
@@ -203,27 +196,14 @@ export function safeRunnerEvent(event: RunnerEvent) {
       : {};
 
   if (
-    ["item.started", "item.updated", "item.completed"].includes(event.type) &&
+    itemEvents.has(event.type) &&
     (toolTypes.has(String(item.type)) || item.type === "image_view")
   ) {
     return {
       type: event.type,
       payload: {
         projectionVersion: 4,
-        item: {
-          id:
-            typeof item.id === "string" &&
-            /^[a-zA-Z0-9_-]{1,128}$/.test(item.id) &&
-            boundedText(item.id).text === item.id
-              ? item.id
-              : null,
-          type: String(item.type),
-          status: statuses.has(String(item.status))
-            ? String(item.status)
-            : event.type === "item.completed"
-              ? "completed"
-              : "in_progress",
-        },
+        item: toolItem(event.type, item),
         toolDetails: toolDisclosure(item),
         ...agent,
       },
@@ -233,9 +213,8 @@ export function safeRunnerEvent(event: RunnerEvent) {
     item.type === "agent_message" &&
     typeof item.text === "string" &&
     event.payload.snapshot === true &&
-    ["item.started", "item.updated", "item.completed"].includes(event.type)
+    itemEvents.has(event.type)
   ) {
-    const projected = boundedText(item.text);
     const completed = metadataRunnerEvent({ ...event, type: "item.completed" });
     return {
       type: event.type,
@@ -243,12 +222,40 @@ export function safeRunnerEvent(event: RunnerEvent) {
         ...record(completed.payload),
         projectionVersion: 4,
         snapshot: true,
-        truncated: projected.truncated,
       },
     };
   }
-  return base;
+  return metadataRunnerEvent(event);
 }
+// V4 already contains the bounded display data. Only old, verifiable tool
+// frames can be upgraded by eventResponse. Keep unrelated archives in Postgres.
+export async function loadLegacyTools(
+  tx: Prisma.TransactionClient,
+  sessionId: string,
+  events: SessionEvent[],
+) {
+  const candidates = events.filter(
+    (e) =>
+      // archiveRunnerEvent never reports "runner.omitted". Its retained
+      // source (e.g. workspace.diff) cannot pass the exact type check below.
+      e.type !== "runner.omitted" &&
+      e.projectionVersion !== 4 &&
+      e.archivePolicyVersion === 1 &&
+      e.archiveHash,
+  );
+  if (!candidates.length) return;
+  const rows = await tx.$queryRaw<
+    Pick<SessionEvent, "id" | "archivePayload">[]
+  >`
+    SELECT id, "archivePayload" FROM "SessionEvent"
+    WHERE "sessionId" = ${sessionId} AND id IN (${Prisma.join(candidates.map((e) => e.id))})
+      AND ("archivePayload" #>> '{data,item,type}' IN (${Prisma.join([...toolTypes])})
+           OR jsonb_typeof("archivePayload" #> '{data,item,type}') = 'array')`;
+  const archives = new Map(rows.map((row) => [row.id, row.archivePayload]));
+  for (const event of candidates)
+    event.archivePayload = archives.get(event.id) ?? null;
+}
+
 export function eventResponse(
   e: Omit<
     SessionEvent,
@@ -293,22 +300,24 @@ export function eventResponse(
   const historicalItem = record(record(e.rawPayload).item);
   const historicalText =
     e.projectionVersion !== 2 &&
-    ["item.started", "item.updated", "item.completed"].includes(e.type) &&
+    itemEvents.has(e.type) &&
     historicalItem.type === "agent_message" &&
     typeof historicalItem.text === "string";
   const frame = { type: e.type, payload: record(e.rawPayload), rawLine: "" };
+  const details = e.projectionVersion === 4 && record(e.rawPayload).toolDetails;
   const projected =
     legacy ||
     e.projectionVersion === 3 ||
-    toolTypes.has(String(historicalItem.type))
+    (!(details && itemEvents.has(e.type)) &&
+      toolTypes.has(String(historicalItem.type)))
       ? metadataRunnerEvent(frame)
       : e.type === "runner.error"
         ? safeRunnerEvent(frame)
         : { type: e.type, payload: e.rawPayload };
   const item = record(record(projected.payload).item);
   let data = record(projected.payload);
-  if (e.projectionVersion === 4 && record(e.rawPayload).toolDetails) {
-    const d = record(record(e.rawPayload).toolDetails);
+  if (details) {
+    const d = record(details);
     const previews = Array.isArray(d.images)
       ? d.images.map((v) => {
           const p = record(v),
@@ -344,7 +353,7 @@ export function eventResponse(
     if (d.truncated === true) record(data.toolDetails).truncated = true;
   } else if (
     historicalItem.type === "command_execution" &&
-    ["item.started", "item.updated", "item.completed"].includes(e.type)
+    itemEvents.has(e.type)
   ) {
     // Rebuild the public envelope on every read. Historical raw commands never
     // acquire new disclosure rights; v3 can only retain its stored safe subset.

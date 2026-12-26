@@ -425,6 +425,35 @@ if (url) requireFixtureDatabase(url);
       }
       return result;
     };
+    it("revalidates changed legacy evidence even at the same published revision", async () => {
+      const { review } = await seedPublishedBase();
+      const first = await (await canonical()).json();
+      expect(await (await canonical()).json()).toEqual(first);
+      await f.prisma.articleReview.update({
+        where: { id: review.id },
+        data: {
+          snapshot: { ...review.article, text: "changed after publication" },
+        },
+      });
+      expect((await canonical()).status).toBe(409);
+      expect((await call("/article-tree", voters[5]!)).status).toBe(409);
+    });
+    it("detects a removed approval after a verified tree read", async () => {
+      const review = await reviewStage();
+      await approveAll(review.id);
+      const first = await (await call("/article-tree", voters[5]!)).json();
+      expect(first.documents).toHaveLength(1);
+      expect(await (await call("/article-tree", voters[5]!)).json()).toEqual(
+        first,
+      );
+      expect((await (await canonical()).json()).article).toEqual(
+        review.materialization.comparison.after.article,
+      );
+      await f.prisma.articleResolutionApproval.deleteMany({
+        where: { reviewId: review.id, userId: voters[0]! },
+      });
+      expect((await canonical()).status).toBe(409);
+    });
     const threeAuthors = async () => {
       const published = await seedPublishedBase(),
         people = [author, voters[3]!, voters[4]!],

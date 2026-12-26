@@ -4,20 +4,22 @@ import {
   HttpException,
   ServiceUnavailableException,
 } from "@nestjs/common";
-import { Prisma } from "@prisma/client";
+import { Prisma, ProboxAiSession } from "@prisma/client";
 import { createHash } from "node:crypto";
 import { AuthenticatedUser } from "../auth/auth.types";
 import { PrismaService } from "../prisma/prisma.service";
 import { SessionListQueryDto } from "./session-list.dto";
 
-const select = {
-  id: true,
-  taskId: true,
-  status: true,
-  stopConfirmation: true,
-  createdAt: true,
-  updatedAt: true,
-} as const;
+type Summary = Pick<
+  ProboxAiSession,
+  "id" | "taskId" | "status" | "stopConfirmation" | "createdAt" | "updatedAt"
+>;
+const knownStops = new Set([
+  "NOT_OBSERVED",
+  "NOT_STARTED",
+  "STOP_UNCONFIRMED",
+  "LOCAL_EXIT_OBSERVED",
+]);
 type Cursor = {
   version: 1;
   scope: string;
@@ -83,149 +85,75 @@ export async function listSessions(
   try {
     return await prisma.$transaction(
       async (tx) => {
-        const current = await tx.user.findFirst({
-          where: {
-            id: actor.id,
-            workspaceId: actor.workspaceId,
-            status: "OPEN",
-          },
-          select: {
-            roleAssignments: {
-              select: {
-                role: {
-                  select: { permissions: { select: { permissionKey: true } } },
-                },
-              },
-            },
-          },
-        });
-        if (
-          !current ||
-          !current.roleAssignments.some((a) =>
-            a.role.permissions.some((p) => p.permissionKey === "sessions.read"),
-          )
-        )
+        const { id, workspaceId } = actor;
+        // Read grants and the cutoff in one snapshot, without loading every role.
+        const [access] = await tx.$queryRaw<{ now: Date; grants: string[] }[]>`
+          SELECT CURRENT_TIMESTAMP AS now, array_agg(DISTINCT p."permissionKey") AS grants
+          FROM "User" u
+          JOIN "UserRoleAssignment" a ON a."userId" = u.id AND a."workspaceId" = u."workspaceId"
+          JOIN "RolePermission" p ON p."roleId" = a."roleId"
+          WHERE u.id = ${id} AND u."workspaceId" = ${workspaceId} AND u.status = 'OPEN'
+            AND p."permissionKey" IN ('sessions.read','projects.files.read','projects.files.write','projects.manage-all')
+          GROUP BY u.id`;
+        if (!access?.grants.includes("sessions.read"))
           throw new ForbiddenException(
             "Session list access is no longer available",
           );
-        const [clock] = await tx.$queryRaw<
-          Array<{ now: Date }>
-        >`SELECT CURRENT_TIMESTAMP AS now`;
-        const asOf = cursor?.asOf ?? clock!.now.toISOString();
-        if (new Date(asOf) > clock!.now)
+        const { now, grants } = access;
+        const asOf = cursor?.asOf ?? now.toISOString();
+        if (new Date(asOf) > now)
           throw new BadRequestException("Invalid session list cursor");
-        const grants = new Set(
-          current.roleAssignments.flatMap((r) =>
-            r.role.permissions.map((p) => p.permissionKey),
-          ),
-        );
-        // Keep task-board and manager selection below. The managed-only predicate prevents
-        // unfiltered history from exposing retained work after a project access change.
-        const managedVisibility: Prisma.ProboxAiSessionWhereInput =
-          grants.has("projects.files.read") &&
-          grants.has("projects.files.write")
-            ? {
-                OR: [
-                  { managedWorkspaceId: null },
-                  {
-                    creatorId: actor.id,
-                    libraryBinding: {
-                      job: {
-                        project: {
-                          workspaceId: actor.workspaceId,
-                          status: "READY",
-                          archivedAt: null,
-                          department: { status: "ACTIVE" },
-                          ...(grants.has("projects.manage-all")
-                            ? {}
-                            : { members: { some: { userId: actor.id } } }),
-                        },
-                      },
-                    },
-                  },
-                ],
-              }
-            : { managedWorkspaceId: null };
-        const where: Prisma.ProboxAiSessionWhereInput = {
-          AND: [managedVisibility],
-          workspaceId: actor.workspaceId,
-          task: {
-            workspaceId: actor.workspaceId,
-            managerId: actor.id,
-            ...(projectId
-              ? {
-                  boardEntry: {
-                    is: {
-                      status: {
-                        board: {
-                          projectId,
-                          project: {
-                            workspaceId: actor.workspaceId,
-                            members: { some: { userId: actor.id } },
-                          },
-                        },
-                      },
-                    },
-                  },
-                }
-              : {}),
-          },
-          ...(query.taskId ? { taskId: query.taskId } : {}),
-          ...(query.statuses ? { status: { in: query.statuses } } : {}),
-          createdAt: { lte: new Date(asOf) },
-          ...(cursor
-            ? {
-                OR: [
-                  { createdAt: { lt: new Date(cursor.after.createdAt) } },
-                  {
-                    createdAt: new Date(cursor.after.createdAt),
-                    id: { lt: cursor.after.id },
-                  },
-                ],
-              }
-            : {}),
-        };
-        const rows = await tx.proboxAiSession.findMany({
-          where,
-          select,
-          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-          take: limit + 1,
-        });
-        const page = rows.slice(0, limit);
-        // Only explicit project queries have already established the human-task
-        // membership authority needed for task display. Hydrate one page in one
-        // batch inside this same snapshot; global summaries keep their old shape.
-        const tasks =
-          projectId && page.length
-            ? await tx.task.findMany({
-                where: {
-                  id: { in: [...new Set(page.map((row) => row.taskId))] },
-                  workspaceId: actor.workspaceId,
-                },
-                select: { id: true, title: true },
-              })
-            : [];
-        const taskContexts = new Map(
-          tasks.map((task) => [
-            task.id,
-            { id: task.id, title: task.title, projectId: projectId! },
-          ]),
-        );
-        if (projectId && page.some((row) => !taskContexts.has(row.taskId)))
-          throw new Error("Authorized task context unavailable");
-        const items = page.map((row) => ({
-          ...row,
-          ...(projectId ? { task: taskContexts.get(row.taskId)! } : {}),
-          stopConfirmation: [
-            "NOT_OBSERVED",
-            "NOT_STARTED",
-            "STOP_UNCONFIRMED",
-            "LOCAL_EXIT_OBSERVED",
-          ].includes(row.stopConfirmation)
-            ? row.stopConfirmation
-            : "NOT_OBSERVED",
-        }));
+
+        // Managed history still needs the original creator and a live library
+        // project. A broad project grant never substitutes for task assignment.
+        const managed =
+          grants.includes("projects.files.read") &&
+          grants.includes("projects.files.write")
+            ? Prisma.sql`OR (s."creatorId" = ${id} AND EXISTS (
+              SELECT 1 FROM "LibraryBinding" b
+              JOIN "LibraryEntry" j ON (j."projectId",j.id) = (b."projectId",b."jobId")
+              JOIN "Project" p ON p.id = j."projectId"
+              JOIN "Department" d ON d.id = p."departmentId"
+              WHERE b."sessionId" = s.id AND p."workspaceId" = ${workspaceId}
+                AND p.status = 'READY' AND p."archivedAt" IS NULL AND d.status = 'ACTIVE'
+                AND (${grants.includes("projects.manage-all")} OR EXISTS (
+                  SELECT 1 FROM "ProjectMember" m WHERE m."projectId" = p.id AND m."userId" = ${id}
+                ))
+            ))`
+            : Prisma.empty;
+        const board = projectId
+          ? Prisma.sql`
+          JOIN "TaskBoardEntry" e ON e."taskId" = t.id
+          JOIN "TaskBoard" b ON b.id = e."boardId" AND b."projectId" = ${projectId}
+          JOIN "Project" p ON p.id = b."projectId" AND p."workspaceId" = ${workspaceId}
+          JOIN "ProjectMember" m ON m."projectId" = p.id AND m."userId" = ${id}`
+          : Prisma.empty;
+        // A tuple bound lets PostgreSQL seek directly to an older page, even
+        // when many sessions share a timestamp. Match Prisma’s UTC timestamp
+        // columns explicitly, independent of the database session time zone.
+        const rows = await tx.$queryRaw<(Summary & { title?: string })[]>`
+          SELECT s.id, s."taskId", s.status, s."stopConfirmation", s."createdAt", s."updatedAt"
+            ${projectId ? Prisma.sql`, t.title` : Prisma.empty}
+          FROM "ProboxAiSession" s
+          JOIN "Task" t ON t.id = s."taskId"
+          ${board}
+          WHERE s."workspaceId" = ${workspaceId} AND t."workspaceId" = ${workspaceId}
+            AND t."managerId" = ${id} AND (s."managedWorkspaceId" IS NULL ${managed})
+            AND s."createdAt" <= ${asOf}::timestamp
+            ${query.taskId ? Prisma.sql`AND s."taskId" = ${query.taskId}` : Prisma.empty}
+            ${query.statuses ? Prisma.sql`AND s.status = ANY(${query.statuses}::"SessionStatus"[])` : Prisma.empty}
+            ${cursor ? Prisma.sql`AND (s."createdAt", s.id) < (${cursor.after.createdAt}::timestamp, ${cursor.after.id})` : Prisma.empty}
+          ORDER BY s."createdAt" DESC, s.id DESC LIMIT ${limit + 1}`;
         const hasMore = rows.length > limit;
+        if (hasMore) rows.pop();
+        const items = rows.map(({ title, ...row }) => {
+          if (!knownStops.has(row.stopConfirmation))
+            row.stopConfirmation = "NOT_OBSERVED";
+          if (!projectId) return row;
+          if (typeof title !== "string")
+            throw new Error("Authorized task context unavailable");
+          return { ...row, task: { id: row.taskId, title, projectId } };
+        });
         const last = items.at(-1);
         const nextCursor =
           hasMore && last

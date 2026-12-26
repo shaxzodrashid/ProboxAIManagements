@@ -83,205 +83,109 @@ export class BrowserSessionResponseDto {
 
 const id =
   "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
-const reads = new RegExp(
-  `^(?:users/me|authorization/me|projects(?:/${id})?|tasks(?:/${id})?|sessions(?:/model-catalog|/projects/${id}/(?:execution-context|mentions)|/${id}(?:/events(?:/stream)?|/turns/by-request/${id})?)?)$`,
-);
-const writes = new RegExp(
-  `^sessions(?:/directory-preflight|/${id}/(?:turns|interrupt))?$`,
-);
-const sessionTurn = `sessions/${id}/turns/${id}`;
-const liveSessionRoutes: Record<string, RegExp> = {
-  GET: new RegExp(
-    `^(?:sessions/${id}/(?:goal|inspector)|${sessionTurn}/(?:interactions|goal|agents|background-terminals))$`,
-  ),
-  POST: new RegExp(`^${sessionTurn}/(?:steer|interactions/${id})$`),
-  PUT: new RegExp(`^(?:sessions/${id}/next-turn-model|${sessionTurn}/goal)$`),
-  DELETE: new RegExp(`^${sessionTurn}/goal$`),
-};
-const projectTask = `projects/${id}/tasks/${id}`;
-const employee = `projects/${id}/employee`;
-const employeeRoutes: Record<string, RegExp> = {
-  GET: new RegExp(
-    `^${employee}(?:/runs|/search|/messages/${id}|/attachments/${id}|/memories|/avatar/[a-f0-9]{64})?$`,
-  ),
-  PUT: new RegExp(`^${employee}(?:/memories/${id})?$`),
-  POST: new RegExp(
-    `^${employee}/(?:messages|schedules|work/${id}/decisions|runs/${id}/control|interactions/${id}/answer)$`,
-  ),
-  DELETE: new RegExp(`^${employee}/(?:schedules|memories|attachments)/${id}$`),
-};
-const board = `projects/${id}/task-board`;
-const taskDeadline = `tasks/${id}/deadline`;
-const taskRoutes: Record<string, string[]> = {
+const turn = `sessions/${id}/turns/${id}`;
+const project = `projects/${id}`;
+const task = `${project}/tasks/${id}`;
+const board = `${project}/task-board`;
+const deadline = `tasks/${id}/deadline`;
+const employee = `${project}/employee`;
+const library = `${project}/library`;
+const plugins = `${project}/plugins`;
+const dependency = "[A-Za-z0-9_.~-]{1,256}";
+const catalog =
+  "admin/model-catalog/providers/(?:openai|anthropic|deepmind|amazon-bedrock(?:-runtime)?)/models";
+const drafts = `${project}/article-drafts`;
+const publication = `${project}/article-documents/${id}/publication`;
+const contacts = `users/me/contacts/${id}(?:/alias)?`;
+const protectedType = `${project}/protected-file-types/${id}`;
+
+// Compile the exact method and path allowlist once. Browser article submissions
+// are atomic, so raw document reservation and proposal staging remain private.
+const routes = {
   GET: [
-    `projects/${id}/tasks(?:/query|/events/stream|/${id})?`,
-    `${projectTask}/(?:comments|audit|operations/${id}|shared-state|sharing|sharing-operations/${id})`,
+    `sessions(?:/model-catalog|/creations/${id}|/projects/${id}/(?:execution-context|mentions))?`,
+    `sessions/${id}(?:/events(?:/stream)?|/turns(?:/by-request/${id})?|/archive|/goal|/inspector)?`,
+    `${turn}/(?:interactions|goal|agents|background-terminals)`,
+    `${drafts}(?:/${id})?`,
+    publication,
+    `${project}/article-tree`,
+    `${project}/article-(?:proposal-candidates|resolution-reviews)(?:/${id})?`,
+    `users/me(?:/model-preferences|/audience-picker|/profile/(?:edit|operations/${id})|/avatar-uploads/(?:operations/${id}|${id}/content))?`,
+    `profiles/${id}/avatar/${id}`,
+    "authorization/me",
+    catalog,
+    `projects(?:/${id}|/creation-submissions/${id})?`,
+    `departments|configuration-templates(?:/${id})?`,
+    `tasks(?:/${id}|/creations/${id})?`,
+    `${project}/tasks(?:/query|/events/stream|/${id})?`,
+    `${project}/shared-tasks`,
+    `${task}/(?:comments|audit|operations/${id}|shared-state|sharing|sharing-operations/${id}|shared-(?:content|comments|history))`,
     `${board}(?:/edit|/audit|/operations/${id})?`,
-    `tasks/creations/${id}`,
-    `${taskDeadline}(?:/edit|/audit|/operations/${id})?`,
+    `${deadline}(?:/edit|/audit|/operations/${id})?`,
+    `${employee}(?:/runs|/search|/messages/${id}|/attachments/${id}|/memories|/avatar/[a-f0-9]{64})?`,
+    `${project}/files(?:/download|/preview|/upload-configuration|/layer-inspection(?:/preview|/pick-map)?)?`,
+    `${project}/(?:trash(?:/${id})?|file-operations/${id}|protected-file-types)`,
+    `${library}(?:/recovery|/choices|/entries(?:/${id})?|/operations/${id}|/revisions/${id}(?:/download|/preview|/notes|/inspection)?)?`,
+    `${plugins}(?:/video/policy|/catalog(?:/[a-zA-Z0-9_.-]+(?:@|%40)[a-zA-Z0-9_.-]+)?|/${id}/capabilities|/attempts/${id})?`,
   ],
+  HEAD: [`${project}/files/(?:download|preview)`],
   POST: [
+    `sessions(?:/creations|/directory-preflight|/${id}/(?:turns|interrupt))?`,
+    `${turn}/(?:steer|interactions/${id})`,
+    drafts,
+    `${project}/article-(?:submissions|proposal-candidates/${id}/(?:submit|reviewer-resolution)|resolution-reviews/${id}/(?:approval|ballot|publication))`,
+    "projects/creation-submissions",
+    "users/me/avatar-uploads",
+    catalog,
     "tasks",
-    `${projectTask}/(?:link|archive|checklist|comments|completion/confirm)`,
+    `${task}/(?:link|archive|checklist|comments|completion/confirm)`,
     `${board}/statuses`,
+    `${employee}/(?:messages|schedules|work/${id}/decisions|runs/${id}/control|interactions/${id}/answer)`,
+    `${project}/(?:folders|files/(?:upload|move|delete|delete-confirmations/${id}/confirm)|trash/${id}/restore|protected-file-types)`,
+    `${library}(?:/entries|/intents(?:/${id}/(?:bytes|save))?|/jobs/${id}/(?:approvals|references)|/revisions/${id}/(?:notes|inspection)|/sessions/${id}/(?:exports|inputs))?`,
+    `${plugins}/(?:video/quotes/[a-f0-9]{64}/confirm|account/login|attempts/${id}/complete|${id}/connections/${dependency})`,
   ],
   PATCH: [
-    `${projectTask}/(?:details|checklist/${id})`,
+    `${task}/(?:details|checklist/${id})`,
     `${board}/statuses/${id}`,
+    `${catalog}/[A-Za-z0-9][A-Za-z0-9._:-]{0,199}`,
+    `${library}(?:/entries/${id})?`,
   ],
   PUT: [
-    `${projectTask}/(?:assignees|workflow-status|shared-workflow-status|checklist/order|checklist/${id}/completion|shares/${id})`,
+    `sessions/${id}/(?:model-selection|next-turn-model)`,
+    `${turn}/goal`,
+    `${drafts}/${id}`,
+    "users/me/model-preferences",
+    "users/me/profile/changes",
+    contacts,
+    `${task}/(?:assignees|workflow-status|shared-workflow-status|checklist/order|checklist/${id}/completion|shares/${id})`,
     `${board}/statuses/order`,
-    taskDeadline,
+    deadline,
+    protectedType,
+    `${employee}(?:/memories/${id})?`,
+    `${plugins}(?:/video/policy|/${id}/(?:approvals|version))?`,
   ],
   DELETE: [
-    `${projectTask}/(?:content|checklist/${id}|shares/${id})`,
+    `${turn}/goal`,
+    `${drafts}/${id}`,
+    publication,
+    `users/me/avatar-uploads/${id}`,
+    contacts,
+    protectedType,
+    `${task}/(?:content|checklist/${id}|shares/${id})`,
     `${board}/statuses/${id}`,
+    `${employee}/(?:schedules|memories|attachments)/${id}`,
+    `${plugins}/${id}(?:/connections/${dependency})?`,
   ],
 };
-
-const catalogCollection =
-  /^admin\/model-catalog\/providers\/(?:openai|anthropic|deepmind|amazon-bedrock(?:-runtime)?)\/models$/;
-const catalogItem =
-  /^admin\/model-catalog\/providers\/(?:openai|anthropic|deepmind|amazon-bedrock(?:-runtime)?)\/models\/[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
-
+const allowed = new Map(
+  Object.entries(routes).map(([method, paths]) => [
+    method,
+    new RegExp(`^(?:${paths.join("|")})$`),
+  ]),
+);
 export function browserProxyAllowed(method: string, path: string) {
-  if (employeeRoutes[method]?.test(path)) return true;
-  const projectFiles = `projects/${id}`;
-  const fileRoutes: Record<string, string> = {
-    GET: `files/(?:download|preview|upload-configuration)|trash(?:/${id})?|file-operations/${id}|protected-file-types`,
-    HEAD: `files/(?:download|preview)`,
-    POST: `folders|files/(?:upload|move|delete|delete-confirmations/${id}/confirm)|trash/${id}/restore|protected-file-types`,
-    PUT: `protected-file-types/${id}`,
-    DELETE: `protected-file-types/${id}`,
-  };
-  if (
-    fileRoutes[method] &&
-    new RegExp(`^${projectFiles}/(?:${fileRoutes[method]})$`).test(path)
-  )
-    return true;
-  const library = `projects/${id}/library`;
-  const libraryRoutes: Record<string, string> = {
-    GET: `(?:/recovery|/choices|/entries(?:/${id})?|/operations/${id}|/revisions/${id}(?:/download|/preview|/notes|/inspection)?)?`,
-    POST: `(?:/entries|/intents(?:/${id}/(?:bytes|save))?|/jobs/${id}/(?:approvals|references)|/revisions/${id}/(?:notes|inspection)|/sessions/${id}/(?:exports|inputs))?`,
-    PATCH: `(?:/entries/${id})?`,
-  };
-  if (
-    libraryRoutes[method] &&
-    new RegExp("^" + library + libraryRoutes[method] + "$").test(path)
-  )
-    return true;
-  const plugins = `projects/${id}/plugins`;
-  if (
-    (method === "GET" || method === "PUT") &&
-    new RegExp("^" + plugins + "/video/policy$").test(path)
-  )
-    return true;
-  if (
-    method === "POST" &&
-    new RegExp("^" + plugins + "/video/quotes/[a-f0-9]{64}/confirm$").test(path)
-  )
-    return true;
-  const dependency = "[A-Za-z0-9_.~-]{1,256}";
-  const routes: Record<string, string> = {
-    GET: `${plugins}(?:/catalog(?:/[a-zA-Z0-9_.-]+(?:@|%40)[a-zA-Z0-9_.-]+)?|/${id}/capabilities|/attempts/${id})?`,
-    PUT: `${plugins}(?:/${id}/(?:approvals|version))?`,
-    POST: `${plugins}/(?:account/login|attempts/${id}/complete|${id}/connections/${dependency})`,
-    DELETE: `${plugins}/${id}(?:/connections/${dependency})?`,
-  };
-  if (routes[method] && new RegExp(`^${routes[method]}$`).test(path))
-    return true;
-  if (liveSessionRoutes[method]?.test(path)) return true;
-  if (
-    method === "PUT" &&
-    new RegExp(`^sessions/${id}/model-selection$`).test(path)
-  )
-    return true;
-  if (catalogCollection.test(path))
-    return method === "GET" || method === "POST";
-  if (catalogItem.test(path)) return method === "PATCH";
-  if (
-    taskRoutes[method]?.some((pattern) => new RegExp(`^${pattern}$`).test(path))
-  )
-    return true;
-  if (method === "POST" && path === "sessions/creations") return true;
-  if (method === "POST" && path === "projects/creation-submissions")
-    return true;
-  if (
-    method === "GET" &&
-    new RegExp(
-      `^(?:profiles/${id}/avatar/${id}|users/me/avatar-uploads/${id}/content)$`,
-    ).test(path)
-  )
-    return true;
-  if (
-    method === "GET" &&
-    new RegExp(
-      `^(?:projects/creation-submissions/${id}|departments|configuration-templates(?:/${id})?)$`,
-    ).test(path)
-  )
-    return true;
-  if (
-    method === "GET" &&
-    new RegExp(`^sessions/(?:creations/${id}|${id}/(?:archive|turns))$`).test(
-      path,
-    )
-  )
-    return true;
-  if (path === "users/me/model-preferences")
-    return method === "GET" || method === "PUT";
-  if (path === "users/me/profile/changes") return method === "PUT";
-  if (path === "users/me/audience-picker") return method === "GET";
-  if (path === "users/me/avatar-uploads") return method === "POST";
-  if (new RegExp(`^users/me/avatar-uploads/operations/${id}$`).test(path))
-    return method === "GET";
-  if (new RegExp(`^users/me/avatar-uploads/${id}$`).test(path))
-    return method === "DELETE";
-  if (new RegExp(`^users/me/contacts/${id}(?:/alias)?$`).test(path))
-    return method === "PUT" || method === "DELETE";
-  // Browser submissions are atomic. Raw document reservation and proposal
-  // staging stay outside the browser gateway.
-  if (
-    method === "GET" &&
-    new RegExp(
-      `^projects/${id}/article-(?:proposal-candidates|resolution-reviews)(?:/${id})?$`,
-    ).test(path)
-  )
-    return true;
-  if (
-    method === "POST" &&
-    new RegExp(
-      `^projects/${id}/article-(?:submissions|proposal-candidates/${id}/(?:submit|reviewer-resolution)|resolution-reviews/${id}/(?:approval|ballot|publication))$`,
-    ).test(path)
-  )
-    return true;
-  if (new RegExp(`^projects/${id}/article-drafts$`).test(path))
-    return method === "GET" || method === "POST";
-  if (new RegExp(`^projects/${id}/article-drafts/${id}$`).test(path))
-    return method === "GET" || method === "PUT" || method === "DELETE";
-  if (
-    new RegExp(`^projects/${id}/article-documents/${id}/publication$`).test(
-      path,
-    )
-  )
-    return method === "GET" || method === "DELETE";
-  if (
-    method === "GET" &&
-    new RegExp(
-      `^(?:users/me/profile/(?:edit|operations/${id})|projects/${id}/(?:files(?:/layer-inspection(?:/preview|/pick-map)?)?|article-tree))$`,
-    ).test(path)
-  )
-    return true;
-  if (
-    method === "GET" &&
-    new RegExp(
-      `^projects/${id}/(?:shared-tasks|tasks/${id}/shared-(?:content|comments|history))$`,
-    ).test(path)
-  )
-    return true;
-  return method === "GET"
-    ? reads.test(path)
-    : method === "POST" && writes.test(path);
+  return allowed.get(method)?.test(path) ?? false;
 }
 
 @Controller("browser")
@@ -595,7 +499,7 @@ export class BrowserSessionController {
             const { done, value } = await reader.read();
             if (done) break;
             lastUpstreamData = Date.now();
-            if (!res.write(Buffer.from(value)))
+            if (!res.write(value))
               await new Promise<void>((resolve) => {
                 const finish = () => {
                   res.off("drain", finish);

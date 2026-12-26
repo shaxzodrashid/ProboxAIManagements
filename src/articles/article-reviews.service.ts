@@ -1,8 +1,8 @@
 import { Injectable } from "@nestjs/common";
 import { ArticleReview, ArticleReviewVoter, Prisma } from "@prisma/client";
 import { AuthenticatedUser } from "../auth/auth.types";
-import { assertCurrentManagement } from "../prisma/current-management";
-import { lockWorkspace } from "../prisma/workspace-lock";
+import { summarySnapshot } from "./article-list";
+import { articleScope } from "./article-scope";
 import { readDependency } from "../prisma/read-dependency";
 import { PrismaService } from "../prisma/prisma.service";
 import {
@@ -44,40 +44,10 @@ const summary = (r: ArticleReview) => ({
   state: r.state,
 });
 
+const scope = articleScope(missing, "articleReviews");
 @Injectable()
 export class ArticleReviewsService {
   constructor(private readonly prisma: PrismaService) {}
-  private async scope(
-    tx: Prisma.TransactionClient,
-    actor: AuthenticatedUser,
-    projectId: string,
-    write: boolean,
-    capability = "projects.read",
-  ) {
-    if (actor.type !== undefined && actor.type !== "access") throw missing();
-    await lockWorkspace(tx, actor.workspaceId);
-    await assertCurrentManagement(tx, actor.workspaceId, actor.id, capability);
-    const project = await tx.project.findFirst({
-      where: {
-        id: projectId,
-        workspaceId: actor.workspaceId,
-        OR: [
-          { creatorId: actor.id },
-          { members: { some: { userId: actor.id } } },
-        ],
-      },
-      select: { creatorId: true, archivedAt: true, status: true },
-    });
-    if (!project) throw missing();
-    if (write && (project.archivedAt || project.status === "DELETING"))
-      throw operationError(
-        409,
-        "ARTICLE_PROJECT_INACTIVE",
-        "Project lifecycle blocks article changes",
-        "articleReviews",
-      );
-    return project;
-  }
   private snapshot(r: Review) {
     const value = r.snapshot as Record<string, unknown>;
     if (
@@ -169,7 +139,6 @@ export class ArticleReviewsService {
       include: { voters: { orderBy: { userId: "asc" } } },
     });
     if (!r) throw missing();
-    this.validate(r);
     return r;
   }
   private async write<T>(
@@ -188,7 +157,7 @@ export class ArticleReviewsService {
     dto: SubmitArticleReviewDto,
   ) {
     return this.write(async (tx) => {
-      await this.scope(tx, actor, projectId, true, "articles.edit");
+      await scope(tx, actor, projectId, true, "articles.edit");
       const space = await tx.articleDraftSpace.findUnique({
         where: { projectId_ownerId: { projectId, ownerId: actor.id } },
       });
@@ -205,26 +174,26 @@ export class ArticleReviewsService {
       );
       if (!a) throw missing();
       const snapshot = { format: 1, id: a.id, title: a.title, text: a.text };
-      return this.detail(
-        await tx.articleReview.create({
-          data: {
-            id: dto.id.toLowerCase(),
-            projectId,
-            projectRefId: projectId,
-            authorId: actor.id,
-            articleId: a.id,
-            sourceRevision,
-            snapshot,
-          },
-          include: { voters: true },
-        }),
-      );
+      const review = await tx.articleReview.create({
+        data: {
+          id: dto.id.toLowerCase(),
+          projectId,
+          projectRefId: projectId,
+          authorId: actor.id,
+          articleId: a.id,
+          sourceRevision,
+          snapshot,
+        },
+        include: { voters: true },
+        omit: { snapshot: true },
+      });
+      return this.detail({ ...review, snapshot });
     });
   }
   read(actor: AuthenticatedUser, projectId: string, id: string) {
     return readDependency("readArticleReview", () =>
       this.prisma.$transaction(async (tx) => {
-        const project = await this.scope(tx, actor, projectId, false);
+        const project = await scope(tx, actor, projectId);
         return this.detail(
           await this.load(tx, projectId, id, actor.id, project.creatorId),
         );
@@ -239,7 +208,7 @@ export class ArticleReviewsService {
   ) {
     return readDependency("listArticleReviews", () =>
       this.prisma.$transaction(async (tx) => {
-        const project = await this.scope(tx, actor, projectId, false);
+        const project = await scope(tx, actor, projectId);
         const rows = await tx.articleReview.findMany({
           where: {
             projectId,
@@ -257,10 +226,22 @@ export class ArticleReviewsService {
           },
           orderBy: { id: "asc" },
           take: 51,
+          omit: { snapshot: true },
           include: { voters: { orderBy: { userId: "asc" } } },
         });
-        const items = rows.slice(0, 50);
-        for (const r of items) this.validate(r);
+        if (!rows.length) return { items: [], nextAfter: null };
+        const page = rows.slice(0, 50);
+        const snapshots = await tx.$queryRaw<
+          Pick<ArticleReview, "id" | "snapshot">[]
+        >`
+          SELECT id, ${summarySnapshot(Prisma.sql`snapshot`)} AS snapshot
+          FROM "ArticleReview" WHERE id IN (${Prisma.join(page.map((r) => r.id))})`;
+        const byId = new Map(snapshots.map((s) => [s.id, s.snapshot]));
+        const items = page.map((r) => {
+          const row = { ...r, snapshot: byId.get(r.id) ?? null };
+          this.validate(row);
+          return row;
+        });
         return {
           items: items.map((r) =>
             published
@@ -279,7 +260,7 @@ export class ArticleReviewsService {
   publication(actor: AuthenticatedUser, projectId: string, id: string) {
     return readDependency("readArticlePublication", () =>
       this.prisma.$transaction(async (tx) => {
-        await this.scope(tx, actor, projectId, false);
+        await scope(tx, actor, projectId);
         const r = await tx.articleReview.findFirst({
           where: { id, projectId, state: "APPROVED" },
           include: { voters: true },
@@ -301,9 +282,10 @@ export class ArticleReviewsService {
     ids: string[],
   ) {
     return this.write(async (tx) => {
-      const project = await this.scope(tx, actor, projectId, true);
+      const project = await scope(tx, actor, projectId, true);
       if (project.creatorId !== actor.id) throw missing();
       const r = await this.load(tx, projectId, id, actor.id, project.creatorId);
+      this.validate(r);
       if (r.revision !== revision)
         throw operationError(
           409,
@@ -321,18 +303,18 @@ export class ArticleReviewsService {
         missing,
         "articleReviews",
       );
-      return this.detail(
-        await tx.articleReview.update({
-          where: { id },
-          data: {
-            state: "PENDING",
-            revision: 1,
-            selectedById: actor.id,
-            voters: { create: voterIds.map((userId) => ({ userId })) },
-          },
-          include: { voters: { orderBy: { userId: "asc" } } },
-        }),
-      );
+      const updated = await tx.articleReview.update({
+        where: { id },
+        data: {
+          state: "PENDING",
+          revision: 1,
+          selectedById: actor.id,
+          voters: { create: voterIds.map((userId) => ({ userId })) },
+        },
+        include: { voters: { orderBy: { userId: "asc" } } },
+        omit: { snapshot: true },
+      });
+      return this.detail({ ...updated, snapshot: r.snapshot });
     });
   }
   vote(
@@ -343,8 +325,9 @@ export class ArticleReviewsService {
     approved: boolean,
   ) {
     return this.write(async (tx) => {
-      const project = await this.scope(tx, actor, projectId, true);
+      const project = await scope(tx, actor, projectId, true);
       const r = await this.load(tx, projectId, id, actor.id, project.creatorId);
+      this.validate(r);
       if (!r.voters.some((v) => v.userId === actor.id)) throw missing();
       if (r.revision !== revision)
         throw operationError(
@@ -366,17 +349,17 @@ export class ArticleReviewsService {
         where: { reviewId_userId: { reviewId: id, userId: actor.id } },
         data: { approved, votedAt: now },
       });
-      return this.detail(
-        await tx.articleReview.update({
-          where: { id },
-          data: {
-            state,
-            revision: { increment: 1 },
-            decidedAt: state === "PENDING" ? null : now,
-          },
-          include: { voters: { orderBy: { userId: "asc" } } },
-        }),
-      );
+      const updated = await tx.articleReview.update({
+        where: { id },
+        data: {
+          state,
+          revision: { increment: 1 },
+          decidedAt: state === "PENDING" ? null : now,
+        },
+        include: { voters: { orderBy: { userId: "asc" } } },
+        omit: { snapshot: true },
+      });
+      return this.detail({ ...updated, snapshot: r.snapshot });
     });
   }
 }

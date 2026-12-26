@@ -106,6 +106,7 @@ import {
 
 const messageView = (m: EmployeeMessage, runId: string | null) => ({
   runId,
+  workId: null,
   id: m.id,
   topicId: m.topicId,
   sequence: m.sequence,
@@ -531,6 +532,28 @@ export class EmployeesService {
             previousOpen: !!last && !resolvedRuns.includes(last.status),
           };
         });
+        const projectedRuns = runs.length
+          ? await this.projectRuns(tx, e, grants, runs, resolve)
+          : [];
+        // Explicit answers are separate owner messages addressed to the brief.
+        // Rebuild the full server receipt key from readable questions only.
+        const answers = new Map<
+          string,
+          { topicId: string; messageId: string; workId: string }
+        >();
+        for (const run of projectedRuns)
+          for (const work of run.work)
+            if (
+              work.kind === "question" &&
+              work.state === "done" &&
+              work.decision === "answer" &&
+              work.reviewedAt
+            )
+              answers.set(run.id + ":decision:" + work.id, {
+                topicId: run.topicId,
+                messageId: run.messageId,
+                workId: work.id,
+              });
         const projectedMessages = messages.map((m) => {
           const message = messageView(
             m,
@@ -554,7 +577,20 @@ export class EmployeesService {
                   "/download"
                 : attachmentPath(p, f.id),
             }));
-          if (!m.resultWorkId) return { ...message, attachments, sources: [] };
+          if (!m.resultWorkId) {
+            const answer = m.role === "decision" && answers.get(m.requestKey);
+            return {
+              ...message,
+              workId:
+                answer &&
+                answer.topicId === m.topicId &&
+                answer.messageId === m.replyToId
+                  ? answer.workId
+                  : null,
+              attachments,
+              sources: [],
+            };
+          }
           const work = results.get(m.resultWorkId);
           if (
             !work ||
@@ -571,25 +607,22 @@ export class EmployeesService {
           const sources = resolve(refs).sort(
             (a, b) => b.at.localeCompare(a.at) || a.id.localeCompare(b.id),
           );
+          const readable = refs.length === sources.length;
           return {
             ...message,
-            kind:
-              refs.length === sources.length
-                ? message.kind
-                : "source_unavailable",
-            attachments: refs.length === sources.length ? attachments : [],
-            text:
-              refs.length === sources.length
-                ? work.kind === "question"
-                  ? displayQuestion(work)
-                  : (work.result ?? m.text)
-                : "Source unavailable",
-            sources: refs.length === sources.length ? sources : [],
+            // Multiple questions can share a run and reply target. Only the
+            // authorized result relation identifies the exact step.
+            workId: readable ? m.resultWorkId : null,
+            kind: readable ? message.kind : "source_unavailable",
+            attachments: readable ? attachments : [],
+            text: !readable
+              ? "Source unavailable"
+              : work.kind === "question"
+                ? displayQuestion(work)
+                : (work.result ?? m.text),
+            sources: readable ? sources : [],
           };
         });
-        const projectedRuns = runs.length
-          ? await this.projectRuns(tx, e, grants, runs, resolve)
-          : [];
         // Ordered IDs are authoritative for removals and window eviction.
         // An absent collection was untouched. An empty order clears it.
         if (delta)

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   AuthoredArticleChange,
   materializeArticleChanges,
@@ -133,10 +133,16 @@ describe("conflict-preserving article materialization", () => {
       change(1, { text: "👩‍💻\r\nA" }),
       change(2, { text: "👩‍💻\nB" }, authorB, sourceB),
     ]);
-    expect(r.conflicts[0]!.alternatives.map((a) => a.value)).toEqual([
-      "👩‍💻\r\nA",
-      "👩‍💻\nB",
-    ]);
+    const values = ["👩‍💻\r\nA", "👩‍💻\nB"];
+    const alternatives = r.conflicts[0]!.alternatives;
+    expect(alternatives.map((a) => a.value)).toEqual(values);
+    expect(alternatives.map((a) => a.id)).toEqual(
+      values.map((value) =>
+        createHash("sha256")
+          .update(JSON.stringify([documentId, "text", value]))
+          .digest("hex"),
+      ),
+    );
   });
   it("supports new-document materialization without invented before content", () => {
     const c = change(1, { title: "Created", text: "" });

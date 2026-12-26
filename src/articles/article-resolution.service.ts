@@ -3,6 +3,7 @@ import {
   ResolutionBundle,
   resolutionMaterialization,
   resolutionDecision,
+  resolutionUnavailable as unavailable,
 } from "./article-resolution-state";
 import { Injectable } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
@@ -13,8 +14,7 @@ import {
 } from "./article-conflict-vote";
 import { AuthenticatedUser } from "../auth/auth.types";
 import { PrismaService } from "../prisma/prisma.service";
-import { lockWorkspace } from "../prisma/workspace-lock";
-import { assertCurrentManagement } from "../prisma/current-management";
+import { articleScope } from "./article-scope";
 import { readDependency } from "../prisma/read-dependency";
 import {
   databaseOperationError,
@@ -26,6 +26,7 @@ import { keepBothComparison } from "./article-keep-both";
 import { pendingBatchLimit } from "./article-pending-batch";
 import { eligibleArticleReviewers } from "./article-reviewer-selection";
 import {
+  ArticleMaterialization,
   AuthoredArticleChange,
   materializeArticleChanges,
   validateReviewerChoices,
@@ -44,13 +45,6 @@ const missing = () =>
     "Reviewer resolution scope unavailable",
     action,
   );
-const unavailable = () =>
-  operationError(
-    409,
-    "ARTICLE_RESOLUTION_FORMAT_UNAVAILABLE",
-    "Stored reviewer resolution requires compatible handling; all content preserved",
-    action,
-  );
 const stale = () =>
   operationError(
     409,
@@ -65,46 +59,10 @@ const blocked = () =>
     "An older submitted contribution or active review must go first",
     action,
   );
-const bundleInclude = resolutionInclude;
-type Bundle = ResolutionBundle;
+const scope = articleScope(missing, action);
 @Injectable()
 export class ArticleResolutionService {
   constructor(private readonly prisma: PrismaService) {}
-  private async scope(
-    tx: Prisma.TransactionClient,
-    actor: AuthenticatedUser,
-    projectId: string,
-    write: boolean,
-  ) {
-    if (actor.type !== undefined && actor.type !== "access") throw missing();
-    await lockWorkspace(tx, actor.workspaceId);
-    await assertCurrentManagement(
-      tx,
-      actor.workspaceId,
-      actor.id,
-      "projects.read",
-    );
-    const p = await tx.project.findFirst({
-      where: {
-        id: projectId,
-        workspaceId: actor.workspaceId,
-        OR: [
-          { creatorId: actor.id },
-          { members: { some: { userId: actor.id } } },
-        ],
-      },
-      select: { creatorId: true, archivedAt: true, status: true },
-    });
-    if (!p) throw missing();
-    if (write && (p.archivedAt || p.status === "DELETING"))
-      throw operationError(
-        409,
-        "ARTICLE_PROJECT_INACTIVE",
-        "Project lifecycle blocks article review changes",
-        action,
-      );
-    return p;
-  }
   private async write<T>(fn: (tx: Prisma.TransactionClient) => Promise<T>) {
     try {
       return await this.prisma.$transaction(fn);
@@ -112,16 +70,13 @@ export class ArticleResolutionService {
       databaseOperationError(error, action);
     }
   }
-  private materialization(r: Bundle) {
-    return resolutionMaterialization(r);
-  }
   private async detail(
     tx: Prisma.TransactionClient,
-    r: Bundle,
+    r: ResolutionBundle,
     actor: AuthenticatedUser,
+    materialization = resolutionMaterialization(r),
   ) {
-    const materialization = this.materialization(r),
-      reviewer = r.reviewers.find((v) => v.userId === actor.id);
+    const reviewer = r.reviewers.find((v) => v.userId === actor.id);
     let myChoices: SetReviewerAlternativesDto["choices"] | null = null;
     if (reviewer?.choiceVersion) {
       const choice = await tx.articleResolutionChoice.findUnique({
@@ -144,7 +99,7 @@ export class ArticleResolutionService {
       }
     }
     const voting = this.voting(r, materialization);
-    const decision = resolutionDecision(r);
+    const decision = resolutionDecision(r, materialization);
     if (
       r.phase === "APPROVED" &&
       (!r.publishedVersion || decision.state !== "APPROVED")
@@ -198,7 +153,7 @@ export class ArticleResolutionService {
             },
     };
   }
-  private voting(r: Bundle, materialization = this.materialization(r)) {
+  private voting(r: ResolutionBundle, materialization: ArticleMaterialization) {
     const alternatives = binaryConflictAlternatives(materialization);
     try {
       const decision = conflictVotingProgress(
@@ -229,21 +184,25 @@ export class ArticleResolutionService {
     actor: AuthenticatedUser,
     projectId: string,
     id: string,
-    ownerId: string,
+    write = true,
   ) {
+    const { creatorId } = await scope(tx, actor, projectId, write);
     const r = await tx.articleResolutionReview.findFirst({
       where: {
         id: id.toLowerCase(),
         projectId,
-        ...(ownerId === actor.id
+        ...(creatorId === actor.id
           ? {}
           : { reviewers: { some: { userId: actor.id } } }),
       },
-      include: bundleInclude,
+      include: resolutionInclude,
     });
     if (!r) throw missing();
-    this.materialization(r);
-    return r;
+    return {
+      r,
+      materialization: resolutionMaterialization(r),
+      reviewer: r.reviewers.find((v) => v.userId === actor.id),
+    };
   }
   dispatch(
     actor: AuthenticatedUser,
@@ -253,11 +212,10 @@ export class ArticleResolutionService {
     dto: DispatchArticleResolutionDto,
   ) {
     return this.write(async (tx) => {
-      const p = await this.scope(tx, actor, projectId, true);
+      const p = await scope(tx, actor, projectId, true);
       if (p.creatorId !== actor.id) throw missing();
       const candidate = await tx.articleProposalCandidate.findFirst({
         where: { id: candidateId.toLowerCase(), projectId },
-        include: { contribution: true },
       });
       if (!candidate) throw missing();
       if (candidate.revision !== revision) throw stale();
@@ -270,6 +228,7 @@ export class ArticleResolutionService {
             documentId: candidate.documentId,
             phase: { notIn: ["APPROVED", "REJECTED", "RETURNED_FOR_REVISION"] },
           },
+          select: { id: true },
         })
       )
         throw blocked();
@@ -297,14 +256,15 @@ export class ArticleResolutionService {
         where: { id: candidate.documentId, projectId },
       });
       if (!document) throw missing();
+      const publicationSpace = await tx.articlePublicationSpace.findUnique({
+        where: { projectId },
+      });
       const before = await currentArticlePublicationBase(
         tx,
         document,
         projectId,
+        publicationSpace,
       );
-      const publicationSpace = await tx.articlePublicationSpace.findUnique({
-        where: { projectId },
-      });
       const changes: AuthoredArticleChange[] = candidates.map((c) => {
         if (
           c.revision !== 1 ||
@@ -398,6 +358,7 @@ export class ArticleResolutionService {
           combinedComparison,
           reviewers: { create: reviewerIds.map((userId) => ({ userId })) },
         },
+        select: { id: true },
       });
       const frozen = await tx.articleProposalCandidate.updateMany({
         where: {
@@ -414,7 +375,7 @@ export class ArticleResolutionService {
       if (frozen.count !== candidates.length) throw blocked();
       const r = await tx.articleResolutionReview.findUniqueOrThrow({
         where: { id },
-        include: bundleInclude,
+        include: resolutionInclude,
       });
       return this.detail(tx, r, actor);
     });
@@ -422,68 +383,61 @@ export class ArticleResolutionService {
   read(actor: AuthenticatedUser, projectId: string, id: string) {
     return readDependency("readArticleResolution", () =>
       this.prisma.$transaction(async (tx) => {
-        const p = await this.scope(tx, actor, projectId, false);
-        return this.detail(
+        const { r, materialization } = await this.load(
           tx,
-          await this.load(tx, actor, projectId, id, p.creatorId),
           actor,
+          projectId,
+          id,
+          false,
         );
+        return this.detail(tx, r, actor, materialization);
       }),
     );
   }
   list(actor: AuthenticatedUser, projectId: string, after?: string) {
     return readDependency("listArticleResolutions", () =>
       this.prisma.$transaction(async (tx) => {
-        const p = await this.scope(tx, actor, projectId, false);
-        const where = {
-          projectId,
-          ...(p.creatorId === actor.id
-            ? {}
-            : { reviewers: { some: { userId: actor.id } } }),
-        };
+        const p = await scope(tx, actor, projectId);
+        const owner = p.creatorId === actor.id;
         let sequence = 0;
         if (after) {
           const anchor = await tx.articleResolutionReview.findFirst({
-            where: { ...where, id: after.toLowerCase() },
+            where: {
+              projectId,
+              id: after.toLowerCase(),
+              ...(owner ? {} : { reviewers: { some: { userId: actor.id } } }),
+            },
             select: { headSequence: true },
           });
           if (!anchor) throw missing();
           sequence = anchor.headSequence;
         }
-        const rows = await tx.articleResolutionReview.findMany({
-          where: { ...where, headSequence: { gt: sequence } },
-          orderBy: { headSequence: "asc" },
-          take: 51,
-          select: {
-            id: true,
-            documentId: true,
-            phase: true,
-            materialization: true,
-          },
-        });
+        // Project the title in PostgreSQL. A frozen review contains several
+        // copies of the full text, none of which belong in a list response.
+        const rows = await tx.$queryRaw<
+          { id: string; documentId: string; phase: string; title: unknown }[]
+        >`
+          SELECT r.id, r."documentId", r.phase,
+            CASE WHEN r.materialization @> jsonb_build_object('format', 1, 'documentId', r."documentId")
+              THEN r.materialization #> '{fields,title}'
+            END AS title
+          FROM "ArticleResolutionReview" r
+          WHERE r."projectId" = ${projectId} AND r."headSequence" > ${sequence}
+            AND (${owner} OR EXISTS (
+              SELECT 1 FROM "ArticleResolutionReviewer" v
+              WHERE v."reviewId" = r.id AND v."userId" = ${actor.id}
+            ))
+          ORDER BY r."headSequence" LIMIT 51`;
         const page = rows.slice(0, 50);
         return {
-          items: page.map(({ id, documentId, phase, materialization }) => {
-            const snapshot = materialization as {
-              format?: unknown;
-              documentId?: unknown;
-              fields?: { title?: unknown };
-            } | null;
-            const title = snapshot?.fields?.title;
-            return {
-              id,
-              documentId,
-              phase,
-              title:
-                snapshot?.format === 1 &&
-                snapshot.documentId === documentId &&
-                typeof title === "string" &&
-                title.length <= 200
-                  ? title
-                  : null,
-              finalVotingAvailable: false,
-            };
-          }),
+          items: page.map(({ id, documentId, phase, title }) => ({
+            id,
+            documentId,
+            phase,
+            title:
+              typeof title === "string" && title.length <= 200 ? title : null,
+            finalVotingAvailable: false,
+          })),
           nextAfter: rows.length > 50 ? page[page.length - 1]!.id : null,
         };
       }),
@@ -497,9 +451,12 @@ export class ArticleResolutionService {
     dto: SetReviewerAlternativesDto,
   ) {
     return this.write(async (tx) => {
-      const p = await this.scope(tx, actor, projectId, true),
-        r = await this.load(tx, actor, projectId, id, p.creatorId),
-        reviewer = r.reviewers.find((v) => v.userId === actor.id);
+      const { r, materialization, reviewer } = await this.load(
+        tx,
+        actor,
+        projectId,
+        id,
+      );
       if (!reviewer) throw missing();
       if (
         r.phase !== "RESOLVING" ||
@@ -512,10 +469,7 @@ export class ArticleResolutionService {
           action,
         );
       if (reviewer.choiceVersion !== version) throw stale();
-      const choices = validateReviewerChoices(
-        this.materialization(r),
-        dto.choices,
-      );
+      const choices = validateReviewerChoices(materialization, dto.choices);
       if (version > 0) {
         const previous = await tx.articleResolutionChoice.findUnique({
           where: {
@@ -554,9 +508,12 @@ export class ArticleResolutionService {
     dto: CastConflictBallotDto,
   ) {
     return this.write(async (tx) => {
-      const p = await this.scope(tx, actor, projectId, true),
-        r = await this.load(tx, actor, projectId, id, p.creatorId),
-        reviewer = r.reviewers.find((v) => v.userId === actor.id);
+      const { r, materialization, reviewer } = await this.load(
+        tx,
+        actor,
+        projectId,
+        id,
+      );
       if (!reviewer) throw missing();
       if (revision !== 0) throw stale();
       const round = dto.round ?? 1,
@@ -569,9 +526,9 @@ export class ArticleResolutionService {
             "An immutable conflict ballot already exists",
             action,
           );
-        return this.detail(tx, r, actor);
+        return this.detail(tx, r, actor, materialization);
       }
-      const progress = this.voting(r);
+      const progress = this.voting(r, materialization);
       if (dto.option === "KEEP_BOTH" && r.combinedComparison == null)
         throw operationError(
           409,
@@ -591,14 +548,13 @@ export class ArticleResolutionService {
           "Four-option voting needs two unambiguous complete alternatives; all contributions retained",
           action,
         );
-      await tx.articleResolutionBallot.create({
+      // The workspace write lock protects the electorate. Append only the
+      // inserted ballot instead of rereading every frozen contribution.
+      const ballot = await tx.articleResolutionBallot.create({
         data: { reviewId: r.id, userId: actor.id, option: dto.option, round },
       });
-      const updated = await tx.articleResolutionReview.findUniqueOrThrow({
-        where: { id: r.id },
-        include: bundleInclude,
-      });
-      const outcome = this.voting(updated);
+      reviewer.ballots.push(ballot);
+      const outcome = this.voting(r, materialization);
       const phase =
         outcome.state === "FOR_REVISION"
           ? "RETURNED_FOR_REVISION"
@@ -607,22 +563,16 @@ export class ArticleResolutionService {
               ? "REJECTED"
               : "DECIDED"
             : "RESOLVING";
-      if (phase !== updated.phase) {
+      if (phase !== r.phase) {
         await tx.articleResolutionReview.update({
           where: { id: r.id },
           data: { phase },
+          select: { id: true },
         });
-        updated.phase = phase;
+        r.phase = phase;
       }
-      if (phase === "DECIDED") await promoteReviewedArticle(tx, updated);
-      return this.detail(
-        tx,
-        await tx.articleResolutionReview.findUniqueOrThrow({
-          where: { id: r.id },
-          include: bundleInclude,
-        }),
-        actor,
-      );
+      if (phase === "DECIDED") await promoteReviewedArticle(tx, r);
+      return this.detail(tx, r, actor, materialization);
     });
   }
   approve(
@@ -633,9 +583,12 @@ export class ArticleResolutionService {
     dto: CastArticleApprovalDto,
   ) {
     return this.write(async (tx) => {
-      const p = await this.scope(tx, actor, projectId, true),
-        r = await this.load(tx, actor, projectId, id, p.creatorId),
-        reviewer = r.reviewers.find((v) => v.userId === actor.id);
+      const { r, materialization, reviewer } = await this.load(
+        tx,
+        actor,
+        projectId,
+        id,
+      );
       if (!reviewer) throw missing();
       if (revision !== 0) throw stale();
       if (reviewer.approval) {
@@ -646,55 +599,36 @@ export class ArticleResolutionService {
             "An immutable approval ballot already exists",
             action,
           );
-        return this.detail(tx, r, actor);
+        return this.detail(tx, r, actor, materialization);
       }
-      if (r.phase !== "RESOLVING" || this.materialization(r).conflicts.length)
+      if (r.phase !== "RESOLVING" || materialization.conflicts.length)
         throw operationError(
           409,
           "ARTICLE_APPROVAL_UNAVAILABLE",
           "Only a frozen conflict-free comparison uses approval ballots",
           action,
         );
-      await tx.articleResolutionApproval.create({
+      reviewer.approval = await tx.articleResolutionApproval.create({
         data: { reviewId: r.id, userId: actor.id, approved: dto.approved },
       });
-      const updated = await tx.articleResolutionReview.findUniqueOrThrow({
-        where: { id: r.id },
-        include: bundleInclude,
-      });
-      const decision = resolutionDecision(updated);
+      const decision = resolutionDecision(r, materialization);
       if (decision.state === "APPROVED" || decision.state === "REJECTED") {
-        updated.phase = decision.state === "APPROVED" ? "DECIDED" : "REJECTED";
+        r.phase = decision.state === "APPROVED" ? "DECIDED" : "REJECTED";
         await tx.articleResolutionReview.update({
           where: { id: r.id },
-          data: { phase: updated.phase },
+          data: { phase: r.phase },
+          select: { id: true },
         });
-        if (decision.state === "APPROVED")
-          await promoteReviewedArticle(tx, updated);
+        if (decision.state === "APPROVED") await promoteReviewedArticle(tx, r);
       }
-      return this.detail(
-        tx,
-        await tx.articleResolutionReview.findUniqueOrThrow({
-          where: { id: r.id },
-          include: bundleInclude,
-        }),
-        actor,
-      );
+      return this.detail(tx, r, actor, materialization);
     });
   }
   promote(actor: AuthenticatedUser, projectId: string, id: string) {
     return this.write(async (tx) => {
-      const p = await this.scope(tx, actor, projectId, true),
-        r = await this.load(tx, actor, projectId, id, p.creatorId);
+      const { r, materialization } = await this.load(tx, actor, projectId, id);
       const result = await promoteReviewedArticle(tx, r);
-      const detail = await this.detail(
-        tx,
-        await tx.articleResolutionReview.findUniqueOrThrow({
-          where: { id: r.id },
-          include: bundleInclude,
-        }),
-        actor,
-      );
+      const detail = await this.detail(tx, r, actor, materialization);
       return {
         ...detail,
         publication: {

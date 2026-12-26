@@ -34,6 +34,7 @@ describe("private article FIFO staging service without database", () => {
     sequence,
     revision: 0,
     reachedReviewersAt: null,
+    contributionId: id,
     contribution: {
       id,
       documentId,
@@ -462,6 +463,9 @@ describe("private article FIFO staging service without database", () => {
       sequence: 10,
     });
     tx.articleProposalCandidate.findMany.mockResolvedValue(rows);
+    tx.$queryRaw
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(rows.map((r) => r.contribution));
     const r = await service.list(actor, projectId, randomUUID());
     expect(r.items).toHaveLength(50);
     expect(r.nextAfter).toBe(rows[49]!.id);

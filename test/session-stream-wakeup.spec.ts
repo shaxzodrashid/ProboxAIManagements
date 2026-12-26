@@ -3,6 +3,26 @@ import { SessionEventsService } from "../src/sessions/session-events.service";
 
 describe("committed event stream wakeups", () => {
   afterEach(() => jest.useRealTimers());
+  it("keeps channels only while subscribers are listening", () => {
+    const bus = new SessionEventsService();
+    const wake = { id: 1, type: "item.updated", data: null };
+    bus.publish("unobserved", wake);
+    const stream = bus.stream("active");
+    const listener = jest.fn();
+    const first = stream.subscribe();
+    const second = stream.subscribe(listener);
+    expect(bus["channels"].size).toBe(1);
+    first.unsubscribe();
+    bus.publish("active", wake);
+    expect(listener).toHaveBeenCalledWith(wake);
+    second.unsubscribe();
+    expect(bus["channels"].size).toBe(0);
+    const third = stream.subscribe(listener);
+    bus.publish("active", wake);
+    third.unsubscribe();
+    expect(listener).toHaveBeenCalledTimes(2);
+    expect(bus["channels"].size).toBe(0);
+  });
   it("wakes immediately, replays from the last sequence, and detaches after unsubscribe", async () => {
     jest.useFakeTimers();
     const bus = new SessionEventsService();

@@ -7,7 +7,8 @@ import {
 import { createHash } from "node:crypto";
 import { AuthenticatedUser } from "../auth/auth.types";
 import { assertCurrentManagement } from "../prisma/current-management";
-import { lockWorkspace } from "../prisma/workspace-lock";
+import { summarySnapshot } from "./article-list";
+import { articleScope } from "./article-scope";
 import { readDependency } from "../prisma/read-dependency";
 import { PrismaService } from "../prisma/prisma.service";
 import {
@@ -19,13 +20,11 @@ import {
   ArticleComparison,
   articleChanges,
   decodeArticleComparison,
-  decodeArticleVersionProvenance,
   decodePublishedForest,
   emptyPublishedForest,
-  PublicationSnapshot,
 } from "./article-comparison";
 import { StageArticleProposalDto } from "./article-proposals.dto";
-import { validatePublishedVersion } from "./article-version-validation";
+import { currentArticlePublicationBase } from "./article-publication-base";
 import { pendingBatchLimit } from "./article-pending-batch";
 const action = "articleProposalFoundations";
 const missing = () =>
@@ -50,42 +49,12 @@ const stale = () =>
     action,
   );
 type Candidate = ArticleProposalCandidate & {
-  contribution: ArticleProposalContribution;
+  contribution: Omit<ArticleProposalContribution, "createdAt" | "inputHash">;
 };
+const scope = articleScope(missing, action);
 @Injectable()
 export class ArticleProposalsService {
   constructor(private readonly prisma: PrismaService) {}
-  private async scope(
-    tx: Prisma.TransactionClient,
-    actor: AuthenticatedUser,
-    projectId: string,
-    write: boolean,
-    capability = "projects.read",
-  ) {
-    if (actor.type !== undefined && actor.type !== "access") throw missing();
-    await lockWorkspace(tx, actor.workspaceId);
-    await assertCurrentManagement(tx, actor.workspaceId, actor.id, capability);
-    const p = await tx.project.findFirst({
-      where: {
-        id: projectId,
-        workspaceId: actor.workspaceId,
-        OR: [
-          { creatorId: actor.id },
-          { members: { some: { userId: actor.id } } },
-        ],
-      },
-      select: { creatorId: true, archivedAt: true, status: true },
-    });
-    if (!p) throw missing();
-    if (write && (p.archivedAt || p.status === "DELETING"))
-      throw operationError(
-        409,
-        "ARTICLE_PROJECT_INACTIVE",
-        "Project lifecycle blocks article changes",
-        action,
-      );
-    return p;
-  }
   private async write<T>(fn: (tx: Prisma.TransactionClient) => Promise<T>) {
     try {
       return await this.prisma.$transaction(fn);
@@ -96,7 +65,7 @@ export class ArticleProposalsService {
   reserve(actor: AuthenticatedUser, projectId: string, id: string) {
     id = id.toLowerCase();
     return this.write(async (tx) => {
-      await this.scope(tx, actor, projectId, true, "articles.create");
+      await scope(tx, actor, projectId, true, "articles.create");
       const document = await tx.articleDocument.create({
         data: { id, projectId, creatorId: actor.id },
       });
@@ -235,7 +204,7 @@ export class ArticleProposalsService {
     revision: number,
   ) {
     return this.write(async (tx) => {
-      await this.scope(tx, actor, projectId, true, "articles.edit");
+      await scope(tx, actor, projectId, true, "articles.edit");
       const r = await tx.articleProposalCandidate.findFirst({
         where: { id: id.toLowerCase(), projectId, authorId: actor.id },
         include: { contribution: true },
@@ -280,6 +249,7 @@ export class ArticleProposalsService {
   ) {
     const space = await tx.articlePublicationSpace.findUnique({
       where: { projectId },
+      select: { nextSequence: true },
     });
     if (!space || space.nextSequence < 0 || space.nextSequence >= 2147483646)
       throw unavailable();
@@ -296,16 +266,19 @@ export class ArticleProposalsService {
     await tx.articlePublicationSpace.update({
       where: { projectId },
       data: { nextSequence: next },
+      select: { projectId: true },
     });
-    const submitted = await tx.articleProposalCandidate.update({
-      where: { id: r.id },
-      data: {
-        submittedAt: new Date(),
-        submittedSequence: next,
-        revision: 1,
-      },
-      include: { contribution: true },
-    });
+    const submitted = {
+      ...(await tx.articleProposalCandidate.update({
+        where: { id: r.id },
+        data: {
+          submittedAt: new Date(),
+          submittedSequence: next,
+          revision: 1,
+        },
+      })),
+      contribution: r.contribution,
+    };
     const reason = pendingBatchLimit([...pending, submitted]);
     if (reason) {
       const now = new Date();
@@ -386,13 +359,7 @@ export class ArticleProposalsService {
       readingOrder: input.readingOrder.map((id) => id.toLowerCase()),
     };
     return this.write(async (tx) => {
-      const project = await this.scope(
-        tx,
-        actor,
-        projectId,
-        true,
-        "articles.edit",
-      );
+      const project = await scope(tx, actor, projectId, true, "articles.edit");
       if (mode === "submit" && dto.documentId !== dto.sourceArticleId)
         throw operationError(
           400,
@@ -439,61 +406,14 @@ export class ArticleProposalsService {
         dto.baseForestRevision !== baseRevision
       )
         throw stale();
-      if (baseRevision < 0 || (space && space.nextSequence < 0))
-        throw unavailable();
-      const forest = space
-        ? decodePublishedForest(space.forest)
-        : emptyPublishedForest();
-      // Retained canonical forest may name only documents that really have a head.
-      if (
-        (await tx.articleDocument.count({
-          where: {
-            projectId,
-            id: { in: forest.articles.map((a) => a.id) },
-            headVersionId: { not: null },
-          },
-        })) !== forest.articles.length
-      )
-        throw unavailable();
-      let article: PublicationSnapshot["article"] = null;
-      if (document.headVersionId) {
-        const version = await tx.articlePublishedVersion.findUnique({
-          where: { id: document.headVersionId },
-        });
-        if (
-          !version ||
-          version.documentId !== document.id ||
-          version.number < 1
-        )
-          throw unavailable();
-        article = decodeArticleComparison(version.comparison, document.id).after
-          .article;
-        if (version.reviewId) {
-          if (version.resolutionReviewId) throw unavailable();
-          decodeArticleVersionProvenance(version.provenance, version.reviewId);
-          const review = await tx.articleReview.findUnique({
-            where: { id: version.reviewId },
-          });
-          const reviewed = review?.snapshot as
-            { format?: number; title?: unknown; text?: unknown } | undefined;
-          if (
-            !review ||
-            review.projectId !== projectId ||
-            review.state !== "APPROVED" ||
-            reviewed?.format !== 1 ||
-            reviewed.title !== article!.title ||
-            reviewed.text !== article!.text
-          )
-            throw unavailable();
-        } else {
-          article = (await validatePublishedVersion(tx, version, projectId))
-            .after.article;
-        }
-        if (!forest.articles.some((a) => a.id === document.id))
-          throw unavailable();
-      } else if (forest.articles.some((a) => a.id === document.id))
-        throw unavailable();
-      const before: PublicationSnapshot = { format: 1, article, forest };
+      const before = await currentArticlePublicationBase(
+        tx,
+        document,
+        projectId,
+        space,
+        unavailable,
+      );
+      const { forest } = before;
       const expectedIds = new Set([
         ...forest.articles.map((a) => a.id),
         document.id,
@@ -565,31 +485,36 @@ export class ArticleProposalsService {
           nextSequence: counter + 1,
         },
         update: { nextSequence: counter + 1 },
+        select: { projectId: true },
       });
-      const contribution = await tx.articleProposalContribution.create({
-        data: {
-          id: dto.id,
-          documentId: document.id,
-          authorId: actor.id,
-          sourceArticleId: source.id,
-          sourceRevision,
-          baseVersionId: document.headVersionId,
-          baseForestRevision: baseRevision,
-          inputHash,
-          comparison: comparison as unknown as Prisma.InputJsonValue,
-        },
+      const contribution = {
+        id: dto.id,
+        documentId: document.id,
+        authorId: actor.id,
+        sourceArticleId: source.id,
+        sourceRevision,
+        baseVersionId: document.headVersionId,
+        baseForestRevision: baseRevision,
+        inputHash,
+        comparison: comparison as unknown as Prisma.JsonObject,
+      };
+      await tx.articleProposalContribution.create({
+        data: contribution,
+        select: { id: true },
       });
-      const candidate = await tx.articleProposalCandidate.create({
-        data: {
-          id: dto.id,
-          projectId,
-          documentId: document.id,
-          authorId: actor.id,
-          sequence: counter + 1,
-          contributionId: contribution.id,
-        },
-        include: { contribution: true },
-      });
+      const candidate = {
+        ...(await tx.articleProposalCandidate.create({
+          data: {
+            id: dto.id,
+            projectId,
+            documentId: document.id,
+            authorId: actor.id,
+            sequence: counter + 1,
+            contributionId: contribution.id,
+          },
+        })),
+        contribution,
+      };
       if (mode === "submit")
         return this.enqueue(tx, actor, projectId, candidate);
       return this.detail(
@@ -601,7 +526,7 @@ export class ArticleProposalsService {
   read(actor: AuthenticatedUser, projectId: string, id: string) {
     return readDependency("readArticleCandidate", () =>
       this.prisma.$transaction(async (tx) => {
-        const p = await this.scope(tx, actor, projectId, false);
+        const p = await scope(tx, actor, projectId);
         const r = await tx.articleProposalCandidate.findFirst({
           where: {
             id: id.toLowerCase(),
@@ -624,7 +549,7 @@ export class ArticleProposalsService {
   list(actor: AuthenticatedUser, projectId: string, after?: string) {
     return readDependency("listArticleCandidates", () =>
       this.prisma.$transaction(async (tx) => {
-        const p = await this.scope(tx, actor, projectId, false);
+        const p = await scope(tx, actor, projectId);
         const where = {
           projectId,
           ...(p.creatorId === actor.id ? {} : { authorId: actor.id }),
@@ -633,6 +558,7 @@ export class ArticleProposalsService {
         if (after) {
           const anchor = await tx.articleProposalCandidate.findFirst({
             where: { ...where, id: after.toLowerCase() },
+            select: { sequence: true },
           });
           if (!anchor) throw missing();
           sequence = anchor.sequence;
@@ -641,10 +567,23 @@ export class ArticleProposalsService {
           where: { ...where, sequence: { gt: sequence } },
           orderBy: { sequence: "asc" },
           take: 51,
-          include: { contribution: true },
         });
-        const page = rows.slice(0, 50).map((r) => {
-          const d = this.detail(r);
+        if (!rows.length) return { items: [], nextAfter: null };
+        const visible = rows.slice(0, 50);
+        const contributions = await tx.$queryRaw<Candidate["contribution"][]>`
+          SELECT id, "documentId", "authorId", "sourceArticleId", "sourceRevision", "baseVersionId", "baseForestRevision",
+            ${summarySnapshot(Prisma.sql`partial`, "{after,article,text}")} AS comparison
+          FROM (
+            SELECT id, "documentId", "authorId", "sourceArticleId", "sourceRevision", "baseVersionId", "baseForestRevision",
+              ${summarySnapshot(Prisma.sql`comparison`, "{before,article,text}")} AS partial
+            FROM "ArticleProposalContribution"
+            WHERE id IN (${Prisma.join(visible.map((r) => r.contributionId))})
+          ) AS page`;
+        const byId = new Map(contributions.map((c) => [c.id, c]));
+        const page = visible.map((r) => {
+          const contribution = byId.get(r.contributionId);
+          if (!contribution) throw unavailable();
+          const d = this.detail({ ...r, contribution });
           return {
             id: d.id,
             documentId: d.documentId,

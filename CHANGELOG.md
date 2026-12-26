@@ -1,5 +1,21 @@
 # Backend changelog
 
+## 0.16.0 — Employee conversation links and faster Sessions and Spaces
+
+- Use the optional `workId` on employee messages to match a question or an
+  explicit answer to its exact step, even when several questions share a run.
+  Unavailable sources keep their work IDs private.
+- Page through Sessions with indexed cursors and avoid loading retained
+  payloads for routine history reads. Release idle stream subscriptions.
+- Reduce the amount of article text loaded for Spaces lists and reviews.
+  Reuse publication validation while the underlying records remain unchanged.
+  See the [local benchmarks](Docs/sessions-spaces-performance.md).
+- Avoid rewriting unchanged browser credentials while retaining key rotation
+  and session revocation checks.
+- Follow the [app2 rollout](Docs/release-0.16.0-rollout.md) to back up the
+  database and build three PostgreSQL indexes concurrently before activation.
+  The selected Session CLI stays in place.
+
 ## 0.15.0 — Grouped articles and longer drafts in Spaces
 
 - Save, review and publish articles with up to 10,000,000 UTF-16 code units

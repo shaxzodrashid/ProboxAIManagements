@@ -1,6 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { ProboxAiRunner } from "./proboxai-runner.service";
-import { record, publicSessionEventSelect } from "./safe-session-event";
+import { record } from "./safe-session-event";
 
 /** Caller holds the session lock; sequence/hash and payload commit in the same transaction. */
 export async function appendSessionEvent(
@@ -15,8 +15,9 @@ export async function appendSessionEvent(
     policyVersion: number;
   },
 ) {
-  const session = await tx.proboxAiSession.findUniqueOrThrow({
+  const { lastSequence: sequence } = await tx.proboxAiSession.update({
     where: { id: sessionId },
+    data: { lastSequence: { increment: 1 } },
     select: { lastSequence: true },
   });
   const previous = await tx.sessionEvent.findFirst({
@@ -24,9 +25,9 @@ export async function appendSessionEvent(
     orderBy: { sequence: "desc" },
     select: { payloadHash: true },
   });
-  const sequence = session.lastSequence + 1;
-  const event = await tx.sessionEvent.create({
-    select: publicSessionEventSelect,
+  const { projectionVersion, item } = record(payload);
+  return tx.sessionEvent.create({
+    select: { sequence: true, type: true },
     data: {
       sessionId,
       turnId,
@@ -41,14 +42,13 @@ export async function appendSessionEvent(
           }
         : {}),
       projectionVersion:
-        record(payload).projectionVersion === 4
+        projectionVersion === 4
           ? 4
           : ["item.started", "item.updated", "item.completed"].includes(type) &&
-              record(payload).projectionVersion === 3 &&
-              record(record(payload).item).type === "command_execution"
+              projectionVersion === 3 &&
+              record(item).type === "command_execution"
             ? 3
-            : type === "item.completed" &&
-                record(payload).projectionVersion === 2
+            : type === "item.completed" && projectionVersion === 2
               ? 2
               : 1,
       previousHash: previous?.payloadHash,
@@ -58,9 +58,4 @@ export async function appendSessionEvent(
       ),
     },
   });
-  await tx.proboxAiSession.update({
-    where: { id: sessionId },
-    data: { lastSequence: sequence },
-  });
-  return event;
 }

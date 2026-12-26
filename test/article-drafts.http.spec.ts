@@ -392,6 +392,51 @@ if (url) requireFixtureDatabase(url);
         }),
       ).rejects.toMatchObject({ status: 404 });
     });
+    it("rolls back a conflicting archived revision and preserves the current live draft", async () => {
+      const before = await (await create()).json();
+      const { projectId, userId: ownerId } = f.manifest;
+      await f.prisma.articleDraftRevision.create({
+        data: { projectId, ownerId, revision: 2, forest: before },
+      });
+      const response = await create(1);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({
+        code: "CONSTRAINT_CONFLICT",
+        action: "articleDrafts",
+      });
+      expect(await (await call(base())).json()).toEqual(before);
+    });
+    it("keeps exact employee attribution and the saved forest in the same revision", async () => {
+      const { projectId, userId: ownerId } = f.manifest;
+      const employeeId = randomUUID();
+      const article = {
+        id: randomUUID(),
+        title: "Draft",
+        text: 'Quoted "body"\r\n🚀',
+      };
+      await f.prisma.$transaction((tx) =>
+        ArticlesService.appendEmployeeDraft(
+          tx,
+          projectId,
+          ownerId,
+          employeeId,
+          "Author",
+          article,
+        ),
+      );
+      const revision = await f.prisma.articleDraftRevision.findFirstOrThrow({
+        where: { projectId, ownerId, revision: 1 },
+      });
+      expect(revision.employeeAuthorId).toBe(employeeId);
+      expect(revision.employeeAuthorName).toBe("Author");
+      expect(await (await call(base())).json()).toEqual({
+        ...(revision.forest as object),
+        revision: 1,
+      });
+      expect(revision.forest).toMatchObject({
+        articles: [{ ...article, parentId: null }],
+      });
+    });
     it("has one winner for competing revisions from separate PostgreSQL clients", async () => {
       const s = await (await create()).json(),
         id = s.articles[0].id;

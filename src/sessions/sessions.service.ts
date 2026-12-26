@@ -34,11 +34,17 @@ import { assertSessionAuthority } from "../auth/session-authority";
 import {
   safeRunnerEvent,
   eventResponse,
-  publicSessionEventSelect,
+  loadLegacyTools,
   record,
 } from "./safe-session-event";
 import { appendSessionEvent } from "./durable-session-events";
-import { Prisma, SessionStatus, TaskStatus, TurnStatus } from "@prisma/client";
+import {
+  Prisma,
+  ProboxAiSession,
+  SessionStatus,
+  TaskStatus,
+  TurnStatus,
+} from "@prisma/client";
 import type { AppServerSession } from "./app-server-session";
 import { RunnerRequestError } from "./runner-failure";
 import { ProboxAiRunner, RunnerEvent } from "./proboxai-runner.service";
@@ -67,6 +73,7 @@ import {
   archiveRunnerEvent,
   archiveHash,
   historyJson,
+  historyRedactor,
   historyText,
   protectSessionPrompt,
   sessionExecutionInput,
@@ -957,6 +964,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         sessionId,
         "sessions.manage",
         tx,
+        true,
       );
       if (
         !["PAUSED", "COMPLETED", "FAILED", "INTERRUPTED"].includes(
@@ -1989,14 +1997,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async inspector(actorId: string, sessionId: string) {
-    return readDependency("readSessionInspector", () =>
-      this.prisma.$transaction(
-        async (tx) => {
-          await this.assertManager(actorId, sessionId, "sessions.read", tx);
-          return readInspector(tx, sessionId);
-        },
-        { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
-      ),
+    return this.readSnapshot("readSessionInspector", actorId, sessionId, (tx) =>
+      readInspector(tx, sessionId),
     );
   }
 
@@ -2023,6 +2025,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       await this.assertManager(actorId, sessionId);
       const turn = await this.prisma.proboxAiTurn.findUnique({
         where: { id: turnId },
+        select: { sessionId: true },
       });
       if (!turn || turn.sessionId !== sessionId)
         throw new NotFoundException("Turn not found");
@@ -2047,12 +2050,14 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         },
         orderBy: { sequence: "desc" },
         take: 2001,
-        select: { type: true, rawPayload: true, sequence: true },
+        select: { type: true, rawPayload: true },
       });
+      const redact = historyRedactor();
       const agents = new Map<string, Record<string, unknown>>();
       let usage: Record<string, unknown> = {};
       let incomplete: boolean | null = null;
-      for (const event of events.slice(0, 2000).reverse()) {
+      for (let i = Math.min(events.length, 2000) - 1; i >= 0; i--) {
+        const event = events[i]!;
         const payload = record(event.rawPayload);
         if (Array.isArray(payload.byAgent)) {
           usage = record(payload.usage);
@@ -2087,13 +2092,13 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         if (event.type === "agent.message.completed") {
           const message = record(payload.item).text;
           if (typeof message === "string" && message.trim())
-            agent.activity = historyText(message).slice(0, 200);
+            agent.activity = redact(message).slice(0, 200);
         } else if (event.type === "plan.updated") {
           const step =
             Array.isArray(payload.plan) &&
             payload.plan.map(record).find((s) => s.status === "inProgress");
           if (step && typeof step.step === "string")
-            agent.activity = historyText(step.step).slice(0, 200);
+            agent.activity = redact(step.step).slice(0, 200);
         } else {
           Object.assign(agent, payload);
         }
@@ -2136,6 +2141,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           sessionId,
           readOnly ? "sessions.read" : "sessions.manage",
           tx,
+          true,
         );
         if (session.employeeWorkId && !readOnly)
           throw new ConflictException(
@@ -2151,6 +2157,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           throw new NotFoundException("Telegram session not found");
         const turn = await tx.proboxAiTurn.findUnique({
           where: { id: turnId },
+          select: { sessionId: true, status: true },
         });
         const now = await this.databaseNow(tx);
         if (
@@ -2352,6 +2359,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         });
         const turn = await tx.proboxAiTurn.findUnique({
           where: { id: turnId },
+          select: { sessionId: true, status: true },
         });
         const now = await this.databaseNow(tx);
         if (
@@ -2436,12 +2444,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
 
   private async lockRun(tx: Prisma.TransactionClient, sessionId: string) {
     await tx.$queryRaw`SELECT w.id FROM "Workspace" w JOIN "ProboxAiSession" s ON s."workspaceId" = w.id WHERE s.id = ${sessionId} FOR UPDATE OF w`;
-    const ref = await tx.proboxAiSession.findUnique({
-      where: { id: sessionId },
-      select: { taskId: true },
-    });
-    if (ref)
-      await tx.$queryRaw`SELECT id FROM "Task" WHERE id = ${ref.taskId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT t.id FROM "Task" t JOIN "ProboxAiSession" s ON s."taskId" = t.id WHERE s.id = ${sessionId} FOR UPDATE OF t`;
     await tx.$queryRaw`SELECT id FROM "ProboxAiSession" WHERE id = ${sessionId} FOR UPDATE`;
   }
   private async databaseNow(tx: Prisma.TransactionClient) {
@@ -2458,9 +2461,18 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
   ) {
     const s = await tx.proboxAiSession.findUniqueOrThrow({
       where: { id: sessionId },
+      select: {
+        status: true,
+        permissionMode: true,
+        stopConfirmation: true,
+        recoveryReason: true,
+      },
     });
     const t = turnId
-      ? await tx.proboxAiTurn.findUnique({ where: { id: turnId } })
+      ? await tx.proboxAiTurn.findUnique({
+          where: { id: turnId },
+          select: { status: true },
+        })
       : null;
     await appendSessionEvent(tx, sessionId, turnId, "session.state", {
       projectionVersion: 1,
@@ -2923,28 +2935,24 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async get(actorId: string, sessionId: string) {
-    return readDependency("readSession", () =>
-      this.prisma.$transaction(
-        async (tx) => {
-          const session = await this.assertManager(
-            actorId,
-            sessionId,
-            "sessions.read",
-            tx,
-          );
-          return {
-            ...sessionResponse(session, actorId),
-            modelChanges: await sessionModelChanges(tx, sessionId),
-            turns: (
-              await tx.proboxAiTurn.findMany({
-                where: { sessionId },
-                orderBy: [{ startedAt: "asc" }, { id: "asc" }],
-              })
-            ).map(turnResponse),
-          };
-        },
-        { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
-      ),
+    return this.readSnapshot(
+      "readSession",
+      actorId,
+      sessionId,
+      async (tx, session) => {
+        const redact = historyRedactor();
+        return {
+          ...sessionResponse(session, actorId),
+          modelChanges: await sessionModelChanges(tx, sessionId),
+          turns: (
+            await tx.proboxAiTurn.findMany({
+              where: { sessionId },
+              omit: { usageProvenance: true },
+              orderBy: [{ startedAt: "asc" }, { id: "asc" }],
+            })
+          ).map((turn) => turnResponse(turn, redact)),
+        };
+      },
     );
   }
 
@@ -2965,9 +2973,20 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       const now = await this.databaseNow(tx);
       const s = await tx.proboxAiSession.findUniqueOrThrow({
         where: { id: sessionId },
+        select: {
+          runOwner: true,
+          runLeaseExpiresAt: true,
+          employeeWorkId: true,
+          providerId: true,
+          effectiveModel: true,
+          model: true,
+        },
       });
       const t = turnId
-        ? await tx.proboxAiTurn.findUnique({ where: { id: turnId } })
+        ? await tx.proboxAiTurn.findUnique({
+            where: { id: turnId },
+            select: { status: true, codexTurnId: true },
+          })
         : null;
       if (
         s.runOwner !== this.owner ||
@@ -3093,18 +3112,24 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     limit?: number,
     revision?: string,
   ) {
-    return readDependency("readSessionEventDetail", () =>
-      this.prisma.$transaction(
-        async (tx) => {
-          await this.assertManager(actorId, sessionId, "sessions.read", tx);
-          const event = await tx.sessionEvent.findFirst({
-            where: { id: eventId, sessionId },
-          });
-          if (!event) throw new NotFoundException("Session event not found");
-          return sessionDetailPage(event, offset, limit, revision);
-        },
-        { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
-      ),
+    return this.readSnapshot(
+      "readSessionEventDetail",
+      actorId,
+      sessionId,
+      async (tx) => {
+        const event = await tx.sessionEvent.findFirst({
+          where: { id: eventId, sessionId },
+          omit: {
+            rawPayload: true,
+            itemType: true,
+            previousHash: true,
+            payloadHash: true,
+            projectionVersion: true,
+          },
+        });
+        if (!event) throw new NotFoundException("Session event not found");
+        return sessionDetailPage(event, offset, limit, revision);
+      },
     );
   }
 
@@ -3125,85 +3150,13 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       limit > 100
     )
       throw new BadRequestException("Invalid event cursor or page size");
-    return readDependency(
-      includeArchive ? "readRetainedSessionArchive" : "readSessionHistory",
-      () =>
-        this.prisma.$transaction(
-          async (tx) => {
-            const session = await this.assertManager(
-              actorId,
-              sessionId,
-              "sessions.read",
-              tx,
-            );
-            if (
-              untilSequence !== undefined &&
-              (!Number.isSafeInteger(untilSequence) ||
-                untilSequence < after ||
-                untilSequence > session.lastSequence)
-            )
-              throw new ConflictException("Invalid fixed history boundary");
-            const highWaterSequence = untilSequence ?? session.lastSequence;
-            if (after > highWaterSequence)
-              throw new ConflictException(
-                "Event cursor is ahead of persisted history",
-              );
-            const events = await tx.sessionEvent.findMany({
-              select: publicSessionEventSelect,
-              where: {
-                sessionId,
-                sequence: { gt: after, lte: highWaterSequence },
-              },
-              orderBy: { sequence: "asc" },
-              take: limit,
-            });
-            const nextCursor = events.at(-1)?.sequence ?? after;
-            if (
-              events.some(
-                (event, index) => event.sequence !== after + index + 1,
-              ) ||
-              (!events.length && after < highWaterSequence)
-            )
-              throw new ConflictException({
-                code: "SESSION_HISTORY_UNAVAILABLE",
-                message:
-                  "Persisted history has unavailable sequences; reconcile the session snapshot",
-                highWaterSequence,
-              });
-            return {
-              session: sessionResponse(session, actorId),
-              events: events.map(
-                includeArchive ? archiveMetadataEventResponse : eventResponse,
-              ),
-              after,
-              nextCursor,
-              highWaterSequence,
-              hasMore: nextCursor < highWaterSequence,
-              historyAvailability: "RETAINED_WITH_EXPLICIT_OMISSIONS",
-              ...(includeArchive
-                ? {
-                    record: {
-                      retentionPolicy: "RETAIN_UNTIL_AUTHORIZED_DELETION",
-                      catalogSnapshot: historyJson(session.catalogSnapshot),
-                      runtimeProvenance: historyJson(session.runtimeProvenance),
-                      dispatchAttempts: session.dispatchAttempts,
-                      lastDispatchAt: session.lastDispatchAt,
-                    },
-                    archiveEvents: (
-                      await tx.sessionEvent.findMany({
-                        where: {
-                          sessionId,
-                          id: { in: events.map((event) => event.id) },
-                        },
-                        orderBy: { sequence: "asc" },
-                      })
-                    ).map(archiveEventResponse),
-                  }
-                : {}),
-            };
-          },
-          { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
-        ),
+    return this.historyPage(
+      actorId,
+      sessionId,
+      after,
+      limit,
+      untilSequence,
+      includeArchive ? "archive" : "forward",
     );
   }
 
@@ -3224,78 +3177,112 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException(
         "Invalid backward event cursor or page size",
       );
-    return readDependency("readSessionHistoryBackward", () =>
-      this.prisma.$transaction(
-        async (tx) => {
-          const session = await this.assertManager(
-            actorId,
-            sessionId,
-            "sessions.read",
-            tx,
+    return this.historyPage(
+      actorId,
+      sessionId,
+      before,
+      limit,
+      untilSequence,
+      "backward",
+    );
+  }
+
+  private historyPage(
+    actorId: string,
+    sessionId: string,
+    cursor: number | undefined,
+    limit: number,
+    untilSequence: number | undefined,
+    direction: "forward" | "backward" | "archive",
+  ) {
+    const backward = direction === "backward",
+      archive = direction === "archive";
+    const action = backward
+      ? "readSessionHistoryBackward"
+      : archive
+        ? "readRetainedSessionArchive"
+        : "readSessionHistory";
+    return this.readSnapshot(
+      action,
+      actorId,
+      sessionId,
+      async (tx, session) => {
+        const after = backward ? 0 : (cursor ?? 0);
+        if (
+          untilSequence !== undefined &&
+          (!Number.isSafeInteger(untilSequence) ||
+            untilSequence < after ||
+            untilSequence > session.lastSequence)
+        )
+          throw new ConflictException("Invalid fixed history boundary");
+        const highWaterSequence = untilSequence ?? session.lastSequence;
+        // Use <= so the maximum INT sequence remains pageable in both directions.
+        const upper =
+          backward && cursor !== undefined ? cursor - 1 : highWaterSequence;
+        if (upper > highWaterSequence || after > upper)
+          throw new ConflictException(
+            "Event cursor is ahead of persisted history",
           );
-          if (
-            untilSequence !== undefined &&
-            (!Number.isSafeInteger(untilSequence) ||
-              untilSequence < 0 ||
-              untilSequence > session.lastSequence)
-          )
-            throw new ConflictException("Invalid fixed history boundary");
-          const highWaterSequence = untilSequence ?? session.lastSequence;
-          const pageBefore = before ?? highWaterSequence + 1;
-          if (pageBefore > highWaterSequence + 1)
-            throw new ConflictException(
-              "Event cursor is ahead of persisted history",
-            );
-          const expectedFirstSequence = Math.min(
-            pageBefore - 1,
+        const events =
+          after === upper
+            ? []
+            : await tx.sessionEvent.findMany({
+                omit: { archivePayload: !archive },
+                where: {
+                  sessionId,
+                  sequence: backward
+                    ? { lte: upper }
+                    : { gt: after, lte: upper },
+                },
+                orderBy: { sequence: backward ? "desc" : "asc" },
+                take: backward ? limit + 1 : limit,
+              });
+        const lookahead = backward && events.length > limit;
+        if (
+          events.some(
+            (event, i) =>
+              event.sequence !== (backward ? upper - i : after + i + 1),
+          ) ||
+          (!events.length && after < upper) ||
+          (backward && !lookahead && (events.at(-1)?.sequence ?? 0) > 1)
+        )
+          throw new ConflictException({
+            code: "SESSION_HISTORY_UNAVAILABLE",
+            message:
+              "Persisted history has unavailable sequences; reconcile the session snapshot",
             highWaterSequence,
-          );
-          const rows = await tx.sessionEvent.findMany({
-            select: publicSessionEventSelect,
-            where: {
-              sessionId,
-              sequence: { lte: expectedFirstSequence },
-            },
-            orderBy: { sequence: "desc" },
-            take: limit + 1,
           });
-          if (
-            rows.some(
-              (event, index) =>
-                event.sequence !== expectedFirstSequence - index,
-            ) ||
-            (!rows.length && expectedFirstSequence > 0)
-          )
-            throw new ConflictException({
-              code: "SESSION_HISTORY_UNAVAILABLE",
-              message:
-                "Persisted history has unavailable sequences; reconcile the session snapshot",
-              highWaterSequence,
-            });
-          const hasMore = rows.length > limit;
-          const events = rows.slice(0, limit);
-          const nextCursor = events.at(-1)?.sequence ?? 0;
-          if (!hasMore && nextCursor > 1)
-            throw new ConflictException({
-              code: "SESSION_HISTORY_UNAVAILABLE",
-              message:
-                "Persisted history has unavailable sequences; reconcile the session snapshot",
-              highWaterSequence,
-            });
-          return {
-            session: sessionResponse(session, actorId),
-            events: events.map(eventResponse),
-            direction: "backward" as const,
-            before: pageBefore,
-            after: 0,
-            nextCursor,
-            highWaterSequence,
-            hasMore,
-            historyAvailability: "RETAINED_WITH_EXPLICIT_OMISSIONS",
-          };
-        },
-        { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
-      ),
+        if (lookahead) events.pop();
+        if (!archive) await loadLegacyTools(tx, sessionId, events);
+        const nextCursor = events.at(-1)?.sequence ?? after;
+        return {
+          session: sessionResponse(session, actorId),
+          events: events.map(
+            archive ? archiveMetadataEventResponse : eventResponse,
+          ),
+          ...(backward
+            ? { direction: "backward" as const, before: upper + 1 }
+            : {}),
+          after,
+          nextCursor,
+          highWaterSequence,
+          hasMore: backward ? lookahead : nextCursor < highWaterSequence,
+          historyAvailability: "RETAINED_WITH_EXPLICIT_OMISSIONS",
+          ...(archive
+            ? {
+                record: {
+                  retentionPolicy: "RETAIN_UNTIL_AUTHORIZED_DELETION",
+                  catalogSnapshot: historyJson(session.catalogSnapshot),
+                  runtimeProvenance: historyJson(session.runtimeProvenance),
+                  dispatchAttempts: session.dispatchAttempts,
+                  lastDispatchAt: session.lastDispatchAt,
+                },
+                archiveEvents: events.map(archiveEventResponse),
+              }
+            : {}),
+        };
+      },
+      archive,
     );
   }
 
@@ -3304,83 +3291,83 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     sessionId: string,
     cursor?: string,
   ) {
-    return readDependency("readRetainedSessionTurns", () =>
-      this.prisma.$transaction(
-        async (tx) => {
-          await this.assertManager(actor.id, sessionId, "sessions.read", tx);
-          let asOf = await this.databaseNow(tx),
-            after: { startedAt: Date; id: string } | null = null;
-          if (cursor) {
-            try {
-              if (!/^[A-Za-z0-9_-]{1,2048}$/.test(cursor)) throw new Error();
-              const value = JSON.parse(
-                Buffer.from(cursor, "base64url").toString("utf8"),
-              ) as Record<string, unknown>;
-              if (
-                value.version !== 1 ||
-                value.actorId !== actor.id ||
-                value.workspaceId !== actor.workspaceId ||
-                value.sessionId !== sessionId ||
-                typeof value.asOf !== "string" ||
-                typeof value.startedAt !== "string" ||
-                typeof value.id !== "string" ||
-                !/^[0-9a-f-]{36}$/i.test(value.id)
-              )
-                throw new Error();
-              asOf = new Date(value.asOf);
-              after = { startedAt: new Date(value.startedAt), id: value.id };
-              if (
-                !Number.isFinite(asOf.getTime()) ||
-                !Number.isFinite(after.startedAt.getTime()) ||
-                after.startedAt > asOf
-              )
-                throw new Error();
-            } catch {
-              throw new BadRequestException("Invalid retained-turn cursor");
-            }
+    return this.readSnapshot(
+      "readRetainedSessionTurns",
+      actor.id,
+      sessionId,
+      async (tx) => {
+        let asOf: Date,
+          after: { startedAt: Date; id: string } | null = null;
+        if (cursor) {
+          try {
+            if (!/^[A-Za-z0-9_-]{1,2048}$/.test(cursor)) throw new Error();
+            const value = JSON.parse(
+              Buffer.from(cursor, "base64url").toString("utf8"),
+            ) as Record<string, unknown>;
+            if (
+              value.version !== 1 ||
+              value.actorId !== actor.id ||
+              value.workspaceId !== actor.workspaceId ||
+              value.sessionId !== sessionId ||
+              typeof value.asOf !== "string" ||
+              typeof value.startedAt !== "string" ||
+              typeof value.id !== "string" ||
+              !/^[0-9a-f-]{36}$/i.test(value.id)
+            )
+              throw new Error();
+            asOf = new Date(value.asOf);
+            after = { startedAt: new Date(value.startedAt), id: value.id };
+            if (
+              !Number.isFinite(asOf.getTime()) ||
+              !Number.isFinite(after.startedAt.getTime()) ||
+              after.startedAt > asOf
+            )
+              throw new Error();
+          } catch {
+            throw new BadRequestException("Invalid retained-turn cursor");
           }
-          const rows = await tx.proboxAiTurn.findMany({
-            where: {
-              sessionId,
-              startedAt: { lte: asOf },
-              ...(after
-                ? {
-                    OR: [
-                      { startedAt: { gt: after.startedAt } },
-                      { startedAt: after.startedAt, id: { gt: after.id } },
-                    ],
-                  }
-                : {}),
-            },
-            orderBy: [{ startedAt: "asc" }, { id: "asc" }],
-            take: 51,
-          });
-          const page = rows.slice(0, 50),
-            last = page.at(-1);
-          return {
-            items: page.map((row) => ({
-              ...turnResponse(row),
-              usageProvenance: historyJson(row.usageProvenance),
-            })),
-            hasMore: rows.length > 50,
-            nextCursor:
-              rows.length > 50 && last
-                ? Buffer.from(
-                    JSON.stringify({
-                      version: 1,
-                      actorId: actor.id,
-                      workspaceId: actor.workspaceId,
-                      sessionId,
-                      asOf: asOf.toISOString(),
-                      startedAt: last.startedAt.toISOString(),
-                      id: last.id,
-                    }),
-                  ).toString("base64url")
-                : null,
-          };
-        },
-        { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
-      ),
+        } else asOf = await this.databaseNow(tx);
+        const rows = await tx.proboxAiTurn.findMany({
+          where: {
+            sessionId,
+            startedAt: { lte: asOf },
+            ...(after
+              ? {
+                  OR: [
+                    { startedAt: { gt: after.startedAt } },
+                    { startedAt: after.startedAt, id: { gt: after.id } },
+                  ],
+                }
+              : {}),
+          },
+          orderBy: [{ startedAt: "asc" }, { id: "asc" }],
+          take: 51,
+        });
+        const redact = historyRedactor();
+        const page = rows.slice(0, 50),
+          last = page.at(-1);
+        return {
+          items: page.map((row) => ({
+            ...turnResponse(row, redact),
+            usageProvenance: historyJson(row.usageProvenance, 0, redact),
+          })),
+          hasMore: rows.length > 50,
+          nextCursor:
+            rows.length > 50 && last
+              ? Buffer.from(
+                  JSON.stringify({
+                    version: 1,
+                    actorId: actor.id,
+                    workspaceId: actor.workspaceId,
+                    sessionId,
+                    asOf: asOf.toISOString(),
+                    startedAt: last.startedAt.toISOString(),
+                    id: last.id,
+                  }),
+                ).toString("base64url")
+              : null,
+        };
+      },
     );
   }
   stream(
@@ -3453,15 +3440,47 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+  private readSnapshot<T>(
+    action: string,
+    actorId: string,
+    sessionId: string,
+    read: (
+      tx: Prisma.TransactionClient,
+      session: ProboxAiSession,
+    ) => Promise<T>,
+    includeRecord = false,
+  ) {
+    return readDependency(action, () =>
+      this.prisma.$transaction(
+        async (tx) => {
+          const session = await this.assertManager(
+            actorId,
+            sessionId,
+            "sessions.read",
+            tx,
+            includeRecord,
+          );
+          return read(tx, session);
+        },
+        { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+      ),
+    );
+  }
+
   private async assertManager(
     actorId: string,
     sessionId: string,
     permission = "sessions.read",
     tx: Prisma.TransactionClient = this.prisma,
+    includeRecord = false,
   ) {
     const session = await tx.proboxAiSession.findUnique({
       where: { id: sessionId },
-      include: { task: true },
+      omit: {
+        catalogSnapshot: !includeRecord,
+        runtimeProvenance: !includeRecord,
+      },
+      include: { task: { select: { managerId: true, workspaceId: true } } },
     });
     if (!session) throw new NotFoundException("Session not found");
     const actor = await tx.user.findUnique({
@@ -3469,10 +3488,14 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       select: {
         workspaceId: true,
         status: true,
-        roleAssignments: {
+        _count: {
           select: {
-            role: {
-              select: { permissions: { select: { permissionKey: true } } },
+            roleAssignments: {
+              where: {
+                userId: actorId,
+                workspaceId: session.workspaceId,
+                role: { permissions: { some: { permissionKey: permission } } },
+              },
             },
           },
         },
@@ -3489,11 +3512,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       throw new ForbiddenException(
         "Only the assigned manager may access this session",
       );
-    if (
-      !actor.roleAssignments.some((a) =>
-        a.role.permissions.some((p) => p.permissionKey === permission),
-      )
-    )
+    if (!actor._count.roleAssignments)
       throw new ForbiddenException("Session access is no longer available");
     if (session.managedWorkspaceId)
       await this.library!.check(

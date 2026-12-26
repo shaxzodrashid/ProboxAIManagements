@@ -80,28 +80,36 @@ function configuredSecrets() {
 }
 /** Best-effort redaction, never a claim to recognize every secret in arbitrary text. */
 export function historyText(value: string) {
-  let text = value;
-  for (const secret of configuredSecrets())
-    text = text.split(secret).join("[REDACTED]");
-  return text
-    .replace(
-      /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
-      "[REDACTED PRIVATE KEY]",
-    )
-    .replace(
-      /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g,
-      "[REDACTED TOKEN]",
-    )
-    .replace(
-      /\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{16})\b/g,
-      "[REDACTED CREDENTIAL]",
-    )
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
-    .replace(/:\/\/[^\s/@]+@/g, "://[REDACTED]@")
-    .replace(
-      /\b(password|passwd|secret|api[_-]?key|access[_-]?token|authorization)\s*[:=]\s*(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s,;]+)/gi,
-      "$1=[REDACTED]",
-    );
+  return historyRedactor()(value);
+}
+
+// Reuse the environment scan only within one synchronous projection. A new
+// request or stored frame must always see the current credential configuration.
+export function historyRedactor() {
+  let secrets: string[] | undefined;
+  return (text: string) => {
+    for (const secret of (secrets ??= configuredSecrets()))
+      text = text.replaceAll(secret, "[REDACTED]");
+    return text
+      .replace(
+        /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+        "[REDACTED PRIVATE KEY]",
+      )
+      .replace(
+        /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g,
+        "[REDACTED TOKEN]",
+      )
+      .replace(
+        /\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{16})\b/g,
+        "[REDACTED CREDENTIAL]",
+      )
+      .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
+      .replace(/:\/\/[^\s/@]+@/g, "://[REDACTED]@")
+      .replace(
+        /\b(password|passwd|secret|api[_-]?key|access[_-]?token|authorization)\s*[:=]\s*(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s,;]+)/gi,
+        "$1=[REDACTED]",
+      );
+  };
 }
 export function protectSessionPrompt(
   prompt: string,
@@ -189,10 +197,14 @@ const usageFields = new Set([
   "output_tokens",
   "reasoning_output_tokens",
 ]);
-export function historyJson(value: unknown, depth = 0): Prisma.InputJsonValue {
+export function historyJson(
+  value: unknown,
+  depth = 0,
+  redact = historyRedactor(),
+): Prisma.InputJsonValue {
   if (depth > 32)
     return { omitted: true, omissionReason: "MAX_STRUCTURAL_DEPTH" };
-  if (typeof value === "string") return historyText(value);
+  if (typeof value === "string") return redact(value);
   if (value === null || value === undefined)
     return null as unknown as Prisma.InputJsonValue;
   if (typeof value === "number")
@@ -200,7 +212,8 @@ export function historyJson(value: unknown, depth = 0): Prisma.InputJsonValue {
       ? value
       : (null as unknown as Prisma.InputJsonValue);
   if (typeof value === "boolean") return value;
-  if (Array.isArray(value)) return value.map((v) => historyJson(v, depth + 1));
+  if (Array.isArray(value))
+    return value.map((v) => historyJson(v, depth + 1, redact));
   if (typeof value !== "object") return "[OMITTED]";
   const result: Record<string, Prisma.InputJsonValue> = {};
   for (const [key, entry] of Object.entries(value)) {
@@ -217,7 +230,7 @@ export function historyJson(value: unknown, depth = 0): Prisma.InputJsonValue {
       !usageFields.has(key)
     )
       result[key] = "[REDACTED]";
-    else result[key] = historyJson(entry, depth + 1);
+    else result[key] = historyJson(entry, depth + 1, redact);
   }
   return result;
 }

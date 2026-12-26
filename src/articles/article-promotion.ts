@@ -55,6 +55,7 @@ export async function promoteReviewedArticle(
       tx,
       document,
       review.projectId,
+      space,
     );
   } catch (error) {
     if (error instanceof HttpException && error.getStatus() === 409)
@@ -88,6 +89,7 @@ export async function promoteReviewedArticle(
         contributionIds: decision.materialization.contributionIds,
       },
     },
+    select: { id: true, number: true },
   });
   await tx.articleDocument.update({
     where: { id: document.id },
@@ -110,7 +112,9 @@ export async function promoteReviewedArticle(
   await tx.articleResolutionReview.update({
     where: { id: review.id },
     data: { phase: "APPROVED" },
+    select: { id: true },
   });
   review.phase = "APPROVED";
+  review.publishedVersion = { id: version.id, number };
   return { state: "PUBLISHED", versionId: version.id, number } as const;
 }

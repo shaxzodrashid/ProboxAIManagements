@@ -11,17 +11,19 @@ export interface LiveSessionEvent {
 export class SessionEventsService {
   private readonly channels = new Map<string, Subject<LiveSessionEvent>>();
   stream(sessionId: string): Observable<LiveSessionEvent> {
-    return this.channel(sessionId).asObservable();
+    return new Observable((subscriber) => {
+      let channel = this.channels.get(sessionId);
+      if (!channel) {
+        channel = new Subject();
+        this.channels.set(sessionId, channel);
+      }
+      channel.subscribe(subscriber);
+      return () => {
+        if (!channel.observed) this.channels.delete(sessionId);
+      };
+    });
   }
   publish(sessionId: string, event: LiveSessionEvent) {
-    this.channel(sessionId).next(event);
-  }
-  private channel(sessionId: string) {
-    let subject = this.channels.get(sessionId);
-    if (!subject) {
-      subject = new Subject<LiveSessionEvent>();
-      this.channels.set(sessionId, subject);
-    }
-    return subject;
+    this.channels.get(sessionId)?.next(event);
   }
 }

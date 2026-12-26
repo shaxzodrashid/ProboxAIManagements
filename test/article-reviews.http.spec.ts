@@ -752,6 +752,18 @@ if (url) requireFixtureDatabase(url);
         ).snapshot,
       ).toEqual(snapshot);
     });
+    it("retains review list validation for malformed text despite projecting away large valid bodies", async () => {
+      const r = await selected(1);
+      for (const text of ["✍".repeat(80_000), 42]) {
+        await f.prisma.articleReview.update({
+          where: { id: r.id },
+          data: { snapshot: { ...r.article, text } },
+        });
+        const listed = await call("/article-reviews", owner);
+        expect(listed.status).toBe(typeof text === "string" ? 200 : 409);
+        expect(await listed.text()).not.toContain("✍");
+      }
+    });
     it("does not disclose unsupported draft future fields during submission", async () => {
       const space = await f.prisma.articleDraftSpace.findUniqueOrThrow({
         where: {

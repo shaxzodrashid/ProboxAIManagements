@@ -31,7 +31,7 @@ const source = object(
   },
   ["id", "type", "title", "excerpt", "at", "href", "version"],
 );
-const message = object({
+const messageFields = {
   runId: nullable(id),
   id,
   topicId: id,
@@ -56,7 +56,18 @@ const message = object({
       href: string,
     }),
   ),
-});
+};
+const message = object(
+  {
+    ...messageFields,
+    workId: {
+      ...nullable(id),
+      description:
+        "Exact readable work step for this result, question or explicit answer. Absent or null for unlinked and redacted messages.",
+    },
+  },
+  Object.keys(messageFields),
+);
 export const settingsResponse = object({
   id,
   projectId: id,

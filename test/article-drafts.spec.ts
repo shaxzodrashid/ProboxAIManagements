@@ -66,19 +66,23 @@ function fixture() {
           ) ?? null,
         ),
       ),
-      upsert: jest.fn(async (args) => {
-        const key = args.where.projectId_ownerId;
-        spaces.set(
-          key.projectId + ":" + key.ownerId,
-          structuredClone(args.create),
-        );
-      }),
     },
-    articleDraftRevision: {
-      create: jest.fn(async (args) => {
-        journal.push(structuredClone(args.data));
-      }),
-    },
+    $executeRaw: jest.fn(
+      async (
+        _sql,
+        projectId,
+        ownerId,
+        _projectRefId,
+        _ownerRefId,
+        revision,
+        json,
+      ) => {
+        const forest = JSON.parse(json);
+        spaces.set(projectId + ":" + ownerId, { revision, forest });
+        journal.push({ projectId, ownerId, revision, forest });
+        return 1;
+      },
+    ),
   };
   let tail = Promise.resolve();
   const prisma = {
@@ -142,6 +146,20 @@ describe("article draft authority and atomic preservation", () => {
       readingOrder: [],
     });
     expect(f.spaces.size).toBe(0);
+  });
+  it("allows concurrent readers while serializing writers before checking grants", async () => {
+    const f = fixture();
+    await f.service.read(f.actor, f.projectId);
+    await f.create();
+    expect(
+      f.tx.$queryRaw.mock.calls.map((args: unknown[]) => String(args[0])),
+    ).toEqual([
+      expect.stringContaining("FOR SHARE"),
+      expect.stringContaining("FOR UPDATE"),
+    ]);
+    expect(f.tx.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(
+      f.tx.user.findFirst.mock.invocationCallOrder[0]!,
+    );
   });
   it("create grant alone permits creation but never editing or arrangement", async () => {
     const f = fixture();
@@ -454,7 +472,7 @@ describe("article draft authority and atomic preservation", () => {
     const f = fixture();
     const before = await f.create();
     const id = before.articles[0]!.id;
-    f.tx.articleDraftRevision.create.mockRejectedValueOnce(
+    f.tx.$executeRaw.mockRejectedValueOnce(
       new Error("synthetic persistence failure"),
     );
     await expect(
@@ -468,6 +486,21 @@ describe("article draft authority and atomic preservation", () => {
       readingOrder: [],
     });
     expect(await f.create(2)).toMatchObject({ revision: 3 });
+  });
+  it("sends the full draft only once and rejects a conflicting retained revision", async () => {
+    const f = fixture();
+    const before = await f.create();
+    const [sql, ...params] = f.tx.$executeRaw.mock.calls[0]!;
+    expect(
+      params.filter((v) => String(v).includes("Private synthetic content")),
+    ).toHaveLength(1);
+    expect(sql.join("?")).toContain('INSERT INTO "ArticleDraftRevision"');
+    f.tx.$executeRaw.mockResolvedValueOnce(0);
+    await expect(f.create(1)).rejects.toMatchObject({
+      status: 409,
+      response: { code: "CONSTRAINT_CONFLICT", action: "articleDrafts" },
+    });
+    expect(await f.service.read(f.actor, f.projectId)).toEqual(before);
   });
   it("admits one concurrent writer and leaves the stale writer's content unapplied", async () => {
     const f = fixture(),
@@ -490,7 +523,7 @@ describe("article draft authority and atomic preservation", () => {
   it("rolls back the draft snapshot if revision preservation fails", async () => {
     const f = fixture(),
       s = await f.create();
-    f.tx.articleDraftRevision.create.mockRejectedValueOnce(
+    f.tx.$executeRaw.mockRejectedValueOnce(
       new Error("synthetic persistence failure"),
     );
     await expect(

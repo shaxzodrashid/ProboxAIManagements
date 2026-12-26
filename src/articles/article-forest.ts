@@ -124,17 +124,20 @@ const invalid = () =>
   );
 
 // Parent hierarchy and reading sequence are deliberately independent.
-export function validateForest(forest: DraftForest) {
-  const ids = new Set(forest.articles.map((article) => article.id));
+export function validateForest(forest: {
+  format: 1;
+  articles: ArticlePosition[];
+  readingOrder: string[];
+}) {
+  const parents = new Map(forest.articles.map((a) => [a.id, a.parentId]));
   if (
     forest.articles.length > 100 ||
-    ids.size !== forest.articles.length ||
-    forest.readingOrder.length !== ids.size ||
-    new Set(forest.readingOrder).size !== ids.size ||
-    forest.readingOrder.some((id) => !ids.has(id))
+    parents.size !== forest.articles.length ||
+    forest.readingOrder.length !== parents.size ||
+    new Set(forest.readingOrder).size !== parents.size ||
+    forest.readingOrder.some((id) => !parents.has(id))
   )
     throw invalid();
-  const parents = new Map(forest.articles.map((a) => [a.id, a.parentId]));
   for (const article of forest.articles) {
     const published = article.publishedParentId;
     if (
@@ -145,12 +148,10 @@ export function validateForest(forest: DraftForest) {
         published === article.id)
     )
       throw invalid();
-    const seen = new Set<string>();
+    // A cycle cannot reach a root within the eight-level bound.
     let current: string | null = article.id;
-    while (current !== null) {
-      if (!ids.has(current) || seen.has(current) || seen.size >= 8)
-        throw invalid();
-      seen.add(current);
+    for (let depth = 0; current !== null; depth++) {
+      if (depth >= 8 || !parents.has(current)) throw invalid();
       current = parents.get(current)!;
     }
   }

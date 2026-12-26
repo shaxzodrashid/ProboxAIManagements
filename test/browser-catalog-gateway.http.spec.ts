@@ -70,9 +70,8 @@ describe("browser catalog gateway contract", () => {
       }),
     };
     const database = {
-      $queryRaw: jest.fn(),
+      $queryRaw: jest.fn().mockResolvedValue([row]),
       browserSession: {
-        findUnique: jest.fn().mockResolvedValue(row),
         update: jest.fn(),
       },
       sessionToken: {
