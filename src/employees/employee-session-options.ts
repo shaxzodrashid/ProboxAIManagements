@@ -93,6 +93,19 @@ export function validateSelection(
   }
 }
 
+export function sessionProviders(
+  catalog: ModelCatalogService,
+): ModelProviderCatalog[] {
+  // A temporarily unavailable Session catalog must not block unrelated
+  // planning work for agents with several enabled capabilities.
+  try {
+    return catalog.list();
+  } catch (err) {
+    if (!(err instanceof ServiceUnavailableException)) throw err;
+    return [];
+  }
+}
+
 export async function sessionOptions(
   tx: Tx,
   ownerId: string,
@@ -100,15 +113,7 @@ export async function sessionOptions(
   canCreateTask: boolean,
   pro = false,
 ) {
-  // A temporarily unavailable Session catalog must not block unrelated
-  // planning work for agents with several enabled capabilities.
-  let providers: ModelProviderCatalog[];
-  try {
-    providers = catalog.list();
-  } catch (err) {
-    if (!(err instanceof ServiceUnavailableException)) throw err;
-    providers = [];
-  }
+  const providers = sessionProviders(catalog);
   if (!providers.length)
     return {
       sessionExecutorReady: false,
@@ -125,8 +130,14 @@ export async function sessionOptions(
     sessionModels: providers.map(({ id, models }) => ({
       providerId: id,
       models: models.map(
-        ({ id, supportedReasoningEfforts, defaultReasoningEffort }) => ({
+        ({
+          id,
+          displayName,
+          supportedReasoningEfforts,
+          defaultReasoningEffort,
+        }) => ({
           model: id,
+          displayName,
           efforts: supportedReasoningEfforts,
           defaultEffort: defaultReasoningEffort,
         }),

@@ -6857,6 +6857,240 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       },
     };
   }
+  it.each(["Pro model", "Pro model and effort", "legacy and direct revision"])(
+    "revises a poster from Sol to Astra before starting exactly one Session (%s)",
+    async (scenario) => {
+      const pro = scenario.startsWith("Pro");
+      const { steps, cleanup } = await posterBatch();
+      const originalPlan = plan;
+      const originalPro = proAnswer;
+      const originalReview = reviewResponse;
+      const firstStart = starts.length;
+      const sol = {
+        providerId: "openai",
+        model: "gpt-6.2-sol",
+        reasoningEffort: "medium",
+      };
+      const astra = { ...sol, model: "gpt-6.3-astra" };
+      const high = { ...astra, reasoningEffort: "high" };
+      const request =
+        "Can we create a poster for the release of iPhone 18 Pro and Pro Max ?";
+      const switchModel = "Can you select GPT-6.3 Astra instead of 6.2 Sol ?";
+      const catalog = app.get(ModelCatalogService);
+      const snapshot = catalog.snapshot.bind(catalog);
+      const published = jest
+        .spyOn(catalog, "snapshot")
+        .mockImplementation((id) => {
+          const page = snapshot(id);
+          const provider = page.providers.find((p) => p.id === sol.providerId);
+          if (provider && !provider.models.some((m) => m.id === sol.model))
+            provider.models = [
+              ...provider.models,
+              {
+                id: sol.model,
+                displayName: "GPT-6.2 Sol",
+                inputModalities: ["text", "image"],
+                defaultReasoningEffort: "medium",
+                supportedReasoningEfforts: ["medium", "high"],
+              },
+            ];
+          return page;
+        });
+      try {
+        const saved = await db.telegramConversation.create({
+          data: { userId: owner, ...sol },
+        });
+        const poster = {
+          ...steps[0]!,
+          key: "poster",
+          instruction:
+            "Create one iPhone 18 Pro and Pro Max launch poster PNG.",
+        };
+        const proposal = {
+          steps: [{ ...poster, target: { ...poster.target, ...sol } }],
+        };
+        plan = proposal;
+        const ask = {
+          outcome: "ask",
+          reason: "scope",
+          authorization: "uncertain",
+          risk: "medium",
+        };
+        reviewResponse = ask;
+        const review = async (
+          runId: string,
+          choice: typeof sol,
+          denied = false,
+        ) => {
+          await drain();
+          const work = await db.employeeWork.findFirstOrThrow({
+            where: { runId, kind: "session", key: "poster" },
+            include: { reviews: true },
+          });
+          expect(work).toMatchObject({
+            state: denied ? "denied" : "review",
+            artifactId: null,
+            target: { ...poster.target, ...choice },
+            reviews: [
+              { phase: "assignment", outcome: denied ? "deny" : "ask" },
+            ],
+          });
+          expect(captures.at(-1)).toMatchObject({
+            step: "review",
+            phase: "assignment",
+            action: {
+              target: choice,
+              assignments: [{ instruction: poster.instruction }],
+            },
+          });
+          return work;
+        };
+        const approve = (w: { id: string; fence: number }, revision: number) =>
+          api()
+            .post(root + "/work/" + w.id + "/decisions")
+            .send({
+              decision: "approve",
+              expectedRevision: revision,
+              expectedFence: w.fence,
+            });
+        if (pro) {
+          process.env.PROBOXAI_EMPLOYEE_PRO_PROJECTS = p;
+          proAnswer = () => ({
+            ...proposal,
+            acceptance: "One PNG in chat",
+          });
+          reviewResponse = {
+            outcome: "deny",
+            risk: "high",
+            reason: "scope",
+            authorization: "none",
+          };
+        }
+        const first = await workBrief(request);
+        const initial = await review(first.runId, sol, pro);
+        if (pro) {
+          reviewResponse = ask;
+          proAnswer = (ctx) =>
+            ctx.dependencies.length
+              ? { answer: "Poster delivered.", verifiedKeys: ["poster"] }
+              : {
+                  answer: "I'll use Astra for the poster.",
+                  goal: {
+                    action: "revise",
+                    runId: first.runId,
+                    revision: 1,
+                    stepKey: "poster",
+                    sessionChange: { model: astra.model },
+                  },
+                };
+        } else {
+          // Older routers identify only the step. Read the exact selection
+          // from the authenticated owner's revision in that case too.
+          route(switchModel, "revise", request, { stepKey: "poster" });
+        }
+        const beforeSwitch = captures.length;
+        const changed = await brief(switchModel, {
+          replyToId: first.messageId,
+        });
+        const second = await review(changed.runId, astra);
+        expect(captures.slice(beforeSwitch)).toContainEqual(
+          expect.objectContaining({
+            step: pro ? "pro" : "route",
+            message: switchModel,
+            [pro ? "goals" : "assignments"]: expect.arrayContaining([
+              expect.objectContaining({
+                steps: expect.arrayContaining([
+                  expect.objectContaining({
+                    key: "poster",
+                    session: { ...sol, created: false },
+                  }),
+                ]),
+              }),
+            ]),
+          }),
+        );
+        await approve(initial, 1).expect(409);
+        let ready = second;
+        const effortChange = scenario !== "Pro model";
+        if (effortChange) {
+          if (pro) {
+            proAnswer = (ctx) =>
+              ctx.dependencies.length
+                ? { answer: "Poster delivered.", verifiedKeys: ["poster"] }
+                : {
+                    answer: "I'll set thinking effort to high.",
+                    goal: {
+                      action: "revise",
+                      runId: changed.runId,
+                      revision: 2,
+                      stepKey: "poster",
+                      sessionChange: { reasoningEffort: "high" },
+                    },
+                  };
+          }
+          const final = pro
+            ? await brief(
+                "Keep Astra, but turn the thinking effort up to high for this one.",
+                { replyToId: changed.messageId },
+              )
+            : await brief("Set thinking effort to high", {
+                reviseRunId: changed.runId,
+                expectedRevision: 2,
+                impactKeys: ["poster"],
+              });
+          ready = await review(final.runId, high);
+          await approve(second, 2).expect(409);
+        }
+        const expected = effortChange ? high : astra;
+        const revision = effortChange ? 3 : 2;
+        expect(starts).toHaveLength(firstStart);
+        await approve(ready, revision).expect(201);
+        const read = () =>
+          db.employeeWork.findUniqueOrThrow({ where: { id: ready.id } });
+        for (let i = 0; i < 80; i++) {
+          await drain();
+          if ((await read()).state === "review") break;
+          await delay(100);
+        }
+        const checkpoint = await read();
+        expect(checkpoint.result).toBe("VERIFY_SESSION_CHECKPOINT");
+        await approve(checkpoint, revision).expect(201);
+        await drain();
+        expect((await read()).state).toBe("done");
+        const sessions = await db.proboxAiSession.findMany({
+          where: { employeeWorkId: { in: [initial.id, second.id, ready.id] } },
+        });
+        expect(sessions).toMatchObject([
+          {
+            id: checkpoint.artifactId,
+            employeeWorkId: ready.id,
+            status: "COMPLETED",
+            providerId: expected.providerId,
+            effectiveModel: expected.model,
+            effectiveReasoningEffort: expected.reasoningEffort,
+          },
+        ]);
+        expect(starts.slice(firstStart)).toMatchObject([
+          { sessionId: checkpoint.artifactId, ...expected },
+        ]);
+        expect(
+          await db.telegramConversation.findUnique({
+            where: { userId: owner },
+          }),
+        ).toEqual(saved);
+      } finally {
+        published.mockRestore();
+        delete process.env.PROBOXAI_EMPLOYEE_PRO_PROJECTS;
+        proAnswer = originalPro;
+        routed.delete(switchModel);
+        plan = originalPlan;
+        reviewResponse = originalReview;
+        await db.telegramConversation.deleteMany({ where: { userId: owner } });
+        await cleanup();
+      }
+    },
+    45000,
+  );
   it("keeps four saved posters visible after cancelling the last unapproved export", async () => {
     const { steps, cleanup } = await posterBatch();
     try {

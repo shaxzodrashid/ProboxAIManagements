@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.18.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.19.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -62,6 +62,7 @@ Available since refers to the first tracked Git release containing this bounded 
 | Read-only clarification when the agent cannot interpret a request after retry               | 0.14.1          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Owner-scoped background run history, schedule filters and activity details                  | 0.12.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Owner inbox decisions for eligible live Session tool requests                               | 0.8.0           | supported  | [Contract](../Docs/project-employee.md)                        |
+| Revise a proposed Session’s model or reasoning effort before launch                         | 0.19.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Per-task Session model, thinking effort and permission choices with owner review            | 0.8.0           | supported  | [Contract](../Docs/project-employee.md)                        |
 | Read-only board checks and scheduled task reports when matches change                       | 0.12.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Priority, deadlines and bounded human task queries                                          | 0.2.0-dev.1     | supported  | [Contract](../Docs/exact-deadline-sort-contracts.md)           |
@@ -100,6 +101,8 @@ Available since refers to the first tracked Git release containing this bounded 
 | Project plugin marketplace and member OAuth return through the browser gateway              | 0.4.5           | supported  | [Contract](../Docs/project-plugins.md)                         |
 | Member-scoped session index for explicit project-board tasks                                | 0.3.0-dev.1     | supported  | [Contract](../Docs/project-session-query-contracts.md)         |
 | Task identity in project session queries                                                    | 0.3.0-dev.4     | supported  | [Contract](../Docs/project-session-task-identity-contracts.md) |
+| Create a project task and checklist in one transaction and recover the receipt on retry     | 0.19.0          | supported  | [Contract](../Docs/redis-and-task-views.md)                    |
+| Compact task cards, counts and column pagination with optional Redis caching                | 0.19.0          | supported  | [Contract](../Docs/redis-and-task-views.md)                    |
 | Portable PSD layer inspection and revision-pinned session annotations                       | 0.4.13          | supported  | [Contract](../Docs/psd-layer-annotation-contract.md)           |
 | REST follow-up dispatch recovery and session read availability                              | 0.3.0           | supported  | [Contract](../Docs/rest-followup-recovery-contracts.md)        |
 | Opt-in rolling browser sessions, device revocation and recent authentication                | 0.3.4           | foundation | [Contract](../Docs/rolling-authentication-contracts.md)        |
@@ -131,6 +134,7 @@ Available since refers to the first tracked Git release containing this bounded 
 | Shared human task reads and revision-safe collaboration                                     | 0.3.0           | foundation | [Contract](../Docs/shared-human-task-contracts.md)             |
 | One shared manual availability with self revision and retry recovery                        | 0.3.0-dev.8     | supported  | [Contract](../Docs/shared-manual-status-contracts.md)          |
 | Public identity on fresh human task reads                                                   | 0.3.0-dev.3     | supported  | [Contract](../Docs/task-assignee-identity-contracts.md)        |
+| Transactional board revisions and live updates for project task views                       | 0.19.0          | supported  | [Contract](../Docs/redis-and-task-views.md)                    |
 | Revision-safe project workflow statuses                                                     | 0.2.0-dev.1     | supported  | [Contract](../Docs/task-board-status-contracts.md)             |
 | Opt-in task creation retry and readback                                                     | 0.3.0-dev.5     | supported  | [Contract](../Docs/task-creation-recovery-contracts.md)        |
 | Human task edits preserve existing creation text limits                                     | 0.3.0-dev.6     | supported  | [Contract](../Docs/task-text-limit-contracts.md)               |
@@ -142,6 +146,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.19.0**: `refs/tags/v0.19.0`, production, not-deployed.
 - **0.18.0**: `refs/tags/v0.18.0`, production, not-deployed.
 - **0.17.0**: `refs/tags/v0.17.0`, production, not-deployed.
 - **0.16.0**: `refs/tags/v0.16.0`, production, not-deployed.

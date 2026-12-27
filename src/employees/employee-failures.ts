@@ -18,6 +18,16 @@ const attention = {
     ru: "Выбранные настройки сеанса больше недоступны. Отправьте новый запрос, чтобы я мог выбрать другие.",
     uz: "Tanlangan seans sozlamalari endi mavjud emas. Qayta tanlashim uchun yangi so‘rov yuboring.",
   },
+  sessionLocked: {
+    en: "That Session has already started. To change its model or thinking effort, request a new Session.",
+    ru: "Сеанс уже запущен. Чтобы изменить модель или уровень рассуждения, запросите новый сеанс.",
+    uz: "Seans allaqachon boshlangan. Model yoki fikrlash darajasini o‘zgartirish uchun yangi seans so‘rang.",
+  },
+  sessionChoice: {
+    en: "Which Session should use the new settings? Select one workstream to revise.",
+    ru: "Для какого сеанса изменить настройки? Выберите одно направление работы.",
+    uz: "Qaysi seans sozlamalari o‘zgartirilsin? Bitta ish yo‘nalishini tanlang.",
+  },
   executor: {
     en: "The specialist worker is unavailable.",
     ru: "Исполнитель сеанса недоступен.",
@@ -170,6 +180,8 @@ const reasons: Record<string, keyof typeof attention> = {
   DAILY_BUDGET_EXHAUSTED: "daily",
   EMPLOYEE_EXECUTOR_UNAVAILABLE: "executor",
   SESSION_SELECTION_UNAVAILABLE: "sessionSettings",
+  SESSION_SELECTION_LOCKED: "sessionLocked",
+  SESSION_SELECTION_AMBIGUOUS: "sessionChoice",
   AUTHORITY_CHANGED: "rights",
   CAPABILITY_NOT_DELEGATED: "rights",
   MANDATE_CHANGED: "mandate",

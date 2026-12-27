@@ -1049,7 +1049,10 @@ export class EmployeesService {
           )
             throw new ConflictException("SOURCE_CHANGED");
         }
-        return admit(tx, employee, dto, "owner", undefined, prepared);
+        return admit(tx, employee, dto, {
+          catalog: this.sessionCatalog,
+          files: prepared,
+        });
       },
       { timeout: 20000 },
     );

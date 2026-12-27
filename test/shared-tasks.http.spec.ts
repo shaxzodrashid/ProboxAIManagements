@@ -1,3 +1,5 @@
+import { TaskViewController } from "../src/tasks/task-view.controller";
+import { RedisCache } from "../src/cache/redis-cache";
 import {
   boardEventGeneration,
   taskBoardEvents,
@@ -218,6 +220,7 @@ if (url) {
           SharedTaskContentController,
           SharedTasksController,
           HumanTasksController,
+          TaskViewController,
           TaskBoardsController,
           HumanTaskActionsController,
         ],
@@ -225,6 +228,7 @@ if (url) {
           SharedTaskContentService,
           SharedTasksService,
           HumanTasksService,
+          RedisCache,
           TaskBoardsService,
           HumanTaskActionsService,
           TaskDeadlinesService,
@@ -324,6 +328,153 @@ if (url) {
         .set("If-Match", `"${rev ?? (await revision())}"`)
         .send({ requestId, ...body });
 
+    const view = (projectId = target, userId = viewer, query: object = {}) =>
+      http()
+        .get("/projects/" + projectId + "/task-view")
+        .set("Authorization", "Bearer " + userId)
+        .query({ scope: "all", groupBy: "status", limit: 1, ...query });
+
+    it("keeps cached card content separate from live access and assignee display data", async () => {
+      await (await change()).expect(200);
+      await db.taskChecklistItem.create({
+        data: {
+          taskId,
+          title: "Private item",
+          assigneeId: assignee,
+          position: 0,
+          completedAt: new Date(),
+          completedById: assignee,
+          completed: true,
+        },
+      });
+      const first = (await view().expect(200)).body;
+      expect(first.items).toHaveLength(1);
+      expect(first.items[0]).toMatchObject({
+        id: taskId,
+        shared: true,
+        projectId: target,
+        statusId: targetBoard.statuses[0].id,
+        checklistProgress: { completed: 1, total: 1 },
+      });
+      for (const key of [
+        "description",
+        "checklist",
+        "checklistSections",
+        "criteria",
+        "managerId",
+      ])
+        expect(first.items[0]).not.toHaveProperty(key);
+      expect(JSON.stringify(first)).not.toContain(source);
+      await view(target, foreign).expect(404);
+      const cache = app.get(RedisCache);
+      const stats = cache.stats();
+      await db.user.update({
+        where: { id: assignee },
+        data: { fullName: "Updated name" },
+      });
+      try {
+        const same = (await view().expect(200)).body;
+        expect(same.generation).toBe(first.generation);
+        expect(same.items[0].assigneeIdentities[0].displayName).toBe(
+          "Updated name",
+        );
+        if (stats.ready && stats.stored > 0)
+          expect(cache.stats().hits).toBeGreaterThan(stats.hits);
+        await db.projectMember.delete({
+          where: { projectId_userId: { projectId: target, userId: viewer } },
+        });
+        await view().expect(404);
+      } finally {
+        await db.projectMember.upsert({
+          where: { projectId_userId: { projectId: target, userId: viewer } },
+          create: { projectId: target, userId: viewer },
+          update: {},
+        });
+        await db.user.update({
+          where: { id: assignee },
+          data: { fullName: "Staff" },
+        });
+      }
+      await db.project.update({
+        where: { id: source },
+        data: { archivedAt: new Date() },
+      });
+      expect((await view().expect(200)).body.total).toBe(0);
+      expect(
+        (await view(target, viewer, { lifecycle: "ARCHIVED" }).expect(200)).body
+          .total,
+      ).toBe(1);
+      await db.project.update({
+        where: { id: source },
+        data: { archivedAt: null },
+      });
+      await (await change("unshare")).expect(200);
+      expect((await view().expect(200)).body.total).toBe(0);
+    });
+
+    it("pages each column independently and rejects changed, cross-user and cross-filter cursors", async () => {
+      for (let i = 0; i < 4; i++)
+        await db.task.create({
+          data: {
+            workspaceId: w,
+            creatorId: owner,
+            managerId: assignee,
+            title: "Card " + i,
+            description: "Searchable note",
+            humanState: { create: { priority: i % 2 ? "LOW" : "HIGH" } },
+            boardEntry: {
+              create: {
+                boardId: targetBoard.id,
+                statusId: targetBoard.statuses[i % 2].id,
+                position: i,
+              },
+            },
+          },
+        });
+      const first = (await view().expect(200)).body;
+      expect(first).toMatchObject({
+        total: 4,
+        hasMore: false,
+        nextCursor: null,
+      });
+      expect(first.items).toHaveLength(2);
+      expect(first.columns).toHaveLength(2);
+      const cursor = first.columns[0].nextCursor;
+      const second = (await view(target, viewer, { cursor }).expect(200)).body;
+      expect(second.columns).toEqual([
+        { key: first.columns[0].key, nextCursor: null },
+      ]);
+      expect(second.items[0].statusId).toBe(first.columns[0].key);
+      expect(first.items.map((i: any) => i.id)).not.toContain(
+        second.items[0].id,
+      );
+      await view(target, viewer, { cursor, groupBy: "priority" }).expect(400);
+      await view(target, owner, { cursor }).expect(400);
+      const priorities = (
+        await view(target, viewer, {
+          groupBy: "priority",
+          q: "searchable",
+        }).expect(200)
+      ).body;
+      expect(priorities.items).toHaveLength(2);
+      expect(priorities.columns.filter((c: any) => c.nextCursor)).toHaveLength(
+        2,
+      );
+      const table = (
+        await view(target, viewer, { groupBy: undefined }).expect(200)
+      ).body;
+      expect(table.items).toHaveLength(1);
+      expect(table.hasMore).toBe(true);
+      await db.task.update({
+        where: { id: second.items[0].id },
+        data: { title: "Changed" },
+      });
+      await view(target, viewer, { cursor }).expect(409);
+      await view(target, viewer, {
+        groupBy: undefined,
+        cursor: table.nextCursor,
+      }).expect(409);
+    });
     it("queries originals and shares with local statuses, unified counts and generation recovery", async () => {
       await (await change()).expect(200);
       const local = await db.task.create({

@@ -1,4 +1,8 @@
 import { Module } from "@nestjs/common";
+import { ProjectTaskCreationsController } from "./project-task-creations.controller";
+import { ProjectTaskCreationsService } from "./project-task-creations.service";
+import { TaskBoardSignal } from "./task-board-signal";
+import { TaskViewController } from "./task-view.controller";
 import { SharedTaskContentController } from "./shared-task-content.controller";
 import { SharedTaskContentService } from "./shared-task-content.service";
 import { SharedTasksController } from "./shared-tasks.controller";
@@ -17,6 +21,8 @@ import { TaskDeadlinesService } from "./task-deadlines.service";
 @Module({
   imports: [AuthModule],
   controllers: [
+    ProjectTaskCreationsController,
+    TaskViewController,
     SharedTaskContentController,
     SharedTasksController,
     HumanTaskActionsController,
@@ -26,6 +32,8 @@ import { TaskDeadlinesService } from "./task-deadlines.service";
     HumanTasksController,
   ],
   providers: [
+    ProjectTaskCreationsService,
+    TaskBoardSignal,
     SharedTaskContentService,
     SharedTasksService,
     HumanTaskActionsService,

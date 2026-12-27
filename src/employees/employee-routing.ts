@@ -7,6 +7,11 @@ import {
   type DecisionBatch,
 } from "./employee-decisions";
 import { decisionModels } from "./employee-model-catalog";
+import {
+  isSessionChange,
+  sessionChangeInstructions,
+  type SessionChange,
+} from "./employee-session-change";
 
 export const actions = {
   schedules:
@@ -23,7 +28,7 @@ export const actions = {
   assign:
     "Do new work, including a polite request for a concrete deliverable. Different subject means a new assignment.",
   revise:
-    "Change an identifiable assignment or delivered result. Includes short, indirect and polite corrections.",
+    "Change an identifiable assignment or delivered result, including a request to switch an AI Session's model or thinking effort. Includes short, indirect and polite corrections.",
   answer:
     "The owner supplies the missing information for a specific open question. Never approve or deny an action.",
   cancel:
@@ -61,7 +66,18 @@ export interface RoutingInput {
     original?: string;
     status: string;
     failure?: { stage: string; reason: string };
-    steps: { key: string; kind: string; state: string; question?: string }[];
+    steps: {
+      key: string;
+      kind: string;
+      state: string;
+      question?: string;
+      session?: {
+        providerId: string;
+        model: string;
+        reasoningEffort: string;
+        created: boolean;
+      };
+    }[];
   }[];
   moreAssignments: boolean;
 }
@@ -72,6 +88,7 @@ export type Decision = {
   language: Language;
   deliverables: Output[];
   stepKey?: string;
+  sessionChange?: SessionChange;
   reply?: string;
   query?: string;
   taskCheck?: TaskFilter;
@@ -95,6 +112,7 @@ For assign or revise identify actual requested outputs, excluding examples, sugg
 
 export const routingPrompt = [
   policy,
+  sessionChangeInstructions,
   ...Object.entries(actions).map(([a, b]) => a + " = " + b),
   "Return ONE JSON object with action, target, confidence (0 to 1 for both intent and target together), language (en/ru/uz), and deliverables (an array, empty unless assign or revise). Target is the exact supplied target label or the string none. Use none for a new assignment or general status. Never invent a label.",
   ...Object.entries(outputs).map(([a, b]) => a + " = " + b),
@@ -156,6 +174,7 @@ export function parseDecision(
           "language",
           "deliverables",
           "stepKey",
+          "sessionChange",
           "reply",
           "query",
           "taskCheck",
@@ -219,6 +238,15 @@ export function parseDecision(
       throw new Error("Invalid decision field");
     result[key] = text.trim();
   }
+  if (v.sessionChange !== undefined) {
+    if (
+      v.action !== "revise" ||
+      !result.stepKey ||
+      !isSessionChange(v.sessionChange)
+    )
+      throw new Error("Invalid Session change");
+    result.sessionChange = v.sessionChange;
+  }
   if (v.taskCheck !== undefined) {
     if (v.action !== "lookup" || result.query || result.stepKey)
       throw new Error("Invalid task check");
@@ -270,6 +298,8 @@ export function checkedDecision(
     (action === "assign" && target !== "none") ||
     (input.focus && target !== "none" && input.focus !== target) ||
     (stepKey && !item?.steps.some((s) => s.key === stepKey)) ||
+    (decision.sessionChange &&
+      !item?.steps.some((s) => s.key === stepKey && s.session)) ||
     (needsJob && (!item || item.status === "needs_verification")) ||
     (needsJob && !input.focus && input.moreAssignments) ||
     (["assign", "revise", "answer"].includes(action) && confidence < 0.8) ||

@@ -295,10 +295,10 @@ export class EmployeeQueue {
             tx,
             s.employee,
             { requestId: s.id, text: s.brief, timezone: s.timezone, language },
-            "schedule",
-            "schedule:" + s.id + ":" + s.nextAt.toISOString(),
-            [],
-            filter && report ? { filter, report } : undefined,
+            {
+              occurrenceKey: "schedule:" + s.id + ":" + s.nextAt.toISOString(),
+              checked: filter && report ? { filter, report } : undefined,
+            },
           );
       const nextAt = nextOccurrence(s, new Date(now));
       await tx.employeeSchedule.update({

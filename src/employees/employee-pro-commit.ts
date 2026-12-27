@@ -127,6 +127,7 @@ async function changeGoal(
   context: ProContext,
   refs: SourceRef[],
   g: NonNullable<ProReply["goal"]>,
+  catalog: ModelCatalogService,
 ) {
   const observed = context.goals.find(
     (goal) => goal.runId === g.runId && goal.revision === g.revision,
@@ -175,6 +176,7 @@ async function changeGoal(
       !observed.steps.some(
         (w) =>
           w.key === step.key &&
+          (!g.sessionChange || w.session) &&
           w.fence === step.fence &&
           w.state === step.state,
       ))
@@ -256,8 +258,7 @@ async function changeGoal(
     prior,
     g.stepKey ? [g.stepKey] : undefined,
     refs,
-    [],
-    true,
+    { catalog, sessionChange: g.sessionChange, automatic: true },
   );
   return next;
 }
@@ -460,8 +461,16 @@ export async function commitPro(
     if (response.memory) await changeMemory(tx, e, s, refs, response.memory);
     if (response.goal)
       run =
-        (await changeGoal(tx, e, grants, s, context, refs, response.goal)) ??
-        run;
+        (await changeGoal(
+          tx,
+          e,
+          grants,
+          s,
+          context,
+          refs,
+          response.goal,
+          catalog,
+        )) ?? run;
     // Store source-dependent prose only on the work. Inbox reads rehydrate
     // it after checking every reference, including the delivered revision.
     const receipt = await notice(

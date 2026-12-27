@@ -381,6 +381,8 @@ The planner emits an ordered dependency graph. PostgreSQL owns message deduplica
 
 The agent selects the provider, model, thinking effort and permission mode for **each** Session. It receives the same published model catalog and supported efforts as the Session composer. The owner's valid personal model preference is a starting point. An explicit request takes priority. These choices leave personal preferences and the agent's planning and writing models unchanged. The inbox shows the selection during review and in work details. Approval binds the exact choices to the assignment. An unavailable selection cannot silently switch to another model.
 
+Before launch, reply to a proposal with “Can you select GPT-6.3 Astra instead of 6.2 Sol?” or “Set thinking effort to high”. The agent revises the selected Session and submits its new settings for review. The original brief, files, destination and permissions stay in place. A model change keeps the current effort when supported and otherwise uses the new model's default. An explicitly requested effort must be supported. To change these settings after a Session starts, request a new Session.
+
 The agent's approval setting controls when it can launch the Session. The Session's own permission mode controls prompts during execution. With **Ask for approval**, the owner reviews eligible requests in the inbox. **Approve for me** uses the native automatic reviewer. **Full access** runs without prompts within the selected execution limits. The runner still enforces the owner's project membership, grants, project tools and directory limits. A one-time permission decision requires `sessions.manage` and the same unexpired live request.
 
 ### Coding and project work

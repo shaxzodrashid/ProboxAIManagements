@@ -44,6 +44,7 @@ integration("browser Tasks board end to end", () => {
       "tasks.workflow.move",
       "tasks.details.manage",
       "tasks.deadlines.manage",
+      "tasks.checklists.manage",
     ];
     await f.prisma.permission.createMany({
       data: grants.map((key) => ({
@@ -165,6 +166,59 @@ integration("browser Tasks board end to end", () => {
     expect(
       (await call("/api/projects/not-an-id/tasks/query")).response.status,
     ).toBe(404);
+    expect(f.runner.starts).toHaveLength(0);
+  });
+  it("submits and recovers one complete draft through the cookie gateway and reads a compact view", async () => {
+    const root = "/api/projects/" + f.manifest.projectId;
+    const { value: board } = await call(root + "/task-board");
+    const draft = {
+      includeTask: true,
+      title: "Browser submission",
+      description: "Visible in detail",
+      requestId: randomUUID(),
+      statusId: board.statuses[0].id,
+      priority: "HIGH",
+      assigneeIds: [f.manifest.userId],
+      checklist: [
+        {
+          itemId: randomUUID(),
+          assigneeId: f.manifest.userId,
+          title: "Draft item",
+        },
+      ],
+    };
+    const creations = root + "/task-creations";
+    expect(
+      (await call(creations, "POST", draft, { "X-CSRF-Token": "invalid" }))
+        .response.status,
+    ).toBe(403);
+    const saved = await call(creations, "POST", draft);
+    expect(saved.response.status).toBe(201);
+    const { task, boardRevision, ...receipt } = saved.value;
+    expect(task).toMatchObject({
+      id: receipt.taskId,
+      ownerId: f.manifest.userId,
+      description: draft.description,
+    });
+    expect(task.checklist).toHaveLength(1);
+    expect((await call(creations + "/" + draft.requestId)).value).toEqual(
+      receipt,
+    );
+    const path =
+      root +
+      "/task-view?scope=all&groupBy=priority&limit=20&lifecycle=ACTIVE&q=Browser";
+    const page = await call(path);
+    expect(page.response.status).toBe(200);
+    expect(page.value.total).toBe(1);
+    expect(page.value.boardRevision).toBe(boardRevision);
+    expect(page.value.items[0]).toMatchObject({
+      id: saved.value.taskId,
+      checklistProgress: { total: 1, completed: 0 },
+    });
+    expect(page.value.items[0]).not.toHaveProperty("checklist");
+    const detail = await call(root + "/tasks/" + saved.value.taskId);
+    expect(detail.value.description).toBe(draft.description);
+    expect(detail.value.checklist).toHaveLength(1);
     expect(f.runner.starts).toHaveLength(0);
   });
 });

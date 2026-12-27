@@ -3,6 +3,11 @@ import { validStatusEmoji } from "../accounts/custom-status";
 import { plain, validatePlan, type PlanStep } from "./employee-contract";
 import { memoryCategories } from "./employee.dto";
 import { historyText } from "../sessions/session-history";
+import {
+  isSessionChange,
+  sessionChangeInstructions,
+  type SessionChange,
+} from "./employee-session-change";
 
 type MemoryChange = {
   action: "remember" | "correct" | "forget";
@@ -17,6 +22,7 @@ type GoalChange = {
   runId: string;
   revision: number;
   stepKey?: string;
+  sessionChange?: SessionChange;
 };
 export type ProReply = {
   answer: string;
@@ -44,6 +50,7 @@ For durable actions use the steps schema above AND include "acceptance":"specifi
 When allowReaction is true, prefer {"reaction":"<one emoji>"} instead of a text reply if simple acknowledgment is enough, for example thanks, good news or an FYI. Choose any single Unicode emoji that fits the owner's tone and meaning. The reaction goes on the latest owner message. Do not put a lone emoji in "answer". If the request requires real work, you can add "reaction" to the initial steps object while starting that work. When origin is owner and the event is an explicit assignment, reactions are only allowed alongside steps. Never substitute a reaction for an answer to a question, a requested action, an approval, a missing detail, a blocker, a status report or a deliverable. employeeReaction in history only acknowledges receipt.
 Only on an explicit current owner request with allowChanges, an answer may also contain ONE of:
 "goal":{"action":"answer"|"cancel"|"revise","runId":"exact goal id","revision":number,"stepKey":"exact key"} to supply the current message to an open question, stop the identified goal, or revise the targeted step. Omit stepKey for cancellation or whole revisions before any effect. Never approve on the owner's behalf. Cancellation can be pending. A revision starts work and needs verification.
+${sessionChangeInstructions} Put sessionChange inside goal. Resolve choices against sessionModels. If the requested choice is unavailable, explain and ask for an alternative. The current model and ownerSessionPreference are not restrictions on the Session.
 "memory":{"action":"remember"|"correct"|"forget","id":"visible memory id","revision":number,"text":"verbatim excerpt from current owner message","category":"preference"|"fact"|"procedure"|"decision","expiresAt":"optional explicit ISO instant"}. Omit id and revision for remember, omit content fields for forget. Do not infer permanent policy from conversation. No grants, approvals or credentials in memory.`;
 
 function invalid(): never {
@@ -160,11 +167,15 @@ export function proResponse(raw: unknown): ProResponse {
     return invalid();
   if (r.goal !== undefined) {
     const g = r.goal;
-    exact(g, ["action", "runId", "revision", "stepKey"]);
+    exact(g, ["action", "runId", "revision", "stepKey", "sessionChange"]);
     if (
       !versioned(g.runId, g.revision) ||
       !["answer", "revise", "cancel"].includes(g.action) ||
       (g.stepKey !== undefined && !key(g.stepKey)) ||
+      (g.sessionChange !== undefined &&
+        (g.action !== "revise" ||
+          !g.stepKey ||
+          !isSessionChange(g.sessionChange))) ||
       (g.action === "answer" && !g.stepKey) ||
       (g.action === "cancel" && g.stepKey !== undefined)
     )

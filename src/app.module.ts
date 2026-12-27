@@ -1,3 +1,4 @@
+import { CacheModule } from "./cache/cache.module";
 import { Module } from "@nestjs/common";
 import { ArticlesModule } from "./articles/articles.module";
 import { ConfigModule } from "@nestjs/config";
@@ -23,6 +24,7 @@ import { NotificationDispatcher } from "./notifications/notification-dispatcher"
     ArticlesModule,
     ConfigModule.forRoot({ isGlobal: true }),
     PrismaModule,
+    CacheModule,
     StorageModule,
     TelegramModule,
     AuthModule,

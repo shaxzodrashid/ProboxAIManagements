@@ -1,6 +1,7 @@
+import { TaskBoardSignal } from "./task-board-signal";
 import { boardEventGeneration, taskBoardEvents } from "./task-board-events";
 import { projectTaskAvatars } from "./task-avatars";
-import { Injectable, NotFoundException } from "@nestjs/common";
+import { Injectable, Optional, NotFoundException } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { AuthenticatedUser } from "../auth/auth.types";
 import { authenticationDependency } from "../auth/authentication-failures";
@@ -14,14 +15,23 @@ import { HumanTaskQueryDto } from "./human-task-query.dto";
 
 @Injectable()
 export class HumanTasksService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly signal?: TaskBoardSignal,
+  ) {}
   async events(actor: AuthenticatedUser, projectId: string) {
     const generation = await boardEventGeneration(
       this.prisma,
       actor,
       projectId,
     );
-    return taskBoardEvents(this.prisma, actor, projectId, generation);
+    return taskBoardEvents(
+      this.prisma,
+      actor,
+      projectId,
+      generation,
+      this.signal,
+    );
   }
   query(actor: AuthenticatedUser, projectId: string, query: HumanTaskQueryDto) {
     return queryHumanTasks(this.prisma, actor, projectId, query);

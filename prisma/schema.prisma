@@ -468,6 +468,7 @@ model TelegramSession {
 }
 
 model User {
+  projectTaskCreations      ProjectTaskCreationReceipt[]
   projectEmployees          ProjectEmployee[]
   pluginCredentials         ProjectPluginCredential[]
   authRevokedAt             DateTime?
@@ -963,6 +964,7 @@ model BrowserSession {
 }
 
 model Task {
+  projectCreation    ProjectTaskCreationReceipt?
   employeeAuthorId   String?
   employeeAuthorName String?
   creationReceipt    TaskCreationReceipt?
@@ -973,19 +975,19 @@ model Task {
   deadline           TaskDeadline?
   boardEntry         TaskBoardEntry?
   sharedEntries      TaskSharedBoardEntry[]
-  id                 String                 @id @default(uuid())
+  id                 String                      @id @default(uuid())
   workspaceId        String
-  workspace          Workspace              @relation(fields: [workspaceId], references: [id])
+  workspace          Workspace                   @relation(fields: [workspaceId], references: [id])
   title              String
   description        String
   criteria           String?
-  status             TaskStatus             @default(QUEUED)
+  status             TaskStatus                  @default(QUEUED)
   creatorId          String
-  creator            User                   @relation("taskCreator", fields: [creatorId], references: [id])
+  creator            User                        @relation("taskCreator", fields: [creatorId], references: [id])
   managerId          String
-  manager            User                   @relation("taskManager", fields: [managerId], references: [id])
-  createdAt          DateTime               @default(now())
-  updatedAt          DateTime               @updatedAt
+  manager            User                        @relation("taskManager", fields: [managerId], references: [id])
+  createdAt          DateTime                    @default(now())
+  updatedAt          DateTime                    @updatedAt
   sessions           ProboxAiSession[]
 
   @@index([workspaceId, status])
@@ -1122,6 +1124,7 @@ model VideoRecord {
 }
 
 model Project {
+  taskCreations             ProjectTaskCreationReceipt[]
   videoRecords              VideoRecord[]
   employees                 ProjectEmployee[]
   libraryEntries            LibraryEntry[]
@@ -1189,12 +1192,21 @@ model ProjectLifecycleExecution {
 
 // Human workflow is separate from Task.status, which is runner-owned.
 model TaskBoard {
-  id        String            @id @default(dbgenerated("(gen_random_uuid())::text"))
-  projectId String            @unique
-  project   Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  revision  Int               @default(0)
+  id        String             @id @default(dbgenerated("(gen_random_uuid())::text"))
+  projectId String             @unique
+  project   Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  revision  Int                @default(0)
   statuses  TaskBoardStatus[]
   audits    TaskBoardAudit[]
+  content   TaskBoardRevision?
+}
+
+// A separate counter keeps workflow editing (TaskBoard.revision) independent.
+model TaskBoardRevision {
+  boardId  String    @id
+  board    TaskBoard @relation(fields: [boardId], references: [id], onDelete: Cascade)
+  revision BigInt
+  writer   BigInt
 }
 
 model TaskBoardStatus {
@@ -2406,4 +2418,20 @@ model EmployeeWorkspaceBudget {
   workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
 
   @@id([workspaceId, day])
+}
+
+model ProjectTaskCreationReceipt {
+  workspaceId String
+  creatorId   String
+  projectId   String
+  requestId   String
+  taskId      String   @unique
+  inputHash   String   @db.VarChar(64)
+  createdAt   DateTime @default(now())
+  creator     User     @relation(fields: [creatorId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+  project     Project  @relation(fields: [projectId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+  task        Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@id([workspaceId, creatorId, requestId])
+  @@index([projectId])
 }

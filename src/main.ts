@@ -1,3 +1,4 @@
+import { configureProjectTaskBodyParser } from "./tasks/project-task-body-parser";
 import cookieParser = require("cookie-parser");
 import helmet from "helmet";
 import { ValidationPipe } from "@nestjs/common";
@@ -18,6 +19,7 @@ async function bootstrap() {
   app.setGlobalPrefix("api/v1");
   app.use(helmet());
   app.use(cookieParser());
+  configureProjectTaskBodyParser(app);
   configureArticleBodyParser(app);
   app.useGlobalPipes(
     new ValidationPipe({

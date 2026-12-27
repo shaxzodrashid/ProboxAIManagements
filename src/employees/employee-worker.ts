@@ -2056,7 +2056,15 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
               job.refs.length
           )
             throw new ConflictException("SOURCE_CHANGED");
-          await applyDecision(tx, e, s, grants, job.context, result);
+          await applyDecision(
+            tx,
+            e,
+            s,
+            grants,
+            job.context,
+            result,
+            this.sessionCatalog,
+          );
           if (job.decisions) {
             const applied = await tx.employeeWork.findUnique({
               where: { id: s.id },

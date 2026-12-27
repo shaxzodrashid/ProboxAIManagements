@@ -85,7 +85,7 @@ export class HumanTasksController {
   @ApiOperation({
     summary: "Stream caller-scoped board invalidations",
     description:
-      "SSE board.invalidated carries an opaque generation only; initial event always requires REST reconciliation. Polls persisted committed state every second with fresh OPEN membership/session checks; no replay or task/audit payload. Heartbeats while unchanged. Reconnect and refresh REST on close. Does not grant board configuration or execution access.",
+      "SSE board.invalidated carries an opaque generation and decimal boardRevision. Reconcile if the view revision differs or is missing. Committed changes wake the stream. A one-second revision probe also checks OPEN membership and session validity; no replay or task/audit payload. Heartbeats while unchanged. Reconnect and refresh REST on close. Does not grant board configuration or execution access.",
   })
   events(
     @CurrentUser() actor: AuthenticatedUser,

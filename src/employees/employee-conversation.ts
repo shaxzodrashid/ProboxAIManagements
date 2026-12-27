@@ -11,6 +11,7 @@ import type { Language } from "./employee-chat";
 import { sourceRefs, searchSources, resolveSources } from "./employee-search";
 import { failureText, stepFailure } from "./employee-failures";
 import type { Decision, RoutingInput } from "./employee-routing";
+import { readableWork, sessionSummary } from "./employee-context-summary";
 
 // Clean only the opening address of an outgoing chat reply. Do not rewrite
 // self-introductions, quoted briefs, employee names elsewhere, or user input.
@@ -81,6 +82,8 @@ const workSelect = {
   kind: true,
   state: true,
   instruction: true,
+  artifactId: true,
+  target: true,
   sourceRefs: true,
   fence: true,
 } as const;
@@ -217,6 +220,14 @@ export async function conversation(
     }),
   ]);
   const candidates = [...active.slice(0, 12), ...completed.slice(0, 4)];
+  const readableSession = await readableWork(
+    tx,
+    e,
+    grants,
+    e.capabilities.includes("session") && grants.has("sessions.read")
+      ? candidates.flatMap((c) => c.work.filter((w) => w.kind === "session"))
+      : [],
+  );
   // Pin failures and open questions separately. A long run can easily
   // exceed the first 16 action targets, and plans are never edit targets.
   const issues = candidates.length
@@ -427,6 +438,7 @@ export async function conversation(
           key: w.key,
           kind: w.kind,
           state: w.state,
+          ...(readableSession(w) ? sessionSummary(w, e, grants) : {}),
           ...(readable.has(w.id)
             ? { question: excerpt(w.instruction, 320) }
             : {}),

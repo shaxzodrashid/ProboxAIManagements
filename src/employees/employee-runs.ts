@@ -23,6 +23,9 @@ import {
   type SourceRef,
 } from "./employee-search";
 import { authorizedAssignment, sessionTarget } from "./employee-session-policy";
+import type { ModelCatalogService } from "../sessions/model-catalog.service";
+import { sessionRevision, type SessionChange } from "./employee-session-change";
+import { mergeEvidence } from "./employee-context-summary";
 import { mediaVersion } from "./employee-revisions";
 import {
   memoryIntent,
@@ -407,11 +410,19 @@ export async function admit(
   tx: Tx,
   e: ProjectEmployee,
   dto: EmployeeMessageDto,
-  origin = "owner",
-  occurrenceKey?: string,
-  files: PreparedFile[] = [],
-  checked?: { filter: TaskFilter; report: TaskReport },
+  options:
+    | { catalog: ModelCatalogService; files: PreparedFile[] }
+    | {
+        occurrenceKey: string;
+        checked?: { filter: TaskFilter; report: TaskReport };
+      },
 ) {
+  const scheduled = "occurrenceKey" in options;
+  const origin = scheduled ? "schedule" : "owner";
+  const catalog = scheduled ? undefined : options.catalog;
+  const files = scheduled ? [] : options.files;
+  const occurrenceKey = scheduled ? options.occurrenceKey : undefined;
+  const checked = scheduled ? options.checked : undefined;
   const pro = proEnabled(e.projectId);
   const supplied = dto.text?.trim();
   if (!supplied && !files.length)
@@ -669,7 +680,9 @@ export async function admit(
   ];
   if (pro) {
     if (prior) {
-      await queueBrief(tx, e, run, text, prior, dto.impactKeys, quotedRefs);
+      await queueBrief(tx, e, run, text, prior, dto.impactKeys, quotedRefs, {
+        catalog,
+      });
     } else {
       if (checked) {
         await tx.employeeWork.create({
@@ -867,7 +880,9 @@ export async function admit(
           ru: "Приступаю к заданию по расписанию.",
         }[language],
   );
-  await queueBrief(tx, e, run, text, prior, dto.impactKeys, quotedRefs);
+  await queueBrief(tx, e, run, text, prior, dto.impactKeys, quotedRefs, {
+    catalog,
+  });
   return {
     messageId: message.id,
     topicId,
@@ -886,9 +901,24 @@ export async function queueBrief(
   prior: PriorRun | null,
   impactKeys: string[] | undefined,
   quotedRefs: SourceRef[],
-  deliverables: Output[] = [],
-  automatic = false,
+  options: {
+    catalog?: ModelCatalogService;
+    sessionChange?: SessionChange;
+    deliverables?: Output[];
+    automatic?: boolean;
+  },
 ) {
+  const {
+    catalog,
+    sessionChange,
+    deliverables = [],
+    automatic = false,
+  } = options;
+  const revision =
+    prior && catalog
+      ? sessionRevision(catalog, text, sessionChange, prior.work, impactKeys)
+      : undefined;
+  if (revision && !impactKeys) impactKeys = [revision.key];
   // Re-plan the whole assignment when its scope changes before any effect.
   // Existing artifacts must stay attached for reconciliation, never reissued.
   const replan =
@@ -959,6 +989,7 @@ export async function queueBrief(
       for (const s of steps)
         if (s.dependencies.some((k) => impacted.has(k))) impacted.add(s.key);
     for (const s of steps) {
+      const change = revision?.key === s.key ? revision : undefined;
       if (
         impacted.has(s.key) &&
         s.kind === "document" &&
@@ -1001,8 +1032,7 @@ export async function queueBrief(
         const instruction = file
           ? "Revise the pinned previous output. Preserve unrelated details. Original brief:\n" +
             s.instruction +
-            "\nOwner correction:\n" +
-            text
+            (change?.settingsOnly ? "" : "\nOwner correction:\n" + text)
           : "Revise the previous private draft in place. Preserve the other requirements and return the full revised text.";
         await tx.employeeWork.create({
           data: {
@@ -1014,7 +1044,9 @@ export async function queueBrief(
             dependencies: s.dependencies,
             state: "queued",
             replacesWorkId: s.id,
-            ...(file ? { target: file.target } : {}),
+            ...(file
+              ? { target: { ...file.target, ...change?.selection } }
+              : {}),
             sourceRefs: refsJson([
               ...new Map(
                 refs.map((ref) => [
@@ -1141,6 +1173,8 @@ export async function queueBrief(
         }
       } else {
         const applied = !!s.artifactId;
+        const refs = sourceRefs(s.sourceRefs);
+        if (change) mergeEvidence(refs, quotedRefs);
         await tx.employeeWork.create({
           data: {
             runId: run.id,
@@ -1148,15 +1182,26 @@ export async function queueBrief(
             kind: s.kind,
             title: s.title,
             instruction:
-              s.kind === "session" && !applied && impactKeys?.includes(s.key)
+              s.kind === "session" &&
+              !applied &&
+              impactKeys?.includes(s.key) &&
+              !change?.settingsOnly
                 ? s.instruction + "\n\nOwner correction:\n" + text
                 : s.instruction,
             dependencies: s.dependencies,
-            target: s.target ?? Prisma.DbNull,
+            target: change
+              ? { ...sessionTarget(s.target, true), ...change.selection }
+              : (s.target ?? Prisma.DbNull),
+            ...(change
+              ? {
+                  replacesWorkId: s.replacesWorkId,
+                  contextMessageIds: s.contextMessageIds,
+                }
+              : {}),
             state: applied ? "blocked" : "queued",
             sourceRefs: applied
               ? (s.sourceRefs ?? Prisma.DbNull)
-              : refsJson(quotedRefs),
+              : refsJson(change ? refs : quotedRefs),
             result: applied ? "PRIOR_EFFECT_REQUIRES_RECONCILIATION" : null,
             artifactId: applied ? s.artifactId : null,
           },

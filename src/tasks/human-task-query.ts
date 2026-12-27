@@ -35,15 +35,11 @@ const expressions: Record<string, string> = {
     "CASE d.value->>'kind' WHEN 'TIMED' THEN 0 WHEN 'DATE' THEN 1 ELSE 2 END",
   createdAt: 't."createdAt"',
 };
-export async function queryHumanTasks(
-  prisma: PrismaService,
+export function taskQueryParts(
   actor: AuthenticatedUser,
   projectId: string,
   query: HumanTaskQueryDto,
 ) {
-  if (actor.type !== undefined && actor.type !== "access")
-    throw fail(403, "Human task access required");
-  projectId = projectId.toLowerCase();
   const priorities = [...(query.priorities ?? [])].sort(),
     statusIds = [...(query.statusIds ?? [])]
       .map((id) => id.toLowerCase())
@@ -53,7 +49,13 @@ export async function queryHumanTasks(
   const fields = sort.map((key) => key.replace(/^-/, ""));
   if (
     new Set(fields).size !== fields.length ||
-    sort.some((key) => !expressions[key.replace(/^-/, "")]) ||
+    sort.some(
+      (key) =>
+        !Object.prototype.hasOwnProperty.call(
+          expressions,
+          key.replace(/^-/, ""),
+        ),
+    ) ||
     !Number.isInteger(limit) ||
     limit < 1 ||
     limit > 100
@@ -76,6 +78,53 @@ export async function queryHumanTasks(
       ]),
     )
     .digest("hex");
+  const clauses: Prisma.Sql[] = [
+    Prisma.sql`t."workspaceId" = ${actor.workspaceId}`,
+    Prisma.sql`b."projectId" = ${projectId}`,
+  ];
+  if (query.q !== undefined) {
+    const pattern = "%" + query.q.replace(/[\\%_]/g, (c) => "\\" + c) + "%";
+    clauses.push(
+      Prisma.sql`(t.title ILIKE ${pattern} OR t.description ILIKE ${pattern})`,
+    );
+  }
+  if (priorities.length) {
+    const values = priorities.filter((p) => p !== "UNSET");
+    const options = values.length
+      ? [Prisma.sql`hs.priority::text IN (${Prisma.join(values)})`]
+      : [];
+    if (priorities.includes("UNSET"))
+      options.push(Prisma.sql`hs.priority IS NULL`);
+    clauses.push(Prisma.sql`(${Prisma.join(options, " OR ")})`);
+  }
+  if (statusIds.length)
+    clauses.push(Prisma.sql`e."statusId" IN (${Prisma.join(statusIds)})`);
+  if (query.assigneeId)
+    clauses.push(
+      Prisma.sql`EXISTS (SELECT 1 FROM "TaskAssignee" a WHERE a."taskId"=t.id AND a."userId"=${query.assigneeId.toLowerCase()})`,
+    );
+  const order = Prisma.raw(
+    sort
+      .map((key) =>
+        key.replace(/^-/, "") === "deadline"
+          ? `${expressions.deadline} ASC, CASE WHEN d.value->>'kind'='TIMED' THEN (d.value->>'instant')::timestamptz END ${key.startsWith("-") ? "DESC" : "ASC"} NULLS LAST, CASE WHEN d.value->>'kind'='DATE' THEN d.value->>'date' END ${key.startsWith("-") ? "DESC" : "ASC"} NULLS LAST`
+          : `${expressions[key.replace(/^-/, "")]} ${key.startsWith("-") ? "DESC" : "ASC"} NULLS LAST`,
+      )
+      .join(", ") + ", t.id DESC",
+  );
+  const base = Prisma.sql`FROM "Task" t JOIN (${query.scope === "all" ? Prisma.sql`SELECT "taskId", "boardId", "statusId", position FROM "TaskBoardEntry" UNION ALL SELECT "taskId", "boardId", "statusId", position FROM "TaskSharedBoardEntry"` : Prisma.sql`SELECT "taskId", "boardId", "statusId", position FROM "TaskBoardEntry"`}) e ON e."taskId"=t.id JOIN "TaskBoardStatus" s ON s.id=e."statusId" JOIN "TaskBoard" b ON b.id=s."boardId" AND b.id=e."boardId" JOIN "TaskBoardEntry" oe ON oe."taskId"=t.id JOIN "TaskBoard" ob ON ob.id=oe."boardId" JOIN "Project" op ON op.id=ob."projectId" LEFT JOIN "TaskHumanState" hs ON hs."taskId"=t.id LEFT JOIN "TaskDeadline" d ON d."taskId"=t.id WHERE ${Prisma.join(clauses, " AND ")}`;
+  return { scope, limit, base, order };
+}
+export async function queryHumanTasks(
+  prisma: PrismaService,
+  actor: AuthenticatedUser,
+  projectId: string,
+  query: HumanTaskQueryDto,
+) {
+  if (actor.type !== undefined && actor.type !== "access")
+    throw fail(403, "Human task access required");
+  projectId = projectId.toLowerCase();
+  const { scope, limit, base, order } = taskQueryParts(actor, projectId, query);
   let cursor: Cursor | undefined;
   if (query.cursor !== undefined) {
     try {
@@ -131,42 +180,6 @@ export async function queryHumanTasks(
         >`SELECT CURRENT_TIMESTAMP AS now`;
         if (cursor && new Date(cursor.asOf) > clock!.now)
           throw fail(400, "Invalid human task query cursor");
-        const clauses: Prisma.Sql[] = [
-          Prisma.sql`t."workspaceId" = ${actor.workspaceId}`,
-          Prisma.sql`b."projectId" = ${projectId}`,
-        ];
-        if (query.q !== undefined) {
-          const pattern =
-            "%" + query.q.replace(/[\\%_]/g, (c) => "\\" + c) + "%";
-          clauses.push(
-            Prisma.sql`(t.title ILIKE ${pattern} OR t.description ILIKE ${pattern})`,
-          );
-        }
-        if (priorities.length) {
-          const values = priorities.filter((p) => p !== "UNSET");
-          const options = values.length
-            ? [Prisma.sql`hs.priority::text IN (${Prisma.join(values)})`]
-            : [];
-          if (priorities.includes("UNSET"))
-            options.push(Prisma.sql`hs.priority IS NULL`);
-          clauses.push(Prisma.sql`(${Prisma.join(options, " OR ")})`);
-        }
-        if (statusIds.length)
-          clauses.push(Prisma.sql`e."statusId" IN (${Prisma.join(statusIds)})`);
-        if (query.assigneeId)
-          clauses.push(
-            Prisma.sql`EXISTS (SELECT 1 FROM "TaskAssignee" a WHERE a."taskId"=t.id AND a."userId"=${query.assigneeId.toLowerCase()})`,
-          );
-        const order = Prisma.raw(
-          sort
-            .map((key) =>
-              key.replace(/^-/, "") === "deadline"
-                ? `${expressions.deadline} ASC, CASE WHEN d.value->>'kind'='TIMED' THEN (d.value->>'instant')::timestamptz END ${key.startsWith("-") ? "DESC" : "ASC"} NULLS LAST, CASE WHEN d.value->>'kind'='DATE' THEN d.value->>'date' END ${key.startsWith("-") ? "DESC" : "ASC"} NULLS LAST`
-                : `${expressions[key.replace(/^-/, "")]} ${key.startsWith("-") ? "DESC" : "ASC"} NULLS LAST`,
-            )
-            .join(", ") + ", t.id DESC",
-        );
-        const base = Prisma.sql`FROM "Task" t JOIN (${query.scope === "all" ? Prisma.sql`SELECT "taskId", "boardId", "statusId", position FROM "TaskBoardEntry" UNION ALL SELECT "taskId", "boardId", "statusId", position FROM "TaskSharedBoardEntry"` : Prisma.sql`SELECT "taskId", "boardId", "statusId", position FROM "TaskBoardEntry"`}) e ON e."taskId"=t.id JOIN "TaskBoardStatus" s ON s.id=e."statusId" JOIN "TaskBoard" b ON b.id=s."boardId" AND b.id=e."boardId" JOIN "TaskBoardEntry" oe ON oe."taskId"=t.id JOIN "TaskBoard" ob ON ob.id=oe."boardId" JOIN "Project" op ON op.id=ob."projectId" LEFT JOIN "TaskHumanState" hs ON hs."taskId"=t.id LEFT JOIN "TaskDeadline" d ON d."taskId"=t.id WHERE ${Prisma.join(clauses, " AND ")}`;
         const version = Prisma.sql`jsonb_build_array(t.id,t.title,t.description,t."createdAt",hs.priority,hs.revision,e."statusId",e.position,d.revision,d.value,op."archivedAt",op.status)::text`;
         // Bound digest materialization without transferring all task content.
         // Counting/ranking still scan the filtered set under query time budgets.

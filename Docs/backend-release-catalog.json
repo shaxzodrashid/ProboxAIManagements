@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.19.0",
+      "gitRef": "refs/tags/v0.19.0",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.18.0",
       "gitRef": "refs/tags/v0.18.0",
       "channel": "production",
@@ -427,6 +433,34 @@
     }
   ],
   "features": [
+    {
+      "id": "project-task-views",
+      "title": "Compact task cards, counts and column pagination with optional Redis caching",
+      "since": "0.19.0",
+      "state": "supported",
+      "contract": "Docs/redis-and-task-views.md"
+    },
+    {
+      "id": "project-task-creation",
+      "title": "Create a project task and checklist in one transaction and recover the receipt on retry",
+      "since": "0.19.0",
+      "state": "supported",
+      "contract": "Docs/redis-and-task-views.md"
+    },
+    {
+      "id": "task-board-revisions",
+      "title": "Transactional board revisions and live updates for project task views",
+      "since": "0.19.0",
+      "state": "supported",
+      "contract": "Docs/redis-and-task-views.md"
+    },
+    {
+      "id": "employee-session-revisions",
+      "title": "Revise a proposed Session’s model or reasoning effort before launch",
+      "since": "0.19.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
     {
       "id": "employee-decision-providers",
       "title": "Optional OpenAI and Google DeepMind decision providers with per-employee fallback controls",

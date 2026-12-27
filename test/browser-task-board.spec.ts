@@ -10,6 +10,9 @@ describe("browser task board proxy allowlist", () => {
     const root = `projects/${p}/tasks/${t}`;
     const cases = [
       ["GET", `projects/${p}/task-board`],
+      ["GET", `projects/${p}/task-view`],
+      ["POST", `projects/${p}/task-creations`],
+      ["GET", `projects/${p}/task-creations/${r}`],
       ["GET", `projects/${p}/tasks/query`],
       ["GET", `projects/${p}/tasks/events/stream`],
       ["GET", `projects/${p}/tasks/${t}`],
@@ -36,6 +39,10 @@ describe("browser task board proxy allowlist", () => {
     for (const [method, path] of cases)
       expect(browserProxyAllowed(method!, path!)).toBe(true);
     for (const [method, path] of [
+      ["POST", `projects/${p}/task-view`],
+      ["GET", `projects/${p}/task-creations`],
+      ["POST", `projects/${p}/task-creations/${r}`],
+      ["GET", `projects/${p}/task-creations/not-an-id`],
       ["DELETE", "tasks"],
       ["GET", `${root}/details`],
       ["POST", `${root}/shares/${s}`],

@@ -1,5 +1,20 @@
 # Backend changelog
 
+## 0.19.0 — Project task views, creation receipts and Session revisions
+
+- Load compact [task cards and counts](Docs/redis-and-task-views.md) by
+  status or priority. Board events include the committed revision. Reads
+  still check access when the optional Redis cache serves a page.
+- Save a project task, assignees, deadline and checklist together. If the
+  response is lost, recover the receipt with the original request ID or
+  retry the same draft without creating a duplicate.
+- Ask an [employee](Docs/project-employee.md) to change a proposed Session’s
+  model or reasoning effort before launch and review the updated selection.
+- Follow the [app2 rollout](Docs/release-0.19.0-rollout.md) to back up
+  PostgreSQL, configure a private Redis cache and apply both migrations
+  before switching the API. Upgrade the frontend after the backend.
+  Existing task routes remain available.
+
 ## 0.18.0 — Employee file retrieval, image reviews and decision providers
 
 - Find and [resend earlier deliveries](Docs/project-employee.md#resending-an-earlier-file)

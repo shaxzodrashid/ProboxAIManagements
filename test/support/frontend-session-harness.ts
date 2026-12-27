@@ -1,3 +1,8 @@
+import { TaskViewController } from "../../src/tasks/task-view.controller";
+import { RedisCache } from "../../src/cache/redis-cache";
+import { ProjectTaskCreationsController } from "../../src/tasks/project-task-creations.controller";
+import { ProjectTaskCreationsService } from "../../src/tasks/project-task-creations.service";
+import { configureProjectTaskBodyParser } from "../../src/tasks/project-task-body-parser";
 import { HumanTasksController } from "../../src/tasks/human-tasks.controller";
 import { HumanTasksService } from "../../src/tasks/human-tasks.service";
 import { HumanTaskActionsController } from "../../src/tasks/human-task-actions.controller";
@@ -395,6 +400,8 @@ export async function createFrontendSessionHarness(
     projects.onModuleInit = () => {};
     const module = await Test.createTestingModule({
       controllers: [
+        ProjectTaskCreationsController,
+        TaskViewController,
         HumanTasksController,
         HumanTaskActionsController,
         TaskBoardsController,
@@ -422,6 +429,8 @@ export async function createFrontendSessionHarness(
         PersonalModelPreferencesController,
       ],
       providers: [
+        ProjectTaskCreationsService,
+        RedisCache,
         HumanTasksService,
         HumanTaskActionsService,
         TaskBoardsService,
@@ -483,6 +492,7 @@ export async function createFrontendSessionHarness(
     app = module.createNestApplication<NestExpressApplication>();
     app.useLogger(false);
     app.setGlobalPrefix("api/v1");
+    configureProjectTaskBodyParser(app);
     configureArticleBodyParser(app);
     app.useGlobalPipes(
       new ValidationPipe({

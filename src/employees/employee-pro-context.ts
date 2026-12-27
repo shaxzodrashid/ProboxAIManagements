@@ -5,11 +5,12 @@ import { historyText } from "../sessions/session-history";
 import type { Tx } from "./employee-access";
 import { type InboxItem, excerpt } from "./employee-conversation";
 import {
-  sourceRefs,
-  resolveSources,
-  searchSources,
-  type SourceRef,
-} from "./employee-search";
+  currentSessions,
+  mergeEvidence,
+  readableWork,
+  sessionSummary,
+} from "./employee-context-summary";
+import { searchSources, type SourceRef } from "./employee-search";
 import { displayQuestion } from "./employee-questions";
 import { keywordsOf } from "./employee-terms";
 import { memoryVersion } from "./employee-memory";
@@ -17,11 +18,6 @@ import { PRO_SESSION_TOOLS, proSessions } from "./employee-pro-sessions";
 import { PRO_FILE_TOOLS, searchProFiles } from "./employee-pro-files";
 import type { ProRead } from "./employee-pro-contract";
 import { plain } from "./employee-contract";
-import {
-  allowedSources,
-  type SourceRow,
-  validatedRows,
-} from "./employee-sources";
 import { attachmentFields, fileRef } from "./employee-attachments";
 import {
   DELIVERY_TOOLS,
@@ -29,14 +25,7 @@ import {
   type DeliveryChoices,
 } from "./employee-deliveries";
 
-export function mergeEvidence(refs: SourceRef[], additions: SourceRef[]) {
-  for (const next of additions) {
-    const old = refs.find((r) => r.type === next.type && r.id === next.id);
-    if (old && old.version !== next.version)
-      throw new ConflictException("SOURCE_CHANGED");
-    if (!old) refs.push(next);
-  }
-}
+export { mergeEvidence };
 
 export async function validateEvidence(
   tx: Tx,
@@ -49,89 +38,6 @@ export async function validateEvidence(
     (await searchSources(tx, e, grants, { q: "" }, refs)).length !== refs.length
   )
     throw new ConflictException("SOURCE_CHANGED");
-}
-
-async function currentSessions(
-  tx: Tx,
-  e: ProjectEmployee,
-  grants: Set<string>,
-  ids: string[],
-) {
-  const current = new Map<string, SourceRef>();
-  if (
-    !ids.length ||
-    !e.capabilities.includes("search") ||
-    !grants.has("sessions.read")
-  )
-    return current;
-  const scope = await allowedSources(
-    tx,
-    e,
-    grants,
-    new Set(["session_history"]),
-  );
-  const rows = await tx.$queryRaw<
-    SourceRow[]
-  >`SELECT * FROM (${scope}) s WHERE s.id=ANY(${[...new Set(ids)]}::text[])`;
-  for (const { id, version, type } of await validatedRows(tx, e, rows))
-    current.set(id, { id, version, type });
-  return current;
-}
-
-type ReferencedWork = {
-  kind: string;
-  sourceRefs: unknown;
-  artifactId: string | null;
-};
-
-// Recheck each work record as a unit. Even an unfinished Session with no
-// completion receipt must still be visible under the live manager and file ACL.
-async function readableWork(
-  tx: Tx,
-  e: ProjectEmployee,
-  grants: Set<string>,
-  work: ReferencedWork[],
-) {
-  const search = e.capabilities.includes("search");
-  const candidates = work.filter(
-    (w) =>
-      search ||
-      (!["search", "session", "task_check"].includes(w.kind) &&
-        sourceRefs(w.sourceRefs).every((r) =>
-          ["message", "memory"].includes(r.type),
-        )),
-  );
-  const resolve = await resolveSources(tx, e, grants, candidates);
-  const eligible = new Set(candidates);
-  const sessions = await currentSessions(
-    tx,
-    e,
-    grants,
-    candidates.flatMap((w) => [
-      ...(w.kind === "session" && w.artifactId ? [w.artifactId] : []),
-      ...sourceRefs(w.sourceRefs).flatMap((r) =>
-        r.type === "session" ? [r.id] : [],
-      ),
-    ]),
-  );
-  return (w: ReferencedWork) => {
-    if (!eligible.has(w)) return;
-    const evidence = sourceRefs(w.sourceRefs);
-    const sources = resolve(evidence);
-    if (sources.length !== evidence.length) return;
-    const refs = evidence.map((r) =>
-      r.type === "attachment" ? { ...r, type: "upload_handle" } : r,
-    );
-    for (const id of [
-      ...(w.kind === "session" && w.artifactId ? [w.artifactId] : []),
-      ...evidence.flatMap((r) => (r.type === "session" ? [r.id] : [])),
-    ]) {
-      const receipt = sessions.get(id);
-      if (!receipt) return;
-      mergeEvidence(refs, [receipt]);
-    }
-    return { sources, refs };
-  };
 }
 
 // Fit whole records in priority order, keeping handles for paginated reads.
@@ -189,6 +95,7 @@ export async function proContext(
         state: true,
         fence: true,
         artifactId: true,
+        target: true,
         sourceRefs: true,
       },
       orderBy: { createdAt: "desc" as const },
@@ -279,9 +186,13 @@ export async function proContext(
       status,
       updatedAt,
       brief: excerpt(brief.text, 520),
-      steps: work
-        .filter(readable)
-        .map(({ key, kind, state, fence }) => ({ key, kind, state, fence })),
+      steps: work.filter(readable).map((w) => ({
+        key: w.key,
+        kind: w.kind,
+        state: w.state,
+        fence: w.fence,
+        ...sessionSummary(w, e, grants),
+      })),
     })),
     12000,
   );
@@ -467,6 +378,7 @@ export async function readProContext(
           title: excerpt(w.title, 160),
           state: w.state,
           decision: w.decision,
+          ...sessionSummary(w, e, grants),
           question:
             w.kind === "question"
               ? excerpt(displayQuestion(w), 1800)

@@ -648,6 +648,8 @@ Authentication availability: [credential rejection versus infrastructure failure
 
 Existing-task detail reads: [stable IDs and authorization scope](Docs/task-detail-read-contracts.md).
 
+See [Redis setup, reusable caching and project Tasks UI bindings](Docs/redis-and-task-views.md).
+
 Task-board/status lifecycle: [October 13 permissions, migration and audited contracts](Docs/task-board-status-contracts.md).
 
 Task deadlines: [calendar dates, timed instants and linked-owner / unlinked-manager authorization](Docs/task-deadline-contracts.md).

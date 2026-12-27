@@ -2,6 +2,7 @@ import { ConflictException } from "@nestjs/common";
 import type { ProjectEmployee } from "@prisma/client";
 import type { Tx } from "./employee-access";
 import { historyText } from "../sessions/session-history";
+import type { ModelCatalogService } from "../sessions/model-catalog.service";
 import {
   activityText,
   cancellationText,
@@ -45,6 +46,7 @@ export async function applyDecision(
   grants: Set<string>,
   context: Conversation,
   result: Result,
+  catalog: ModelCatalogService,
 ) {
   const d = checkedDecision(context.input, result.value);
   const selected = routingTarget(context, d);
@@ -608,17 +610,12 @@ export async function applyDecision(
         "ack",
         understood(brief, d.language, !!revision, d.understanding),
       );
-      await queueBrief(
-        tx,
-        e,
-        run,
-        brief,
-        revision,
-        impactKeys,
-        refs,
-        d.deliverables,
-        true,
-      );
+      await queueBrief(tx, e, run, brief, revision, impactKeys, refs, {
+        catalog,
+        sessionChange: d.sessionChange,
+        deliverables: d.deliverables,
+        automatic: true,
+      });
       return;
     }
   }
