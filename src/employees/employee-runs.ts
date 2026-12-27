@@ -215,9 +215,11 @@ export async function refreshRun(
   if (stoppedRuns.includes(r.status)) return;
   const steps = await tx.employeeWork.findMany({
     where: { runId: r.id },
+    orderBy: [{ createdAt: "asc" }, { key: "asc" }],
     select: {
       id: true,
       fence: true,
+      imageReviewId: true,
       key: true,
       kind: true,
       state: true,
@@ -281,8 +283,13 @@ export async function refreshRun(
   }
   if (r.lane === "work") {
     // Parallel work can still be running when another step needs a decision.
+    const notified = new Set<string>();
     for (const step of steps) {
       if (step.state === "review") {
+        if (step.imageReviewId) {
+          if (notified.has(step.imageReviewId)) continue;
+          notified.add(step.imageReviewId);
+        }
         await notifyAgentOwner(
           tx,
           e,
@@ -1070,6 +1077,8 @@ export async function queueBrief(
           where: { id: s.id },
           data: {
             runId: run.id,
+            // A waiting group belongs to the exact brief that was reviewed.
+            imageReviewId: null,
             ...(live
               ? {
                   state: "queued",

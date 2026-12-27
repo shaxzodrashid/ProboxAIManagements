@@ -39,7 +39,7 @@ export function priorAnswers(employeeId: string, ownerId: string) {
 }
 
 export function liveRevisions(projectId: string) {
-  return Prisma.sql`SELECT r.id,r."requestedName",r."objectKey",r.sha256,r.size,r."createdAt",r."entryId",r."sessionId",r."jobId" FROM "LibraryRevision" r
+  return Prisma.sql`SELECT r.id,r."requestedName",r."objectKey",r.sha256,r.size,r."createdAt",r."entryId",r."sessionId",r."jobId",r."authorId" FROM "LibraryRevision" r
     JOIN "LibraryEntry" f ON f.id=r."entryId" AND f."projectId"=r."projectId"
     JOIN "Project" p ON p.id=r."projectId" AND p.status='READY' AND p."archivedAt" IS NULL
     WHERE r."projectId"=${projectId} AND f.kind='file' AND NOT f.archived AND f."trashDepth"=0 AND f."trashedAt" IS NULL

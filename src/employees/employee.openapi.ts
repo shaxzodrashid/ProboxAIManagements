@@ -3,6 +3,7 @@ import {
   SANDBOX_MODES,
 } from "../sessions/session-permissions";
 import { taskFilters } from "./employee-task-check";
+import { decisionProviders } from "./employee-model-catalog";
 import type { SchemaObject } from "@nestjs/swagger/dist/interfaces/open-api-spec.interface";
 const string: SchemaObject = { type: "string" },
   integer: SchemaObject = { type: "integer" },
@@ -82,6 +83,12 @@ export const settingsResponse = object({
   mandate: string,
   plannerModel: nullable(string),
   workerModel: nullable(string),
+  decisionProvider: nullable({
+    type: "string",
+    enum: ["off", ...decisionProviders],
+  }),
+  decisionFallback: bool,
+  decisionReview: bool,
   capabilities: array(string),
   maxCalls: integer,
   dailyCalls: integer,
@@ -121,7 +128,7 @@ const target = object(
   ["taskId", "inputRevisionIds"],
 );
 const watch: SchemaObject = { type: "string", enum: [...taskFilters] };
-const work = object({
+const workFields = {
   id,
   key: string,
   kind: string,
@@ -180,7 +187,18 @@ const work = object({
       createdAt: date,
     }),
   ),
-});
+};
+const work = object(
+  {
+    ...workFields,
+    imageReviewId: {
+      ...id,
+      description:
+        "Identifies pending Image Editor assignments that can be approved together with imageBatch. Include each selected work ID and its current fence.",
+    },
+  },
+  Object.keys(workFields),
+);
 const origin: SchemaObject = {
   type: "string",
   enum: ["owner", "revision", "conversation", "schedule"],
@@ -270,6 +288,11 @@ const runtime = object({
   memory: bool,
   attachments: object({ count: integer, perFile: integer, total: integer }),
   sessionTools: array(string),
+  decisionProviders: array({ type: "string", enum: [...decisionProviders] }),
+  defaultDecisionProvider: {
+    type: "string",
+    enum: ["off", "legacy", ...decisionProviders],
+  },
   plannerModel: nullable(string),
   workerModel: nullable(string),
   models: array(

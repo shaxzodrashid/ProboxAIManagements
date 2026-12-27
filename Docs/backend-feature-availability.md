@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.17.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.18.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -46,11 +46,16 @@ Available since refers to the first tracked Git release containing this bounded 
 | Delegated inspection of approved public pages in disposable Chromium                        | 0.5.0           | foundation | [Contract](../Docs/project-employee.md)                        |
 | Sponsor-approved local weekday schedules with end dates and occurrence limits               | 0.7.0           | supported  | [Contract](../Docs/project-employee.md)                        |
 | Contextual intake, acknowledgement before work, independent chat and assignment corrections | 0.5.0           | supported  | [Contract](../Docs/project-employee.md)                        |
+| Pro follow-up suggestions and comparisons with automatic task reviews                       | 0.18.0          | foundation | [Contract](../Docs/employee-pro-decisions-pilot.md)            |
+| Optional OpenAI and Google DeepMind decision providers with per-employee fallback controls  | 0.18.0          | supported  | [Contract](../Docs/employee-decisions.md)                      |
 | Continue from answers, revise private drafts and append verified media revisions            | 0.5.0           | supported  | [Contract](../Docs/project-employee.md)                        |
+| Find and resend the original private file revision after rechecking access                  | 0.18.0          | supported  | [Contract](../Docs/project-employee.md)                        |
+| Review matching Image Editor assignments together and deliver each verified PNG separately  | 0.18.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Always-on agent inbox subscriptions and incremental conversation and settings reads         | 0.9.0           | supported  | [Contract](../Docs/project-employee.md)                        |
 | Sponsor-owned memory, source-linked retrieval and optional project-scoped semantic search   | 0.5.0           | supported  | [Contract](../Docs/project-employee.md)                        |
 | Employee emoji acknowledgments on owner messages in inbox snapshots and updates             | 0.17.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Link employee messages and explicit answers to the exact readable work step                 | 0.16.0          | supported  | [Contract](../Docs/project-employee.md)                        |
+| Private PDF reports on workers configured with the local renderer                           | 0.18.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Opt-in model-led employee turns with durable work, scoped evidence and expiring memory      | 0.17.0          | foundation | [Contract](../Docs/project-employee.md)                        |
 | Coding delegation in the owner's project with the normal Session runner and plugins         | 0.8.0           | supported  | [Contract](../Docs/project-employee.md)                        |
 | Numbered answers and file replies to pending employee questions                             | 0.7.0           | supported  | [Contract](../Docs/project-employee.md)                        |
@@ -137,6 +142,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.18.0**: `refs/tags/v0.18.0`, production, not-deployed.
 - **0.17.0**: `refs/tags/v0.17.0`, production, not-deployed.
 - **0.16.0**: `refs/tags/v0.16.0`, production, not-deployed.
 - **0.15.0**: `refs/tags/v0.15.0`, production, not-deployed.

@@ -97,7 +97,7 @@ for (const key of Object.keys(env))
     /^PROBOXAI_EMPLOYEE_(IMAGE_WORKER|MODEL_|PLANNER_|WORKER_MODEL|PROVIDER|WORKSPACE_)/.test(
       key,
     ) ||
-    /^PROBOXAI_(SEARCH_|E5_|EMPLOYEE_(BROWSER_|LANE|OPENAI_DECISIONS|PRO_))/.test(
+    /^PROBOXAI_(SEARCH_|E5_|EMPLOYEE_(BROWSER_|PDF_|LANE|OPENAI_DECISIONS|DECISIONS_|PRO_))/.test(
       key,
     ) ||
     Object.values(providers).includes(key) ||

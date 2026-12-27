@@ -18,6 +18,13 @@ const db = new PrismaClient();
 try {
   const catalog = await EmployeeModelCatalog.load(db);
   const { planner, worker } = catalog.resolve();
+  const { defaultDecisionProvider, decisionProviders } = catalog.runtime(null);
+  console.log(
+    "Decision provider default",
+    defaultDecisionProvider,
+    "eligible providers",
+    decisionProviders.join(", ") || "none",
+  );
   const routes = new Map(catalog.models.map((r) => [r.key, r]));
   for (const route of [planner, worker])
     if (route) routes.set(route.key, route);

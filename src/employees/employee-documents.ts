@@ -24,7 +24,7 @@ export function documentTarget(v: unknown): DocumentTarget {
     !t ||
     Object.keys(t).length !== 1 ||
     !field(t.name) ||
-    !/^[\p{L}\p{N}_][\p{L}\p{N}_ .()-]*\.(?:md|txt|json|csv|tsv)$/u.test(
+    !/^[\p{L}\p{N}_][\p{L}\p{N}_ .()-]*\.(?:md|txt|json|csv|tsv|pdf)$/u.test(
       t.name,
     ) ||
     /^(?:con|prn|aux|nul|com\d|lpt\d)\./i.test(t.name) ||

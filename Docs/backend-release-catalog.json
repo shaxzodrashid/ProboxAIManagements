@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.18.0",
+      "gitRef": "refs/tags/v0.18.0",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.17.0",
       "gitRef": "refs/tags/v0.17.0",
       "channel": "production",
@@ -421,6 +427,41 @@
     }
   ],
   "features": [
+    {
+      "id": "employee-decision-providers",
+      "title": "Optional OpenAI and Google DeepMind decision providers with per-employee fallback controls",
+      "since": "0.18.0",
+      "state": "supported",
+      "contract": "Docs/employee-decisions.md"
+    },
+    {
+      "id": "employee-decision-comparison",
+      "title": "Pro follow-up suggestions and comparisons with automatic task reviews",
+      "since": "0.18.0",
+      "state": "foundation",
+      "contract": "Docs/employee-pro-decisions-pilot.md"
+    },
+    {
+      "id": "employee-delivery-search",
+      "title": "Find and resend the original private file revision after rechecking access",
+      "since": "0.18.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "employee-image-review",
+      "title": "Review matching Image Editor assignments together and deliver each verified PNG separately",
+      "since": "0.18.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "employee-pdf-reports",
+      "title": "Private PDF reports on workers configured with the local renderer",
+      "since": "0.18.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
     {
       "id": "employee-pro-turns",
       "title": "Opt-in model-led employee turns with durable work, scoped evidence and expiring memory",

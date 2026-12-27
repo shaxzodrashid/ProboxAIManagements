@@ -172,6 +172,9 @@ export function planningRows(
       ...p,
       key,
       dependencies,
+      ...(p.kind === "session" || p.kind === "task"
+        ? { contextMessageIds: step.contextMessageIds }
+        : {}),
       sourceRefs: refsJson(refs),
       target: p.target ? { ...p.target } : undefined,
       state: denied ? "denied" : "queued",

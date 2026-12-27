@@ -1,5 +1,21 @@
 # Backend changelog
 
+## 0.18.0 — Employee file retrieval, image reviews and decision providers
+
+- Find and [resend earlier deliveries](Docs/project-employee.md#resending-an-earlier-file)
+  by name, subject or local date. The employee checks access again and sends
+  the original revision. Workers with the optional [PDF renderer](Docs/project-employee.md#creating-a-private-pdf)
+  can also create private reports.
+- Review up to eight matching Image Editor assignments together. Each verified
+  PNG appears in the inbox as soon as it is saved, even if other work stalls.
+- Choose an optional [decision provider](Docs/employee-decisions.md) and
+  control whether the other provider can receive evidence on failure.
+  Pro can suggest which open question a reply answers. Task review comparisons
+  cannot authorize changes.
+- Follow the [app2 rollout](Docs/release-0.18.0-rollout.md) to back up
+  PostgreSQL and apply the image review and decision migrations before
+  switching the API and workers. Upgrade the inbox UI after the backend.
+
 ## 0.17.0 — Employee Pro pilot and message reactions
 
 - Opt selected projects into [model-led turns](Docs/project-employee.md#autonomous-pro-pilot).

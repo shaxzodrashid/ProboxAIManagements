@@ -65,7 +65,7 @@ export async function applyDecision(
     (!stoppedRuns.includes(verified.status) ||
       verified.status === "completed" ||
       (verified.status === "needs_verification" &&
-        ["chat", "lookup", "status", "recap"].includes(d.action))) &&
+        ["chat", "lookup", "resend", "status", "recap"].includes(d.action))) &&
     !(await tx.employeeRun.count({
       where: {
         initiativeId: verified.initiativeId,
@@ -156,7 +156,7 @@ export async function applyDecision(
         (prior.status !== "completed" && prior.policyRevision !== e.revision) ||
         (prior.status === "completed" && d.action !== "revise"))) ||
     (context.focusId &&
-      !["chat", "lookup", "status", "recap"].includes(d.action))
+      !["chat", "lookup", "resend", "status", "recap"].includes(d.action))
   )
     return clarify();
 
@@ -339,7 +339,7 @@ export async function applyDecision(
     context.anchor?.topicId ??
     inferred?.topicId ??
     upload?.message.topicId ??
-    (["chat", "lookup", "status", "recap"].includes(d.action)
+    (["chat", "lookup", "resend", "status", "recap"].includes(d.action)
       ? context.chatTopic
       : undefined) ??
     s.run.topicId;
@@ -394,12 +394,19 @@ export async function applyDecision(
         target: {
           ...(initiativeId ? { initiativeId } : {}),
           lookup: d.action === "lookup",
+          ...(d.action === "resend"
+            ? { deliveryOnly: true, readOnly: true }
+            : {}),
           ...(d.query ? { query: d.query } : {}),
         },
       },
     });
   }
   switch (d.action) {
+    case "resend": {
+      await queueReply(related?.initiativeId);
+      break;
+    }
     case "schedules": {
       await notice(tx, e, run, "status", await scheduleList(tx, e, d.language));
       break;

@@ -25,7 +25,9 @@ import {
 import { refsJson, sourceRefs, type SourceRef } from "./employee-search";
 import { validateSelection } from "./employee-session-options";
 import { sessionTarget } from "./employee-session-policy";
+import { deliveredImages } from "./employee-revisions";
 import { attachProFiles } from "./employee-pro-files";
+import { confirmResend, type DeliveryChoices } from "./employee-deliveries";
 import {
   mergeEvidence,
   validateEvidence,
@@ -260,7 +262,11 @@ async function changeGoal(
   return next;
 }
 
-function verifyDelivery(deps: EmployeeWork[], answer: ProReply) {
+function verifyDelivery(
+  deps: EmployeeWork[],
+  answer: ProReply,
+  attached: Map<string, string>,
+) {
   if (answer.blocked) return;
   const keys = new Set(answer.verifiedKeys ?? []);
   if (keys.size !== deps.length) invalid();
@@ -281,7 +287,12 @@ function verifyDelivery(deps: EmployeeWork[], answer: ProReply) {
             !sessionTarget(d.target).inputRevisionIds.includes(r.id) &&
             r.id === d.result,
         );
-        if (!output || !answer.revisionIds?.includes(output.id)) invalid();
+        if (
+          !output ||
+          (attached.get(d.id) !== output.id &&
+            !answer.revisionIds?.includes(output.id))
+        )
+          invalid();
       }
     }
     if (d.kind === "schedule" && (!d.artifactId || d.decision !== "approve"))
@@ -301,6 +312,7 @@ export async function commitPro(
   prepared: Map<string, PreparedFile>,
   response: Exclude<ProResponse, { tool: string }>,
   trace: string[],
+  deliveries: DeliveryChoices = new Map(),
 ) {
   await validateEvidence(tx, e, grants, refs);
   const previous = await tx.employeeWork.findMany({
@@ -436,10 +448,15 @@ export async function commitPro(
       (!context.allowChanges || s.run.message.role !== "owner")
     )
       invalid();
-    verifyDelivery(deps, response);
-    const files = (response.revisionIds ?? []).map(
-      (id) => prepared.get(id) ?? invalid(),
-    );
+    const attached = await deliveredImages(tx, e, deps);
+    verifyDelivery(deps, response, attached);
+    const delivered = new Set(attached.values());
+    const files = (response.revisionIds ?? [])
+      .filter((id) => !delivered.has(id))
+      .map((id) => prepared.get(id) ?? invalid());
+    const resent = response.resend
+      ? await confirmResend(tx, e, grants, s, response.resend, deliveries)
+      : undefined;
     if (response.memory) await changeMemory(tx, e, s, refs, response.memory);
     if (response.goal)
       run =
@@ -470,11 +487,16 @@ export async function commitPro(
         leaseUntil: null,
         result: response.answer,
         sourceRefs: refsJson(refs),
-        digest: fingerprint([response.answer, refsJson(refs)]),
+        digest: fingerprint([
+          response.answer,
+          refsJson(refs),
+          ...(resent ? [resent] : []),
+        ]),
         target: {
           ...target,
           verifiedKeys: response.verifiedKeys ?? [],
           delivery: receipt.id,
+          ...(resent ? { resent } : {}),
           ...(response.memory ? { memoryAction: response.memory.action } : {}),
           ...(response.goal ? { goal: response.goal } : {}),
         },

@@ -17,6 +17,55 @@ import {
 import type { ModelCatalogService } from "../sessions/model-catalog.service";
 import { validateSelection } from "./employee-session-options";
 import { assignmentDigest, delegatedTool } from "./employee-tools";
+import { fingerprint } from "./employee-contract";
+import { sourceRefs } from "./employee-search";
+
+// A fresh, isolated job can only deliver its own generated PNG. Existing
+// destinations, private inputs and edits keep their separate checkpoints.
+export function isNewImage(step: EmployeeWork) {
+  if (step.kind !== "session" || step.artifactId || step.replacesWorkId)
+    return false;
+  const target = sessionTarget(step.target, true);
+  return (
+    target.plugin === "image-editor" &&
+    target.taskId === "new" &&
+    target.jobId === "new" &&
+    target.sandbox === "workspace-write" &&
+    !target.inputRevisionIds.length &&
+    !target.attachmentIds?.length &&
+    !sourceRefs(step.sourceRefs).some((r) =>
+      [
+        "attachment",
+        "upload_handle",
+        "revision",
+        "session_history",
+        "draft",
+      ].includes(r.type),
+    )
+  );
+}
+
+// Bind the reviewed export to the *resolved* assignment, including the IDs
+// allocated by the server, model, permissions, tool installation and inputs.
+export function imageApprovalHash(
+  e: ProjectEmployee,
+  step: EmployeeWork,
+  digest: string,
+) {
+  return fingerprint([
+    "image-export-v1",
+    e.id,
+    e.ownerId,
+    e.projectId,
+    e.revision,
+    step.runId,
+    step.id,
+    step.title,
+    step.dependencies,
+    step.sourceRefs,
+    digest,
+  ]);
+}
 
 export async function sessionProposal(
   tx: Tx,
@@ -54,7 +103,10 @@ export async function approveAssignment(
   step: EmployeeWork,
   grants: Set<string>,
   catalog: ModelCatalogService,
+  includeImageExport = false,
 ) {
+  if (includeImageExport && (!e.autoReview || !isNewImage(step)))
+    throw new ConflictException("SESSION_ASSIGNMENT_CHANGED");
   const { target, task, tool, digest } = await sessionProposal(
     tx,
     e,
@@ -131,8 +183,12 @@ export async function approveAssignment(
     });
     resolved.jobId = job.id;
   }
+  const resolvedDigest = assignmentDigest(resolved, step.instruction, tool);
   return {
     target: resolved,
-    digest: assignmentDigest(resolved, step.instruction, tool),
+    digest: resolvedDigest,
+    imageApprovalHash: includeImageExport
+      ? imageApprovalHash(e, step, resolvedDigest)
+      : null,
   };
 }

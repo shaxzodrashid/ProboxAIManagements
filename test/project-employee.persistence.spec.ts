@@ -34,6 +34,8 @@ import { verifyNotifications } from "./notifications";
 import { notificationInbox } from "../src/notifications/notification-inbox";
 import { EmployeesService } from "../src/employees/employees.service";
 import { replayPro } from "./employee-pro-replay";
+import { replayDecisions } from "./employee-decision-replay";
+import { replayDeliveries } from "./employee-delivery-replay";
 import { ProjectsService } from "../src/projects/projects.service";
 import {
   EmployeeModel,
@@ -52,6 +54,7 @@ import {
   searchProFiles,
 } from "../src/employees/employee-pro-files";
 import { ownedEmployee } from "../src/employees/employee-access";
+import { readDeliveries } from "../src/employees/employee-deliveries";
 import { employeeToolConfig, mediaFile } from "../src/employees/employee-tools";
 import { PluginWorker } from "../src/plugins/plugin-worker";
 import { topicContext } from "../src/employees/employee-runs";
@@ -452,6 +455,12 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
   });
+  it("routes with capability-aware Decisions, rechecks stale answers and isolates task comparisons", async () => {
+    await replayDecisions(db, app, p, peer, drain);
+  }, 30000);
+  it("resends the original private document or PDF across work and rechecks access", async () => {
+    await replayDeliveries(db, app, p, peer, drain);
+  }, 30000);
   describe("opt-in Pro turns", () => {
     const topics = new Set<string>();
     const send = async (
@@ -6225,7 +6234,11 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       ).items.some((row) => row.id === delayed[0]!.id),
     ).toBe(false);
   });
-  it("uses a scoped Image Editor Session and delivers the reviewed PNG exactly once", async () => {
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+  );
+  async function imageFixture() {
     const plugin = await db.projectPlugin.create({
       data: {
         projectId: p,
@@ -6250,6 +6263,20 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
     const verified = jest
       .spyOn(storage, "verified")
       .mockImplementation(async (key) => Buffer.from(objects.get(key)!));
+    return {
+      plugin,
+      objects,
+      create,
+      async restore() {
+        simulateChild = undefined;
+        create.mockRestore();
+        verified.mockRestore();
+        await db.projectPlugin.delete({ where: { id: plugin.id } });
+      },
+    };
+  }
+  it("uses a scoped Image Editor Session and delivers the reviewed PNG exactly once", async () => {
+    const { plugin, objects, create, restore } = await imageFixture();
     const jobs = await db.libraryEntry.count({
       where: { projectId: p, kind: "job" },
     });
@@ -6328,13 +6355,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
             pluginActor: { userId: owner, projectId: p },
           });
         }
-        await writeFile(
-          join(opts.cwd, name),
-          Buffer.from(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
-            "base64",
-          ),
-        );
+        await writeFile(join(opts.cwd, name), png);
       };
       await drain();
       for (
@@ -6374,12 +6395,63 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       await drain();
       expect(appearanceChanged).toBe(true);
       expect(await readStep()).toMatchObject({ state: "done", result: name });
+      const output = await db.libraryRevision.findFirstOrThrow({
+        where: { sessionId: review.artifactId },
+      });
       const view = (await api().get(root).expect(200)).body;
-      expect(view.messages.find((m: any) => m.text === name).sources).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ type: "file", title: name }),
-        ]),
-      );
+      const delivered = view.messages.find((m: any) => m.workId === pending.id);
+      expect(delivered).toMatchObject({
+        text: "File available.",
+        replyToId: run.messageId,
+        sources: [],
+        attachments: [
+          {
+            name,
+            mime: "image/png",
+            libraryRevisionId: output.id,
+            size: output.size,
+            sha256: output.sha256,
+            truncated: false,
+            href:
+              "/projects/" +
+              p +
+              "/library/revisions/" +
+              output.id +
+              "/download",
+          },
+        ],
+      });
+      expect(delivered.attachments[0]).not.toHaveProperty("objectKey");
+      expect(
+        view.runs
+          .find((r: any) => r.id === run.runId)
+          .work.find((w: any) => w.id === pending.id).sources,
+      ).toContainEqual(expect.objectContaining({ type: "file", title: name }));
+      // A same-name file or a stale save receipt cannot authorize a preview.
+      const saved = await db.libraryIntent.update({
+        where: { id: output.id },
+        data: { sha256: "0".repeat(64) },
+      });
+      try {
+        const history = (
+          await api()
+            .get(root + "/messages/" + delivered.id)
+            .expect(200)
+        ).body;
+        expect(
+          history.messages.find((m: any) => m.id === delivered.id),
+        ).toMatchObject({
+          kind: "source_unavailable",
+          attachments: [],
+          sources: [],
+          workId: null,
+        });
+      } finally {
+        await db.libraryIntent.update({
+          where: { id: saved.id },
+          data: { sha256: output.sha256 },
+        });
+      }
       const recapQuestion = "What have you been doing lately ?";
       route(recapQuestion, "recap");
       const recap = await brief(recapQuestion);
@@ -6401,8 +6473,20 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         { id: owner, workspaceId },
         p,
       );
-      const output = await db.libraryRevision.findFirstOrThrow({
-        where: { sessionId: review.artifactId },
+      const current = await db.employeeWork.findFirstOrThrow({
+        where: { runId: recap.runId },
+        include: { run: { include: { message: true } } },
+      });
+      const search = await readDeliveries(
+        db,
+        employee,
+        access,
+        current,
+        { tool: "delivery.search", q: name },
+        new Map(),
+      );
+      expect(search.result).toMatchObject({
+        deliveries: [{ name, revisionId: output.id }],
       });
       const request = {
         tool: "session.read_artifacts",
@@ -6556,6 +6640,19 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         });
         expect(revisedFile.entryId).toBe(original.entryId);
         expect(revisedFile.id).not.toBe(original.id);
+        const updated = (await api().get(root).expect(200)).body.messages;
+        expect(updated.find((m: any) => m.workId === reuse.id)).toMatchObject({
+          attachments: [{ libraryRevisionId: revisedFile.id, name }],
+        });
+        expect(
+          updated.find(
+            (m: any) =>
+              m.replyToId === next.messageId && m.kind !== "acknowledgement",
+          ),
+        ).toMatchObject({
+          kind: "source_unavailable",
+          attachments: [],
+        });
         expect(
           await db.libraryRevision.count({
             where: { entryId: original.entryId },
@@ -6714,10 +6811,487 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       }
     } finally {
       process.env.PROBOXAI_EMPLOYEE_SESSION_IMAGE = originalExecutor;
-      simulateChild = undefined;
-      create.mockRestore();
-      verified.mockRestore();
-      await db.projectPlugin.delete({ where: { id: plugin.id } });
+      await restore();
+    }
+  }, 45000);
+  async function posterBatch() {
+    const { restore } = await imageFixture();
+    const { employee } = (await api().get(root).expect(200)).body;
+    const config = { ...settings, capabilities: employee.capabilities };
+    const enabled = (
+      await api()
+        .put(root)
+        .send({
+          ...config,
+          autoReview: true,
+          expectedRevision: employee.revision,
+        })
+        .expect(200)
+    ).body;
+    const steps = Array.from({ length: 5 }, (_, i) => ({
+      ...fixtureStep("session", "poster_" + i, [], "Export poster " + i),
+      target: {
+        ...managedChoice,
+        plugin: "image-editor",
+        taskId: "new",
+        jobId: "new",
+        inputRevisionIds: [],
+      },
+    }));
+    simulateChild = async (opts) => {
+      const name = opts.prompt.match(/deliverable-[a-f0-9-]+\.png/)![0];
+      await writeFile(join(opts.cwd, name), png);
+    };
+    return {
+      steps,
+      async cleanup() {
+        await api()
+          .put(root)
+          .send({
+            ...config,
+            autoReview: false,
+            expectedRevision: enabled.revision,
+          })
+          .expect(200);
+        await restore();
+      },
+    };
+  }
+  it("keeps four saved posters visible after cancelling the last unapproved export", async () => {
+    const { steps, cleanup } = await posterBatch();
+    try {
+      plan = { steps };
+      reviewResponse = {
+        outcome: "ask",
+        reason: "scope",
+        authorization: "uncertain",
+        risk: "medium",
+      };
+      const run = await workBrief("Can you create five new ones?");
+      const sessions = () =>
+        db.employeeWork.findMany({
+          where: { runId: run.runId, kind: "session" },
+          include: { reviews: true },
+          orderBy: { key: "asc" },
+        });
+      const approve = async (w: { id: string; fence: number }) =>
+        api()
+          .post(root + "/work/" + w.id + "/decisions")
+          .send({
+            decision: "approve",
+            expectedRevision: 1,
+            expectedFence: w.fence,
+          })
+          .expect(201);
+      await drain();
+      const assignments = await sessions();
+      expect(assignments).toHaveLength(5);
+      for (const w of assignments) {
+        expect(w.reviews).toMatchObject([
+          { phase: "assignment", outcome: "ask", reason: "scope" },
+        ]);
+        await approve(w);
+      }
+      let checkpoints = await sessions();
+      for (
+        let i = 0;
+        i < 80 && checkpoints.some((w) => w.state !== "review");
+        i++
+      ) {
+        await drain();
+        checkpoints = await sessions();
+        if (checkpoints.some((w) => w.state !== "review")) await delay(100);
+      }
+      for (const w of checkpoints.slice(0, 4)) {
+        expect(w.reviews).toContainEqual(
+          expect.objectContaining({
+            phase: "checkpoint",
+            outcome: "ask",
+            reason: "scope",
+          }),
+        );
+        await approve(w);
+      }
+      await drain();
+      await api()
+        .post(root + "/runs/" + run.runId + "/control")
+        .send({ action: "cancel", expectedRevision: 1 })
+        .expect(201);
+      const history = (
+        await api()
+          .get(root + "/messages/" + run.messageId)
+          .expect(200)
+      ).body;
+      const files = history.messages
+        .filter((m: any) => m.replyToId === run.messageId)
+        .flatMap((m: any) => m.attachments);
+      expect(files.map((f: any) => f.name).sort()).toEqual(
+        assignments
+          .slice(0, 4)
+          .map((w) => mediaFile("image-editor", w.id))
+          .sort(),
+      );
+      expect(files.every((f: any) => f.mime === "image/png")).toBe(true);
+      const role = await db.role.findFirstOrThrow({
+        where: { workspaceId, key: "employee-test" },
+      });
+      const grant = { roleId: role.id, permissionKey: "projects.files.read" };
+      await db.rolePermission.deleteMany({ where: grant });
+      try {
+        const restricted = (
+          await api()
+            .get(root + "/messages/" + run.messageId)
+            .expect(200)
+        ).body;
+        const notices = restricted.messages.filter(
+          (m: any) =>
+            m.replyToId === run.messageId && m.kind === "source_unavailable",
+        );
+        expect(notices).toHaveLength(4);
+        for (const m of notices)
+          expect(m).toMatchObject({
+            attachments: [],
+            sources: [],
+            workId: null,
+          });
+      } finally {
+        await db.rolePermission.create({ data: grant });
+      }
+    } finally {
+      await cleanup();
+    }
+  }, 45000);
+  it("reviews a quoted poster set once and accepts one explicit decision for all listed launches and verified saves", async () => {
+    const { steps, cleanup } = await posterBatch();
+    try {
+      const original = "Plan an Instagram carousel for the iPhone launch";
+      const reply = "We can make five new iPhone posters for the carousel.";
+      plan = { answer: reply };
+      const prior = await workBrief(original);
+      await drain();
+      const quote = await db.employeeMessage.findFirstOrThrow({
+        where: { replyToId: prior.messageId, role: "employee", text: reply },
+      });
+      const first = captures.length;
+      const followUp = "Ok, can you create new 5 ?";
+      plan = { steps };
+      reviewResponse = {
+        outcome: "ask",
+        reason: "scope",
+        risk: "medium",
+        authorization: "uncertain",
+      };
+      const run = await workBrief(followUp, { replyToId: quote.id });
+      await drain();
+      const reviews = () =>
+        captures.slice(first).filter((c: any) => c.step === "review");
+      expect(reviews()).toHaveLength(1);
+      expect(reviews()[0]).toMatchObject({
+        phase: "assignment",
+        conversation: expect.arrayContaining([
+          expect.objectContaining({ role: "owner", text: original }),
+          expect.objectContaining({
+            role: "employee",
+            text: reply,
+            quoted: true,
+          }),
+        ]),
+        requests: [{ text: followUp }],
+        action: {
+          assignments: expect.arrayContaining(
+            steps.map(({ title, instruction }) =>
+              expect.objectContaining({ title, instruction }),
+            ),
+          ),
+        },
+      });
+      const pending = (await api().get(root).expect(200)).body.runs
+        .find((r: any) => r.id === run.runId)
+        .work.filter((w: any) => w.kind === "session");
+      expect(pending).toHaveLength(5);
+      expect(pending[0].imageReviewId).toBeTruthy();
+      expect(
+        await db.notificationDelivery.count({
+          where: {
+            eventType: "agent.review",
+            dedupeKey: { startsWith: run.runId + ":" },
+          },
+        }),
+      ).toBe(1);
+      expect(
+        pending.every(
+          (w: any) =>
+            w.state === "review" &&
+            w.imageReviewId === pending[0].imageReviewId,
+        ),
+      ).toBe(true);
+      const batch = pending.map((w: any) => ({
+        id: w.id,
+        expectedFence: w.fence,
+      }));
+      const approve = (imageBatch: unknown[]) =>
+        api()
+          .post(root + "/work/" + pending[0].id + "/decisions")
+          .send({
+            decision: "approve",
+            expectedRevision: 1,
+            expectedFence: pending[0].fence,
+            imageBatch,
+          });
+      await approve([batch[0], batch[0]]).expect(400);
+      await approve([
+        ...batch.slice(0, 4),
+        { ...batch[4], expectedFence: batch[4].expectedFence + 1 },
+      ]).expect(409);
+      expect(
+        await db.employeeWork.count({
+          where: { runId: run.runId, state: "review" },
+        }),
+      ).toBe(5);
+      await approve(batch).expect(201);
+      await approve(batch).expect(409);
+      for (let i = 0; i < 80; i++) {
+        await drain();
+        if (
+          (await db.employeeWork.count({
+            where: { runId: run.runId, kind: "session", state: "done" },
+          })) === 5
+        )
+          break;
+        await delay(100);
+      }
+      const saved = await db.employeeWork.findMany({
+        where: { runId: run.runId, kind: "session" },
+        include: { reviews: true },
+      });
+      expect(saved).toHaveLength(5);
+      for (const w of saved) {
+        expect(w.state).toBe("done");
+        expect(w.reviews).toContainEqual(
+          expect.objectContaining({
+            phase: "checkpoint",
+            outcome: "allow",
+            model: null,
+          }),
+        );
+      }
+      expect(reviews()).toHaveLength(1);
+    } finally {
+      await cleanup();
+    }
+  }, 45000);
+  it("separates different Session permissions and stops a changed export without saving it", async () => {
+    const { steps, cleanup } = await posterBatch();
+    try {
+      steps[2]!.target.permissionMode = "ask-for-approval";
+      plan = { steps: steps.slice(0, 3) };
+      reviewResponse = {
+        outcome: "ask",
+        reason: "scope",
+        risk: "medium",
+        authorization: "uncertain",
+      };
+      const run = await workBrief("Create three images");
+      await drain();
+      const pending = await db.employeeWork.findMany({
+        where: { runId: run.runId, kind: "session", state: "review" },
+        orderBy: { key: "asc" },
+      });
+      expect(pending).toHaveLength(3);
+      const a = pending[0]!,
+        b = pending[1]!,
+        other = pending[2]!;
+      expect(a.imageReviewId).toBeTruthy();
+      expect(b.imageReviewId).toBe(a.imageReviewId);
+      expect(other.imageReviewId).not.toBe(a.imageReviewId);
+      const approve = (items: typeof pending) =>
+        api()
+          .post(root + "/work/" + a.id + "/decisions")
+          .send({
+            decision: "approve",
+            expectedRevision: 1,
+            expectedFence: a.fence,
+            imageBatch: items.map((w) => ({
+              id: w.id,
+              expectedFence: w.fence,
+            })),
+          });
+      await approve([a, other]).expect(409);
+      await approve([a]).expect(201);
+      // A correction after the owner saw the list invalidates the paired save.
+      const write = simulateChild!;
+      simulateChild = async (opts, emit) => {
+        await write(opts, emit);
+        await db.employeeWork.update({
+          where: { id: a.id },
+          data: { title: "Changed after approval" },
+        });
+      };
+      const read = () =>
+        db.employeeWork.findUniqueOrThrow({
+          where: { id: a.id },
+          include: { reviews: true },
+        });
+      for (let i = 0; i < 80; i++) {
+        await drain();
+        if ((await read()).state === "review") break;
+        await delay(100);
+      }
+      const held = await read();
+      expect(held).toMatchObject({
+        state: "review",
+        result: "VERIFY_SESSION_CHECKPOINT",
+        imageApprovalHash: null,
+      });
+      expect(held.reviews).toContainEqual(
+        expect.objectContaining({
+          phase: "checkpoint",
+          reason: "changed",
+          outcome: "ask",
+          model: null,
+        }),
+      );
+      expect(
+        await db.libraryRevision.count({
+          where: { sessionId: held.artifactId },
+        }),
+      ).toBe(0);
+      expect(
+        await db.employeeWork.count({
+          where: {
+            runId: run.runId,
+            kind: "session",
+            state: "review",
+            artifactId: null,
+          },
+        }),
+      ).toBe(2);
+      await api()
+        .post(root + "/runs/" + run.runId + "/control")
+        .send({ action: "cancel", expectedRevision: 1 })
+        .expect(201);
+    } finally {
+      await cleanup();
+    }
+  }, 45000);
+  it("delivers all five Pro posters independently and skips duplicate attachments in the final answer", async () => {
+    const { steps, cleanup } = await posterBatch();
+    try {
+      process.env.PROBOXAI_EMPLOYEE_PRO_PROJECTS = p;
+      const before = (
+        await api().get(root).query({ view: "conversation" }).expect(200)
+      ).body;
+      reviewResponse = {
+        outcome: "allow",
+        reason: "authorized",
+        authorization: "explicit",
+        risk: "low",
+      };
+      let resume: any;
+      proAnswer = (ctx) => {
+        if (!ctx.dependencies.length)
+          return { steps, acceptance: "Five PNGs in chat" };
+        resume = ctx;
+        return {
+          answer: "Five posters delivered.",
+          verifiedKeys: steps.map((s) => s.key),
+          // Older planners may still echo a delivered ID.
+          revisionIds: [ctx.dependencies[0].outputRevisionId],
+        };
+      };
+      const first = captures.length;
+      const run = await workBrief(
+        "Create five Instagram posters and return the PNGs here",
+      );
+      for (let i = 0; i < 80 && !resume; i++) {
+        await drain();
+        if (!resume) await delay(100);
+      }
+      const completed = await db.employeeRun.findUniqueOrThrow({
+        where: { id: run.runId },
+        include: {
+          work: { where: { kind: "session" }, include: { reviews: true } },
+        },
+      });
+      expect(completed.work).toHaveLength(5);
+      for (const w of completed.work) {
+        expect(w).toMatchObject({ state: "done", decision: "auto_review" });
+        expect(w.reviews).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ phase: "assignment", outcome: "allow" }),
+            expect.objectContaining({ phase: "checkpoint", outcome: "allow" }),
+          ]),
+        );
+      }
+      expect(completed.status).toBe("completed");
+      expect(
+        captures.slice(first).filter((c: any) => c.step === "review"),
+      ).toHaveLength(1);
+      expect(resume.dependencies.map((d: any) => d.outputAttached)).toEqual(
+        Array(5).fill(true),
+      );
+      const delta = (
+        await api()
+          .get(root)
+          .query({ view: "conversation", after: before.cursor })
+          .expect(200)
+      ).body;
+      const history = (
+        await api()
+          .get(root + "/messages/" + run.messageId)
+          .expect(200)
+      ).body;
+      for (const view of [delta, history]) {
+        const replies = view.messages.filter(
+          (m: any) => m.replyToId === run.messageId,
+        );
+        expect(replies.flatMap((m: any) => m.attachments)).toHaveLength(5);
+        for (const w of completed.work) {
+          expect(replies.find((m: any) => m.workId === w.id)).toMatchObject({
+            text: w.title,
+            attachments: [
+              {
+                libraryRevisionId: w.result,
+                name: mediaFile("image-editor", w.id),
+                mime: "image/png",
+                href:
+                  "/projects/" +
+                  p +
+                  "/library/revisions/" +
+                  w.result +
+                  "/download",
+              },
+            ],
+          });
+        }
+        expect(replies.at(-1)).toMatchObject({
+          text: "Five posters delivered.",
+          attachments: [],
+        });
+      }
+      const poster = completed.work[0]!;
+      const name = mediaFile("image-editor", poster.id);
+      proAnswer = (ctx) =>
+        ctx.observations.length
+          ? { answer: "Here is the original poster.", resend: ["D1"] }
+          : { tool: "delivery.search", q: name };
+      const again = await brief("Resend " + name);
+      await drain();
+      const resent = (await api().get(root).expect(200)).body.messages.find(
+        (m: any) => m.replyToId === again.messageId && m.attachments.length,
+      );
+      expect(resent?.attachments).toMatchObject([
+        { name, libraryRevisionId: poster.result, mime: "image/png" },
+      ]);
+      expect(
+        await db.employeeWork.count({
+          where: { runId: again.runId, kind: "session" },
+        }),
+      ).toBe(0);
+    } finally {
+      delete process.env.PROBOXAI_EMPLOYEE_PRO_PROJECTS;
+      proAnswer = () => ({ answer: "Pro synthetic reply." });
+      await cleanup();
     }
   }, 45000);
   it("routes Session questions and eligible permissions to the owner and steers the exact live turn once", async () => {
@@ -7403,6 +7977,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
               step: "review",
               phase: "task",
               mandate: "Handle internal project tasks.",
+              conversation: [],
               requests: [
                 {
                   role: "owner",
@@ -7542,9 +8117,28 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       };
       delete process.env.PROBOXAI_EMPLOYEE_MODEL_URL;
       delete process.env.PROBOXAI_EMPLOYEE_PLANNER_MODEL;
+      const renderer = process.env.EMPLOYEE_TEST_PDF_PYTHON;
+      if (renderer) process.env.PROBOXAI_EMPLOYEE_PDF_PYTHON = renderer;
+      const reportName = renderer ? "orders.pdf" : "orders.csv";
+      const reportRequest = "Save the order totals as " + reportName;
       const transport = jest
         .spyOn(global, "fetch")
         .mockImplementation(async (url, init) => {
+          if (
+            String(url) === "https://api.anthropic.com/v1/messages" &&
+            String(init?.body).includes(reportName)
+          )
+            return Response.json({
+              content: [
+                {
+                  type: "text",
+                  text: renderer
+                    ? "# Orders by region\n## Totals\n- East, 34\n- West, 23"
+                    : "region,orders\nEast,34\nWest,23",
+                },
+              ],
+              stop_reason: "end_turn",
+            });
           if (
             String(url) !== "https://api.openai.com/v1/responses" ||
             !init?.body
@@ -7568,6 +8162,12 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
             offer = "Soo, do you want one ?";
           function fixtureReply() {
             if (ctx.step === "route") {
+              if (ctx.message === reportRequest)
+                return decision("assign", "none", {
+                  deliverables: ["document"],
+                });
+              if (ctx.message === "Please resend the order report")
+                return decision("resend");
               if (ctx.message === hello) return decision("chat");
               if (ctx.message === recent) return decision("recap");
               if (ctx.message === offer)
@@ -7583,6 +8183,30 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
                   "I’ll keep the reminder brief and include the meeting time.",
               });
             }
+            if (ctx.step === "resend") {
+              if (!ctx.observations.length)
+                return { tool: "delivery.search", q: reportName };
+              const [report] = ctx.observations[0].result.deliveries;
+              return {
+                answer: "Here’s the original order report.",
+                resend: [report.label],
+              };
+            }
+            if (ctx.step === "plan" && ctx.message === reportRequest)
+              return {
+                steps: [
+                  {
+                    ...fixtureStep(
+                      "document",
+                      "orders",
+                      [],
+                      "List order totals by region",
+                    ),
+                    title: "Order totals",
+                    target: { name: reportName },
+                  },
+                ],
+              };
             if (ctx.step === "chat") {
               if (
                 ctx.message === hello &&
@@ -7634,6 +8258,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
             env: {
               ...process.env,
               EMPLOYEE_BROWSER_API: await app.getUrl(),
+              EMPLOYEE_BROWSER_REPORT: reportName,
               EMPLOYEE_BROWSER_SOCKET: gateway.url,
               EMPLOYEE_BROWSER_ORIGIN: gateway.origin,
               EMPLOYEE_BROWSER_CSRF: gateway.csrfToken,

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   ConflictException,
   ForbiddenException,
@@ -19,7 +20,7 @@ import {
 } from "./employee-pro-context";
 import { commitPro } from "./employee-pro-commit";
 import { readProFile } from "./employee-pro-files";
-import { Prisma, ProjectEmployee } from "@prisma/client";
+import { Prisma, ProjectEmployee, type EmployeeWork } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import { lockWorkspace } from "../prisma/workspace-lock";
 import { ModelCatalogService } from "../sessions/model-catalog.service";
@@ -33,7 +34,34 @@ import {
   type Conversation,
 } from "./employee-conversation";
 import { applyDecision } from "./employee-apply-decision";
-import { clarificationDecision, decisionsModel } from "./employee-routing";
+import {
+  clarificationDecision,
+  readDecisions,
+  routingBatch,
+} from "./employee-routing";
+import { decisionInput } from "./employee-decision-input";
+import { DELIVERY_TOOLS, type DeliveryChoices } from "./employee-deliveries";
+import {
+  classifyWithFallback,
+  decisionMetrics,
+  decisionModelKey,
+  decisionPolicy,
+  prepareDecision,
+  reserveAlternative,
+  type DecisionJob,
+} from "./employee-decision-runtime";
+import {
+  conflictingFollowup,
+  followupContext,
+  followupMatch,
+  followupMode,
+  pendingQuestions,
+  prepareFollowup,
+  prepareTaskComparison,
+  proposedTarget,
+  taskComparison,
+  type Followup,
+} from "./employee-pro-decisions";
 import {
   reviewEvidence,
   askOwner,
@@ -41,6 +69,11 @@ import {
   type ReviewEvidence,
   type Phase,
 } from "./employee-review";
+import {
+  imagePeers,
+  lockedImages,
+  reserveImages,
+} from "./employee-image-review";
 import {
   contextSources,
   missingOutputs,
@@ -89,7 +122,7 @@ import {
 } from "./employee-session-policy";
 import { employeeTools } from "./employee-tools";
 import { checkedMedia } from "./employee-output";
-import { replacementFile } from "./employee-revisions";
+import { deliveredImages, replacementFile } from "./employee-revisions";
 import { approveAssignment, sessionProposal } from "./employee-delegation";
 import { LibraryAssets } from "../library/library-assets.service";
 import { availableRevision } from "../library/library-policy";
@@ -113,6 +146,7 @@ import {
   documentFile,
   documentTarget,
 } from "./employee-documents";
+import { pdfFile, pdfPython } from "./employee-pdf";
 import { displayQuestion } from "./employee-questions";
 import {
   scheduleRule,
@@ -136,14 +170,16 @@ type Item = Prisma.EmployeeWorkGetPayload<{ include: typeof include }>;
 type Job =
   | {
       review: true;
+      comparison?: DecisionJob;
       model: ModelRoute;
       request: ReviewEvidence;
+      peers: { id: string; fence: number }[];
       refs: SourceRef[];
     }
   | {
       route: true;
       model: ModelRoute;
-      decisions: boolean;
+      decisions?: DecisionJob;
       messageId: string;
       attempt: number;
       previous: string | null;
@@ -153,7 +189,12 @@ type Job =
   | {
       context: Record<string, unknown>;
       parts: FilePart[];
-      pro?: { view: ProContext; employee: ProjectEmployee };
+      pro?: {
+        view: ProContext;
+        employee: ProjectEmployee;
+        followup?: Followup;
+        deliveryOnly?: boolean;
+      };
       lookup?: {
         employee: ProjectEmployee;
         query: string;
@@ -264,6 +305,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(EmployeeWorker.name);
   private readonly queue: EmployeeQueue;
   private readonly aborters = new Set<AbortController>();
+  private readonly comparisons = new Set<Promise<void>>();
   constructor(
     private readonly db: PrismaService,
     private readonly models: EmployeeModel,
@@ -282,6 +324,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
   async onModuleDestroy() {
     for (const a of this.aborters) a.abort();
     await this.queue.close();
+    await Promise.allSettled(this.comparisons);
   }
   tick() {
     return this.queue.tick();
@@ -297,6 +340,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       e: ProjectEmployee,
       grants: Set<string>,
     ) => Promise<T>,
+    observing = false,
   ) {
     return this.db.$transaction(
       async (tx) => {
@@ -321,6 +365,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           grants = await employeeAccess(tx, ownerOf(e), e.projectId, true);
         } catch (err) {
           if (!(err instanceof HttpException)) throw err;
+          if (observing) return;
           await this.settle(tx, s, e, {
             state: "blocked",
             result: "AUTHORITY_CHANGED",
@@ -328,6 +373,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           return;
         }
         if (!delegatedStep(s.kind, e.capabilities)) {
+          if (observing) return;
           await this.settle(tx, s, e, { state: "denied", result: refused });
           return;
         }
@@ -341,6 +387,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     s: Item,
     e: ProjectEmployee,
     data: Prisma.EmployeeWorkUpdateInput,
+    deferRefresh = false,
   ) {
     const now = new Date();
     const updated = await tx.employeeWork.update({
@@ -362,6 +409,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         ].includes(updated.result ?? ""))
     )
       await reportFailure(tx, e, s.run, updated, updated.result, true);
+    if (deferRefresh) return;
     await refreshRun(
       tx,
       e,
@@ -409,18 +457,25 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     phase: Phase,
     refs: SourceRef[],
   ): Promise<Job | undefined> {
-    const request = await reviewEvidence(tx, e, s, grants, phase);
-    const { planner } = (await EmployeeModelCatalog.load(tx)).resolve(e);
-    if (request.guard || !planner) {
+    const peers = phase === "assignment" ? await imagePeers(tx, s) : [];
+    const request = await reviewEvidence(tx, e, s, grants, phase, peers);
+    const claims = await reserveImages(tx, s, request);
+    const catalog = await EmployeeModelCatalog.load(tx);
+    const { planner } = catalog.resolve(e);
+    if (request.guard || request.coveredExport || !planner) {
       await this.resolveReview(
         tx,
         s,
         e,
         grants,
         request,
-        request.guard ?? askOwner,
+        request.guard ??
+          (request.coveredExport
+            ? { outcome: "allow", risk: "low", reason: "authorized" }
+            : askOwner),
         null,
         refs,
+        peers,
       );
       return;
     }
@@ -435,7 +490,23 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         model: planner.key,
       },
     });
-    return { review: true, model: planner, request, refs };
+    const comparison = await prepareTaskComparison(
+      tx,
+      e,
+      s,
+      catalog,
+      planner,
+      request,
+      refs,
+    );
+    return {
+      review: true,
+      model: planner,
+      request,
+      refs,
+      peers: claims,
+      comparison,
+    };
   }
   private async resolveReview(
     tx: Tx,
@@ -446,6 +517,46 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     assessment: Assessment,
     model: string | null,
     refs: SourceRef[],
+    peers: EmployeeWork[],
+  ) {
+    const imageReviewId =
+      request.includeImageExport &&
+      !request.guard &&
+      assessment.outcome === "ask" &&
+      assessment.risk !== "high" &&
+      ["scope", "uncertain", "unavailable"].includes(assessment.reason)
+        ? randomUUID()
+        : null;
+    for (const w of [s, ...peers]) {
+      const digest =
+        w.id === s.id ? request.digest : request.peerDigests.get(w.id);
+      if (!digest) throw new ConflictException("SESSION_ASSIGNMENT_CHANGED");
+      await this.applyReview(
+        tx,
+        { ...w, run: s.run },
+        e,
+        grants,
+        { ...request, digest },
+        assessment,
+        model,
+        refs,
+        imageReviewId,
+      );
+    }
+    // Refresh once after every member has its decision, so the owner gets a
+    // single notification and never sees a partially reviewed set.
+    if (peers.length) await refreshRun(tx, e, s.run);
+  }
+  private async applyReview(
+    tx: Tx,
+    s: Item,
+    e: ProjectEmployee,
+    grants: Set<string>,
+    request: ReviewEvidence,
+    assessment: Assessment,
+    model: string | null,
+    refs: SourceRef[],
+    imageReviewId: string | null,
   ) {
     const { phase, digest, evidenceHash } = request;
     await tx.employeeActionReview.create({
@@ -463,22 +574,31 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     });
     if (assessment.outcome !== "allow") {
       const deny = assessment.outcome === "deny";
-      await this.settle(tx, s, e, {
-        state: deny ? "denied" : "review",
-        decision: deny ? "auto_denied" : null,
-        reviewerId: deny ? e.id : null,
-        reviewedAt: deny ? new Date() : null,
-        digest,
-        result:
-          phase === "task"
-            ? s.result
-            : phase === "checkpoint"
-              ? "VERIFY_SESSION_CHECKPOINT"
-              : s.instruction,
-      });
+      await this.settle(
+        tx,
+        s,
+        e,
+        {
+          state: deny ? "denied" : "review",
+          imageReviewId,
+          imageApprovalHash: null,
+          decision: deny ? "auto_denied" : null,
+          reviewerId: deny ? e.id : null,
+          reviewedAt: deny ? new Date() : null,
+          digest,
+          result:
+            phase === "task"
+              ? s.result
+              : phase === "checkpoint"
+                ? "VERIFY_SESSION_CHECKPOINT"
+                : s.instruction,
+        },
+        request.peerDigests.size > 0,
+      );
       return;
     }
     const approval = {
+      imageReviewId: null,
       decision: "auto_review",
       reviewerId: e.id,
       reviewedAt: new Date(),
@@ -526,14 +646,21 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       { ...s, ...approval },
       grants,
       this.sessionCatalog,
+      request.includeImageExport,
     );
-    await this.settle(tx, s, e, {
-      ...approval,
-      ...resolved,
-      state: "queued",
-      result: null,
-      dueAt: new Date(),
-    });
+    await this.settle(
+      tx,
+      s,
+      e,
+      {
+        ...approval,
+        ...resolved,
+        state: "queued",
+        result: null,
+        dueAt: new Date(),
+      },
+      request.peerDigests.size > 0,
+    );
   }
   private async prepare(
     tx: Tx,
@@ -570,6 +697,10 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     if (sources.length !== refs.length)
       throw new ConflictException("SOURCE_CHANGED");
     const pro = s.run.pro && (s.kind === "route" || s.kind === "plan");
+    const deliveryOnly =
+      !s.run.pro &&
+      s.kind === "chat" &&
+      (s.target as { deliveryOnly?: boolean } | null)?.deliveryOnly === true;
     const privateInputs = refs.some(
       (r) =>
         r.type === "attachment" ||
@@ -591,26 +722,49 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       const attachments = sources.filter((x) => x.type === "attachment");
       if (attachments.length)
         context.input.attachmentCount = attachments.length;
-      const fast =
-        !context.input.pendingChange &&
-        !context.input.uploads?.length &&
-        planner.providerId === "openai" &&
+      const policy = decisionPolicy(e, planner.providerId, true);
+      let decisions: DecisionJob | undefined;
+      if (
+        policy &&
         s.attempts === 0 &&
-        process.env.PROBOXAI_EMPLOYEE_OPENAI_DECISIONS === "on"
-          ? catalog.models.find((m) => m.key === "openai:" + decisionsModel)
-          : undefined;
-      const model = fast ?? planner;
+        !(policy.legacyOnly && attachments.length) &&
+        !context.input.pendingChange &&
+        !context.input.uploads?.length
+      ) {
+        const batch = await decisionInput(
+          tx,
+          e,
+          s,
+          routingBatch(context.input),
+        );
+        if (batch)
+          decisions = await prepareDecision(
+            tx,
+            s,
+            e,
+            catalog,
+            policy,
+            batch,
+            "legacy",
+            fingerprint([s.run.messageId, s.sourceRefs, context.input]),
+            "live",
+          );
+      }
       if (!e.plannerModel && planner.providerId !== "gateway")
         await tx.projectEmployee.update({
           where: { id: e.id },
           data: catalog.defaults(),
         });
-      await this.recordAttempt(tx, s, model.key);
+      await this.recordAttempt(
+        tx,
+        s,
+        decisions ? decisionModelKey(decisions.providers[0]!) : planner.key,
+      );
       return {
         route: true,
         context,
-        model,
-        decisions: !!fast,
+        model: planner,
+        decisions,
         messageId: s.run.messageId,
         attempt: s.attempts + 1,
         previous: s.result,
@@ -965,6 +1119,17 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       });
       return;
     }
+    if (
+      s.kind === "document" &&
+      documentTarget(s.target).name.endsWith(".pdf") &&
+      !pdfPython()
+    ) {
+      await this.settle(tx, s, e, {
+        state: "blocked",
+        result: "PDF_UNAVAILABLE",
+      });
+      return;
+    }
     const kind = pro
       ? "plan"
       : s.kind === "plan" || s.kind === "chat"
@@ -1053,18 +1218,25 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       typeof s.target.initiativeId === "string"
         ? { initiativeId: s.target.initiativeId }
         : null;
-    const view = pro ? await proContext(tx, e, s, grants) : undefined;
+    const view =
+      pro || deliveryOnly ? await proContext(tx, e, s, grants) : undefined;
+    if (view && deliveryOnly) {
+      view.readTools = capabilities.includes("search") ? [DELIVERY_TOOLS] : [];
+      view.callsLimit = 9;
+      view.remainingCalls = 8;
+    }
+    const attached = pro ? await deliveredImages(tx, e, deps) : undefined;
     await this.recordAttempt(tx, s, model.key, [
       ...new Set([
         ...transcript.map((m) => m.id),
         ...(view?.history.map((m) => m.id) ?? []),
       ]),
     ]);
-    return {
+    const job: Extract<Job, { parts: FilePart[] }> = {
       kind,
       model,
       parts,
-      ...(view ? { pro: { view, employee: e } } : {}),
+      ...(view ? { pro: { view, employee: e, deliveryOnly } } : {}),
       refs,
       ...(kind === "chat" &&
       capabilities.includes("search") &&
@@ -1085,6 +1257,9 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       recovery: { reason: s.result, attempts: s.attempts, step: s.kind },
       context: {
         ...(files.length ? { attachments: files } : {}),
+        ...(kind === "plan" && capabilities.includes("analysis") && pdfPython()
+          ? { pdfReports: true }
+          : {}),
         ...(kind === "plan" && capabilities.includes("browser")
           ? {
               browserInstructions:
@@ -1175,7 +1350,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         message: s.run.message.text,
         topic: transcript,
         instruction: s.instruction,
-        step: pro ? "pro" : s.kind,
+        step: deliveryOnly ? "resend" : pro ? "pro" : s.kind,
         ...(view ?? {}),
         dependencies: deps.map((d) => ({
           key: d.key,
@@ -1198,7 +1373,10 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
                 observedAt: d.updatedAt,
                 sourceIds: sourceRefs(d.sourceRefs).map((r) => r.id),
                 ...(d.kind === "session" && sessionTarget(d.target).plugin
-                  ? { outputRevisionId: d.result }
+                  ? {
+                      outputRevisionId: d.result,
+                      outputAttached: attached?.get(d.id) === d.result,
+                    }
                   : {}),
               }
             : {}),
@@ -1219,6 +1397,29 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         })),
       },
     };
+    // Keep the complete candidate set and the planner's own first call.
+    if (
+      job.pro?.view.allowChanges &&
+      decisionPolicy(e, model.providerId) &&
+      JSON.stringify(job.context).length <= 76000
+    ) {
+      const followup = await prepareFollowup(
+        tx,
+        e,
+        s,
+        job.pro.view,
+        catalog,
+        model,
+      );
+      if (followup) {
+        job.pro.followup = followup;
+        if (followup.decision?.variant === "live") {
+          await this.reserveCall(tx, s);
+          job.context.remainingCalls = job.pro.view.remainingCalls - 1;
+        }
+      }
+    }
+    return job;
   }
   private async exportMedia(claim: Claim, job: Extract<Job, { export: true }>) {
     const {
@@ -1276,13 +1477,15 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           },
         ]),
       });
-      if (!s.run.pro)
+      // Commit each verified PNG with its own chat message. A later model
+      // failure or an unfinished sibling must not strand a saved export.
+      if (!s.run.pro || sessionTarget(s.target).plugin === "image-editor")
         await notice(
           tx,
           current,
           s.run,
           "file:" + s.id,
-          "File available.",
+          s.run.pro ? "" : "File available.",
           "employee",
           s.id,
         );
@@ -1371,13 +1574,161 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  private async route(job: Extract<Job, { route: true }>, signal: AbortSignal) {
+  // Every alternate provider requires a fresh lease, live access, the same
+  // evidence and its own reservation. Never reroute the planner or executor.
+  private async classify(
+    claim: Claim,
+    job: DecisionJob,
+    signal: AbortSignal,
+    refs: SourceRef[],
+    followup?: { view: ProContext; questions: Followup["questions"] },
+  ) {
+    const result = await classifyWithFallback(
+      this.models,
+      job,
+      signal,
+      async (provider, deadline) =>
+        !!(await this.fenced(
+          claim,
+          async (tx, s, e, g) => {
+            const catalog = await EmployeeModelCatalog.load(tx);
+            const { planner } = catalog.resolve(e);
+            const policy =
+              planner &&
+              decisionPolicy(e, planner.providerId, job.key.phase === "legacy");
+            if (
+              !policy?.fallback ||
+              policy.preferred !== job.preferred ||
+              !catalog.decisionProviders().includes(provider) ||
+              (job.variant === "live" &&
+                s.run.pro &&
+                s.run.calls >= s.run.limit) ||
+              (refs.length &&
+                (await searchSources(tx, e, g, { q: "" }, refs)).length !==
+                  refs.length)
+            )
+              return false;
+            if (job.key.phase === "legacy") {
+              // The legacy context can contain readable excerpts from other
+              // turns. Check their visibility again before sharing them.
+              const current = await conversation(tx, e, s, g);
+              const count = refs.filter((r) => r.type === "attachment").length;
+              if (count) current.input.attachmentCount = count;
+              if (
+                fingerprint([s.run.messageId, s.sourceRefs, current.input]) !==
+                job.key.evidenceHash
+              )
+                return false;
+            }
+            if (job.key.phase === "task") {
+              if (!e.autoReview || !e.decisionReview || e.autonomous)
+                return false;
+              const request = await reviewEvidence(tx, e, s, g, "task");
+              if (
+                request.guard ||
+                request.evidenceHash !== job.key.evidenceHash
+              )
+                return false;
+            }
+            if (followup) {
+              const current = await pendingQuestions(tx, e, s, followup.view);
+              if (
+                !current ||
+                JSON.stringify(current) !== JSON.stringify(followup.questions)
+              )
+                return false;
+            }
+            if (
+              signal.aborted ||
+              Date.now() >= deadline ||
+              !(await reserveAlternative(tx, job, e.id))
+            )
+              return false;
+            if (job.variant === "live") {
+              await this.reserveCall(tx, s);
+              if (job.key.phase === "legacy")
+                await tx.employeeWork.update({
+                  where: { id: s.id },
+                  data: { model: decisionModelKey(provider) },
+                });
+            }
+            return true;
+          },
+          job.variant === "shadow",
+        )),
+    );
+    const answers = result.result?.answers;
+    const label = !answers
+      ? "unavailable"
+      : job.key.phase === "task"
+        ? taskComparison(answers)
+        : job.key.phase === "followup"
+          ? (followupMatch(answers) ?? "abstain")
+          : "routed";
+    await this.db.employeeDecisionObservation
+      .updateMany({
+        where: job.key,
+        data: { metrics: decisionMetrics(job, result, label) },
+      })
+      .catch(() =>
+        this.logger.warn("Employee Decisions measurement unavailable"),
+      );
+    return result;
+  }
+  private compare(
+    claim: Claim,
+    job: DecisionJob,
+    signal: AbortSignal,
+    refs: SourceRef[],
+    followup?: { view: ProContext; questions: Followup["questions"] },
+  ) {
+    const ac = new AbortController();
+    this.aborters.add(ac);
+    const comparison = this.classify(
+      claim,
+      job,
+      AbortSignal.any([signal, ac.signal]),
+      refs,
+      followup,
+    )
+      .then(() => undefined)
+      .catch(() => {
+        if (!signal.aborted && !ac.signal.aborted)
+          this.logger.warn("Employee Decisions comparison unavailable");
+      })
+      .finally(() => {
+        this.aborters.delete(ac);
+        this.comparisons.delete(comparison);
+      });
+    this.comparisons.add(comparison);
+  }
+
+  private async route(
+    claim: Claim,
+    job: Extract<Job, { route: true }>,
+    signal: AbortSignal,
+  ) {
     try {
+      if (job.decisions) {
+        const { result, error } = await this.classify(
+          claim,
+          job.decisions,
+          signal,
+          job.refs,
+        );
+        if (!result)
+          throw error ?? new EmployeeModelError("MODEL_UNAVAILABLE", true);
+        return {
+          value: readDecisions(job.context.input, result),
+          inputTokens: result.inputTokens,
+          outputTokens: result.outputTokens,
+        };
+      }
       return await this.models.decide(
         job.model,
         job.context.input,
         signal,
-        job.decisions,
+        false,
         job.previous,
       );
     } catch (err) {
@@ -1409,16 +1760,64 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
   private async runPro(
     claim: Claim,
     job: Extract<Job, { parts: FilePart[] }>,
-    pro: { view: ProContext; employee: ProjectEmployee },
+    pro: NonNullable<Extract<Job, { parts: FilePart[] }>["pro"]>,
     signal: AbortSignal,
   ) {
     const { refs, model, parts } = job;
     const prepared = new Map<string, PreparedFile>();
+    const deliveries: DeliveryChoices = new Map();
     const observations: { tool: string; result: unknown }[] = [];
     const trace: string[] = [];
+    const followup = pro.followup;
+    const decision = followup?.decision;
+    if (followup && decision) {
+      const snapshot = { view: pro.view, questions: followup.questions };
+      if (decision.variant === "shadow")
+        this.compare(claim, decision, signal, [...refs], snapshot);
+      else {
+        const { result } = await this.classify(
+          claim,
+          decision,
+          signal,
+          refs,
+          snapshot,
+        );
+        const ready = await this.fenced(claim, async (tx, s, e, g) => {
+          await validateEvidence(tx, e, g, refs);
+          if (
+            followupMode() !== "advice" ||
+            JSON.stringify(await pendingQuestions(tx, e, s, pro.view)) !==
+              JSON.stringify(followup.questions)
+          )
+            throw new ConflictException("GOAL_CHANGED");
+          job.context.remainingCalls = s.run.limit - s.run.calls;
+          if (result) {
+            followup.match = followupMatch(result.answers);
+            await tx.employeeWork.update({
+              where: { id: s.id },
+              data: {
+                inputTokens:
+                  result.inputTokens === null
+                    ? s.inputTokens
+                    : (s.inputTokens ?? 0) + result.inputTokens,
+                outputTokens:
+                  result.outputTokens === null
+                    ? s.outputTokens
+                    : (s.outputTokens ?? 0) + result.outputTokens,
+              },
+            });
+          }
+          return true;
+        });
+        if (!ready) return;
+      }
+    }
+    if (followup && followup.mode !== "shadow")
+      Object.assign(job.context, followupContext(followup));
+    let clarifying = false;
     // Reads are side-effect free. Only the final fenced transaction can
     // write a reply, mutate memory or release a dependency graph.
-    for (let round = 0; round <= 8; round++) {
+    for (let round = 0; round <= 9; round++) {
       signal.throwIfAborted();
       const output = await this.models.pro(
         model,
@@ -1428,6 +1827,21 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       );
       const value = output.value;
       const ready = await this.fenced(claim, async (tx, s, e, g) => {
+        // The legacy router can enter the same bounded read loop solely to
+        // retrieve a prior delivery. Never admit a Pro action on this path.
+        if (
+          pro.deliveryOnly &&
+          ("tool" in value
+            ? !["delivery.search", "delivery.read"].includes(value.tool)
+            : !("answer" in value) ||
+              Object.keys(value).some((k) => !["answer", "resend"].includes(k)))
+        )
+          throw new EmployeeModelError("MODEL_PLAN_INVALID", true);
+        if (
+          clarifying &&
+          (!("answer" in value) || Object.keys(value).length !== 1)
+        )
+          throw new ConflictException("GOAL_CHANGED");
         if ("tool" in value) await validateEvidence(tx, e, g, refs);
         await tx.employeeWork.update({
           where: { id: s.id },
@@ -1443,6 +1857,32 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           },
         });
         if (!("tool" in value)) {
+          if (
+            followup &&
+            followup.mode !== "shadow" &&
+            !clarifying &&
+            (followup.match || proposedTarget(followup.questions, value))
+          ) {
+            const current = await pendingQuestions(tx, e, s, pro.view);
+            if (
+              !current ||
+              JSON.stringify(current) !== JSON.stringify(followup.questions)
+            )
+              throw new ConflictException("GOAL_CHANGED");
+            if (conflictingFollowup(followup, value)) {
+              await this.reserveCall(tx, s);
+              job.context.remainingCalls = s.run.limit - s.run.calls - 1;
+              job.context.allowChanges = false;
+              job.context.readOnly = true;
+              job.context.allowReaction = false;
+              job.context.readTools = [];
+              job.context.correction =
+                'The answer target is disputed. Return only {"answer":"..."} asking which open question the owner meant. Identify the alternatives concisely. No action was taken.';
+              delete job.context.suggestedAnswerTarget;
+              clarifying = true;
+              return "clarify";
+            }
+          }
           await commitPro(
             tx,
             e,
@@ -1454,12 +1894,23 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             prepared,
             value,
             trace,
+            deliveries,
           );
+          if (decision && followup)
+            await tx.employeeDecisionObservation.updateMany({
+              where: decision.key,
+              data: {
+                outcome: clarifying
+                  ? "clarified"
+                  : (proposedTarget(followup.questions, value) ?? "other"),
+              },
+            });
           return false;
         }
         if (round >= 8) throw new ConflictException("CALL_BUDGET_EXHAUSTED");
         return true;
       });
+      if (ready === "clarify") continue;
       if (!ready || !("tool" in value)) return;
       let observation: { result: unknown; refs: SourceRef[] } | undefined;
       if (value.tool === "file.inspect") {
@@ -1503,13 +1954,16 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         }
       }
       const next = await this.fenced(claim, async (tx, s, e, g) => {
-        const read = observation ?? (await readProContext(tx, e, g, s, value));
+        const read =
+          observation ?? (await readProContext(tx, e, g, s, value, deliveries));
         mergeEvidence(refs, read.refs);
         await validateEvidence(tx, e, g, refs);
         await this.reserveCall(tx, s);
         trace.push(value.tool);
         observations.push({ tool: value.tool, result: read.result });
-        job.context.remainingCalls = s.run.limit - s.run.calls - 1;
+        job.context.remainingCalls = pro.deliveryOnly
+          ? 8 - trace.length
+          : s.run.limit - s.run.calls - 1;
         return true;
       });
       if (!next) return;
@@ -1540,6 +1994,8 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       }, 10000);
       heartbeat.unref();
       if ("review" in job) {
+        if (job.comparison)
+          this.compare(claim, job.comparison, ac.signal, job.refs);
         const recommendation = await this.models.review(
           job.model,
           job.request.evidence,
@@ -1554,12 +2010,14 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
                 .length !== job.refs.length)
           )
             throw new ConflictException("SOURCE_CHANGED");
+          const peers = await lockedImages(tx, s, job.peers);
           const current = await reviewEvidence(
             tx,
             e,
             s,
             grants,
             job.request.phase,
+            peers,
           );
           const verdict: Assessment =
             current.evidenceHash !== job.request.evidenceHash
@@ -1574,11 +2032,22 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             verdict,
             job.model.key,
             job.refs,
+            peers,
           );
+          if (job.comparison)
+            await tx.employeeDecisionObservation.updateMany({
+              where: job.comparison.key,
+              data: {
+                outcome:
+                  current.evidenceHash === job.request.evidenceHash
+                    ? verdict.outcome
+                    : "changed",
+              },
+            });
         });
       } else if ("route" in job) {
-        usingDecisions = job.decisions;
-        const result = await this.route(job, ac.signal);
+        usingDecisions = !!job.decisions;
+        const result = await this.route(claim, job, ac.signal);
         usingDecisions = false;
         await this.fenced(claim, async (tx, s, e, grants) => {
           if (
@@ -1588,6 +2057,18 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           )
             throw new ConflictException("SOURCE_CHANGED");
           await applyDecision(tx, e, s, grants, job.context, result);
+          if (job.decisions) {
+            const applied = await tx.employeeWork.findUnique({
+              where: { id: s.id },
+              select: { target: true },
+            });
+            const action = (applied?.target as { action?: string } | null)
+              ?.action;
+            await tx.employeeDecisionObservation.updateMany({
+              where: job.decisions.key,
+              data: { outcome: action ?? "other" },
+            });
+          }
         });
       } else if ("browser" in job) {
         const result = await readBrowserPage(
@@ -1723,6 +2204,13 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           job.parts,
         );
         binaryRequest = false;
+        const outputName =
+          job.recovery.step === "document"
+            ? documentTarget(job.context.outputFile).name
+            : undefined;
+        const pdf = outputName?.endsWith(".pdf")
+          ? await pdfFile(outputName, output.value as string, ac.signal)
+          : undefined;
         await this.fenced(claim, async (tx, s, e, grants) => {
           if (
             job.refs.length &&
@@ -1821,9 +2309,20 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
               : (output.value as string);
           if (s.kind === "document") {
             const { name } = documentTarget(s.target);
+            if (name !== outputName)
+              throw new ConflictException("SOURCE_CHANGED");
+            if (pdf === "PDF_UNAVAILABLE") {
+              await this.settle(tx, s, e, {
+                ...usage,
+                state: "blocked",
+                result: pdf,
+              });
+              return;
+            }
             let file;
             try {
-              file = documentFile(name, body);
+              if (pdf === "INVALID_DOCUMENT") throw new Error();
+              file = pdf ?? documentFile(name, body);
             } catch {
               await this.settle(tx, s, e, {
                 ...usage,

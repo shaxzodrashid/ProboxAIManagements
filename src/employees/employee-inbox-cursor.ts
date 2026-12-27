@@ -34,7 +34,7 @@ export async function inboxHead(
       })
     : null;
   const epoch = fingerprint([
-    "employee-v3",
+    "employee-v4",
     expiry?.expiresAt,
     view,
     actor.workspaceId,

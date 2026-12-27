@@ -6,16 +6,23 @@ require("ts-node/register/transpile-only");
 const { EmployeeModel } = require("../src/employees/employee-model.ts");
 const { checkedDecision } = require("../src/employees/employee-routing.ts");
 const {
+  decisionModels,
+  decisionProviders,
   nativeModelPattern,
   providerKey,
 } = require("../src/employees/employee-model-catalog.ts");
-const [mode, key, ...selection] = process.argv.slice(2);
+const [mode, requested, ...selection] = process.argv.slice(2);
+const decisions = mode === "--live-decisions";
 if (
-  mode !== "--live" ||
-  !nativeModelPattern.test(key) ||
+  (decisions
+    ? !decisionProviders.includes(requested)
+    : mode !== "--live" || !nativeModelPattern.test(requested)) ||
   selection.some((n) => !/^\d+$/.test(n))
 )
-  throw new Error("Use --live provider:model [case numbers]");
+  throw new Error(
+    "Use --live provider:model [case numbers] or --live-decisions openai|deepmind [case numbers]",
+  );
+const key = decisions ? requested + ":" + decisionModels[requested] : requested;
 const providerId = key.split(":")[0],
   model = key.slice(providerId.length + 1);
 if (!providerKey(providerId)) throw new Error("Missing provider key");
@@ -99,6 +106,14 @@ const examples = [
   ["Hello 👋", [], "chat", "none"],
   ["Чем ты занимался на этой неделе?", [], "recap", "none"],
   ["Oxirgi kunlarda nimalar qildingiz?", [], "recap", "none"],
+  ["Please resend the report you sent on Monday.", [], "resend", "none"],
+  ["Пришли ещё раз отчёт за понедельник в PDF.", [], "resend", "none"],
+  [
+    "Dushanba kuni yuborgan PDF hisobotingizni qayta yuboring.",
+    [],
+    "resend",
+    "none",
+  ],
 ];
 const ids = selection.length
   ? [...new Set(selection.map(Number))]
@@ -127,6 +142,7 @@ for (const id of ids) {
       planner,
       input,
       AbortSignal.timeout(30000),
+      decisions,
     );
     const answer = checkedDecision(input, value);
     const ok =

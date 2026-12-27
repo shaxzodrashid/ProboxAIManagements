@@ -74,9 +74,12 @@ import {
 } from "./employee-interactions";
 import { EmployeeInteractionDto } from "./employee.dto";
 import { reviewTask } from "./employee-effects";
-import { approveAssignment } from "./employee-delegation";
+import { approveAssignment, isNewImage } from "./employee-delegation";
+import { matchesImageReview } from "./employee-image-review";
 import { employeeTools } from "./employee-tools";
 import { checkedMedia } from "./employee-output";
+import { mediaReceipts } from "./employee-revisions";
+import { resentFiles } from "./employee-deliveries";
 import { sessionTarget } from "./employee-session-policy";
 import { designTarget } from "./employee-design-review";
 import {
@@ -96,6 +99,7 @@ import {
 import type { IncomingAttachment } from "../sessions/session-attachments";
 import {
   attachmentFields,
+  type AttachmentMeta,
   fileRevisions,
   fileRef,
   attachmentLimits,
@@ -103,6 +107,19 @@ import {
   downloadAttachment,
   prepareAttachments,
 } from "./employee-attachments";
+
+function pendingImageReview(w: EmployeeWork) {
+  return (
+    !!w.imageReviewId &&
+    w.state === "review" &&
+    !!w.digest &&
+    !w.decision &&
+    !w.reviewerId &&
+    !w.reviewedAt &&
+    !w.imageApprovalHash &&
+    isNewImage(w)
+  );
+}
 
 const messageView = (m: EmployeeMessage, runId: string | null) => ({
   runId,
@@ -233,6 +250,17 @@ export class EmployeesService {
                 title: readable ? w.title : "Source unavailable",
                 state: readable ? state : "stale",
                 fence: w.fence,
+                ...(readable &&
+                e.autoReview &&
+                !e.paused &&
+                r.policyRevision === e.revision &&
+                !stoppedRuns.includes(r.status) &&
+                canDelegateSession(grants, "new") &&
+                grants.has("sessions.manage") &&
+                grants.has("tasks.create") &&
+                pendingImageReview(w)
+                  ? { imageReviewId: w.imageReviewId }
+                  : {}),
                 dependencies: w.dependencies,
                 createdAt: w.createdAt,
                 updatedAt: w.updatedAt,
@@ -451,7 +479,12 @@ export class EmployeesService {
           string,
           Pick<
             EmployeeWork,
-            "result" | "sourceRefs" | "instruction" | "kind" | "target"
+            | "result"
+            | "sourceRefs"
+            | "instruction"
+            | "kind"
+            | "target"
+            | "title"
           >
         >(runs.flatMap((r) => r.work.map((w) => [w.id, w] as const)));
         // A quoted message may point beyond the most recent closed runs.
@@ -470,6 +503,7 @@ export class EmployeesService {
               result: true,
               sourceRefs: true,
               instruction: true,
+              title: true,
               kind: true,
               target: true,
             },
@@ -555,6 +589,35 @@ export class EmployeesService {
                 messageId: run.messageId,
                 workId: work.id,
               });
+        // Document replies share the file key but have native attachments.
+        const isMediaNotice = (
+          m: EmployeeMessage,
+          work: Pick<EmployeeWork, "kind">,
+        ) =>
+          work.kind === "session" &&
+          m.requestKey.endsWith(":file:" + m.resultWorkId);
+        const mediaNotices = new Map<
+          string,
+          Pick<EmployeeWork, "sourceRefs">
+        >();
+        for (const m of messages) {
+          if (!m.resultWorkId) continue;
+          const work = results.get(m.resultWorkId);
+          if (work && isMediaNotice(m, work))
+            mediaNotices.set(m.resultWorkId, work);
+        }
+        const receipts = await mediaReceipts(tx, e, mediaNotices);
+        const resent = await resentFiles(tx, e, grants, messages, results);
+        const attachmentView = (f: AttachmentMeta) => ({
+          ...f,
+          href: f.libraryRevisionId
+            ? "/projects/" +
+              p +
+              "/library/revisions/" +
+              f.libraryRevisionId +
+              "/download"
+            : attachmentPath(p, f.id),
+        });
         const projectedMessages = messages.map((m) => {
           const message = messageView(
             m,
@@ -568,16 +631,7 @@ export class EmployeesService {
                 f.messageId === m.id &&
                 (!f.libraryRevisionId || resolve([fileRef(f)]).length),
             )
-            .map((f) => ({
-              ...f,
-              href: f.libraryRevisionId
-                ? "/projects/" +
-                  p +
-                  "/library/revisions/" +
-                  f.libraryRevisionId +
-                  "/download"
-                : attachmentPath(p, f.id),
-            }));
+            .map(attachmentView);
           if (!m.resultWorkId) {
             const answer = m.role === "decision" && answers.get(m.requestKey);
             return {
@@ -608,14 +662,31 @@ export class EmployeesService {
           const sources = resolve(refs).sort(
             (a, b) => b.at.localeCompare(a.at) || a.id.localeCompare(b.id),
           );
-          const readable = refs.length === sources.length;
+          const receipt = receipts.get(m.resultWorkId);
+          const previous = resent.get(m.id);
+          const readable =
+            previous !== null &&
+            refs.length === sources.length &&
+            (!isMediaNotice(m, work) || receipt?.messageId === m.id);
+          // Keep evidence in the run details after checking every original
+          // reference. The file notice itself only needs the preview.
+          if (readable && receipt?.messageId === m.id)
+            return {
+              ...message,
+              workId: m.resultWorkId,
+              text: m.text || work.title,
+              attachments: [attachmentView(receipt)],
+              sources: [],
+            };
           return {
             ...message,
             // Multiple questions can share a run and reply target. Only the
             // authorized result relation identifies the exact step.
             workId: readable ? m.resultWorkId : null,
             kind: readable ? message.kind : "source_unavailable",
-            attachments: readable ? attachments : [],
+            attachments: readable
+              ? (previous?.map(attachmentView) ?? attachments)
+              : [],
             text: !readable
               ? "Source unavailable"
               : work.kind === "question"
@@ -701,6 +772,15 @@ export class EmployeesService {
               ? null
               : defaults.workerModel;
       const selected = catalog.resolve({ plannerModel, workerModel });
+      if (
+        dto.decisionProvider &&
+        dto.decisionProvider !== "off" &&
+        dto.decisionProvider !== old?.decisionProvider &&
+        !catalog.decisionProviders().includes(dto.decisionProvider)
+      )
+        throw new ConflictException(
+          "Employee decision provider is unavailable",
+        );
       // Still allow pausing or removing a broken selection after catalog retirement.
       if (
         (plannerModel &&
@@ -785,6 +865,21 @@ export class EmployeesService {
           old.autoReview === e.autoReview &&
           old.paused === e.paused
         ) {
+          // Invalidate outstanding routing advice without interrupting unrelated
+          // sessions, execution or reviews. Comparisons have no authority and
+          // recheck their own provider and sharing settings before failover.
+          if (
+            old.decisionProvider !== e.decisionProvider ||
+            old.decisionFallback !== e.decisionFallback
+          )
+            await tx.employeeWork.updateMany({
+              where: { run: active, kind: "route", state: "leased" },
+              data: {
+                state: "queued",
+                fence: { increment: 1 },
+                leaseUntil: null,
+              },
+            });
           await tx.employeeRun.updateMany({
             where: active,
             data: { policyRevision: e.revision },
@@ -837,6 +932,8 @@ export class EmployeesService {
               decision: null,
               reviewerId: null,
               reviewedAt: null,
+              imageApprovalHash: null,
+              imageReviewId: null,
               fence: { increment: 1 },
               dueAt: new Date(),
             },
@@ -853,6 +950,7 @@ export class EmployeesService {
               },
               data: {
                 state: "queued",
+                imageReviewId: null,
                 dueAt: new Date(),
                 fence: { increment: 1 },
               },
@@ -877,6 +975,8 @@ export class EmployeesService {
               result: "MANDATE_CHANGED",
               decision: null,
               reviewerId: null,
+              imageApprovalHash: null,
+              imageReviewId: null,
               fence: { increment: 1 },
               leaseUntil: null,
             },
@@ -1003,8 +1103,78 @@ export class EmployeesService {
   search(actor: Scope, p: string, dto: EmployeeSearchDto) {
     return searchProject(this.db, actor, p, dto);
   }
+  // The caller holds the workspace lock and has checked the primary review.
+  // Resolve only the IDs the owner selected, even if more siblings are waiting.
+  private async approveImageBatch(
+    tx: Tx,
+    e: ProjectEmployee,
+    grants: Set<string>,
+    primary: EmployeeWork & { run: EmployeeRun },
+    batch: NonNullable<EmployeeDecisionDto["imageBatch"]>,
+  ) {
+    const fences = new Map(
+      batch.map(({ id, expectedFence }) => [id.toLowerCase(), expectedFence]),
+    );
+    if (
+      fences.size > 8 ||
+      fences.size !== batch.length ||
+      fences.get(primary.id) !== primary.fence
+    )
+      throw new BadRequestException("Invalid image approval selection");
+    if (!e.autoReview || e.autonomous || !pendingImageReview(primary))
+      throw new ConflictException("Image review is no longer current");
+    const members = await tx.employeeWork.findMany({
+      where: {
+        id: { in: [...fences.keys()] },
+        runId: primary.runId,
+        imageReviewId: primary.imageReviewId,
+      },
+    });
+    if (
+      members.length !== batch.length ||
+      members.some(
+        (w) =>
+          w.fence !== fences.get(w.id) ||
+          !pendingImageReview(w) ||
+          !matchesImageReview(primary, w),
+      )
+    )
+      throw new ConflictException("Image review is no longer current");
+    const resolve = await resolveSources(tx, e, grants, members);
+    for (const w of members) {
+      const refs = sourceRefs(w.sourceRefs);
+      if (resolve(refs).length !== refs.length)
+        throw new ConflictException("SOURCE_CHANGED");
+    }
+    const now = new Date();
+    for (const w of members) {
+      const assignment = await approveAssignment(
+        tx,
+        e,
+        w,
+        grants,
+        this.sessionCatalog,
+        true,
+      );
+      await tx.employeeWork.update({
+        where: { id: w.id },
+        data: {
+          ...assignment,
+          imageReviewId: null,
+          state: "queued",
+          decision: "approve",
+          reviewerId: e.ownerId,
+          reviewedAt: now,
+          fence: { increment: 1 },
+          dueAt: now,
+        },
+      });
+    }
+    await refreshRun(tx, e, primary.run);
+    return { id: primary.id, state: "queued" };
+  }
   decide(actor: Scope, p: string, id: string, dto: EmployeeDecisionDto) {
-    return this.db.$transaction(async (tx) => {
+    const decide = async (tx: Tx) => {
       const { employee: e, grants } = await ownedEmployee(tx, actor, p, true);
       const s = await tx.employeeWork.findFirst({
         where: { id, run: { topic: { employeeId: e.id } } },
@@ -1020,6 +1190,15 @@ export class EmployeesService {
         s.run.revision !== dto.expectedRevision
       )
         throw new ConflictException("Review is no longer current");
+      if (dto.imageBatch !== undefined) {
+        if (
+          dto.decision !== "approve" ||
+          dto.answer !== undefined ||
+          dto.option !== undefined
+        )
+          throw new BadRequestException("An image batch requires approval");
+        return this.approveImageBatch(tx, e, grants, s, dto.imageBatch);
+      }
       const refs = sourceRefs(s.sourceRefs);
       if (
         refs.length &&
@@ -1112,6 +1291,7 @@ export class EmployeesService {
         data: {
           state,
           decision: dto.decision,
+          imageReviewId: null,
           ...(s.kind === "schedule" && dto.decision === "approve"
             ? { artifactId: s.id }
             : {}),
@@ -1142,7 +1322,11 @@ export class EmployeesService {
         await notice(tx, e, s.run, "decision:" + id, answer, "decision");
       await refreshRun(tx, e, s.run);
       return { id, state };
-    });
+    };
+    return this.db.$transaction(
+      decide,
+      dto.imageBatch ? { timeout: 20000 } : undefined,
+    );
   }
   answerChild(
     actor: Scope,

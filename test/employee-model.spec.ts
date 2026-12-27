@@ -201,7 +201,7 @@ it("uses the selected provider for routing and never treats an answer or actions
     "https://api.anthropic.com/v1/messages",
   );
   await expect(
-    model.decide(await route("deepmind"), routing, signal, true),
+    model.decide(await route("anthropic"), routing, signal, true),
   ).rejects.toMatchObject({ code: "MODEL_UNCONFIGURED" });
   expect(fetch).toHaveBeenCalledTimes(1);
 });
@@ -361,7 +361,12 @@ it("isolates Decisions, supports unordered typed answers and never turns a refus
       return {
         type: "choice",
         name: q.name,
-        choice: q.name === "action" ? "status" : "en",
+        choice:
+          q.name === "action"
+            ? "status"
+            : q.name === "taskCheck"
+              ? "none"
+              : "en",
         confidence: 0.98,
       };
     })
@@ -416,6 +421,7 @@ it("does not grant an unavailable review and never attaches work tools to a revi
     step: "review",
     phase: "task" as const,
     mandate: "Internal work",
+    conversation: [],
     requests: [],
     action: { title: "Fixture" },
   };

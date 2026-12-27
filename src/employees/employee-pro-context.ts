@@ -23,6 +23,11 @@ import {
   validatedRows,
 } from "./employee-sources";
 import { attachmentFields, fileRef } from "./employee-attachments";
+import {
+  DELIVERY_TOOLS,
+  readDeliveries,
+  type DeliveryChoices,
+} from "./employee-deliveries";
 
 export function mergeEvidence(refs: SourceRef[], additions: SourceRef[]) {
   for (const next of additions) {
@@ -328,6 +333,9 @@ export async function proContext(
       : []),
     ...(search && grants.has("sessions.read") ? [PRO_SESSION_TOOLS] : []),
     ...(search && grants.has("projects.files.read") ? [PRO_FILE_TOOLS] : []),
+    ...(search && message.role === "owner" && !s.dependencies.length
+      ? [DELIVERY_TOOLS]
+      : []),
   ];
   return {
     event: {
@@ -367,6 +375,7 @@ export async function readProContext(
   grants: Set<string>,
   s: InboxItem,
   input: ProRead,
+  deliveries: DeliveryChoices = new Map(),
 ): Promise<{ result: unknown; refs: SourceRef[] }> {
   const { tool, q } = input;
   const unavailable = { result: { unavailable: true }, refs: [] };
@@ -565,6 +574,8 @@ export async function readProContext(
       };
     }
     if (!e.capabilities.includes("search")) return unavailable;
+    if (tool === "delivery.search" || tool === "delivery.read")
+      return await readDeliveries(tx, e, grants, s, input, deliveries);
     if (tool === "project.search" && plain(q, 180) && !q.includes("\0")) {
       const hits = await searchSources(tx, e, grants, {
         q,

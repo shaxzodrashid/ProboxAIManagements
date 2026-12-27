@@ -3,6 +3,11 @@ import type { Language } from "./employee-chat";
 // Permanent messages and model context may describe only known outcomes.
 // EmployeeWork.result can also contain draft text, private evidence or prompts.
 const attention = {
+  pdf: {
+    en: "PDF export is unavailable. I can prepare a text or Markdown report instead.",
+    ru: "Экспорт в PDF недоступен. Могу подготовить отчёт в формате TXT или Markdown.",
+    uz: "PDF yaratish hozir ishlamayapti. Hisobotni TXT yoki Markdown formatida tayyorlashim mumkin.",
+  },
   model: {
     en: "I can’t use the selected model. Check its access in Settings → Agents.",
     ru: "Выбранная модель недоступна. Проверьте доступ в настройках агента.",
@@ -183,6 +188,7 @@ const reasons: Record<string, keyof typeof attention> = {
   DELIVERABLE_NOT_PLANNED: "output",
   REPEATED_PLAN: "repeated",
   INVALID_DOCUMENT: "output",
+  PDF_UNAVAILABLE: "pdf",
   ATTACHMENT_STORAGE_FULL: "storage",
   ATTACHMENT_INPUT_REJECTED: "attachment",
   SCHEDULE_EXPIRED: "calendar",

@@ -2065,6 +2065,11 @@ model LibraryInspection {
 }
 
 model ProjectEmployee {
+  // Null inherits the installation policy. An explicit "off" always wins.
+  decisionProvider String?
+  decisionFallback Boolean @default(true)
+  decisionReview   Boolean @default(false)
+
   inboxClock   EmployeeInboxClock?
   avatar       String                @default("orbit") @db.VarChar(72)
   portrait     EmployeePortrait?
@@ -2260,7 +2265,30 @@ model EmployeeRunEvent {
   @@index([runId, id])
 }
 
+// No prompts, files, raw provider output or provider credentials. Comparisons
+// cannot be mistaken for approval receipts or feed the live action reviewer.
+model EmployeeDecisionObservation {
+  workId       String
+  phase        String
+  evidenceHash String       @db.Char(64)
+  employeeId   String
+  variant      String
+  attempts     Int          @default(1)
+  metrics      Json?
+  outcome      String?
+  createdAt    DateTime     @default(now()) @db.Timestamptz(3)
+  work         EmployeeWork @relation(fields: [workId], references: [id], onDelete: Cascade)
+
+  @@id([workId, phase, evidenceHash])
+  @@index([employeeId, variant, createdAt])
+}
+
 model EmployeeWork {
+  observations EmployeeDecisionObservation[]
+
+  // Pending grouped review and conditional permission to save one verified PNG.
+  imageReviewId     String?
+  imageApprovalHash String?
   reviews           EmployeeActionReview[]
   replacesWorkId    String?
   steeringClosed    Boolean                @default(false)

@@ -10,6 +10,18 @@ const credentials = {
   deepmind: "GEMINI_API_KEY",
 } as const;
 export type EmployeeProvider = keyof typeof credentials | "gateway";
+export const decisionProviders = ["openai", "deepmind"] as const;
+export type DecisionProvider = (typeof decisionProviders)[number];
+export const decisionModels = {
+  openai: "gpt-6-luna",
+  deepmind: "gemini-decision-2",
+} as const;
+export function defaultDecisionProvider() {
+  const preferred = process.env.PROBOXAI_EMPLOYEE_DECISIONS_PROVIDER?.trim();
+  if (!preferred && process.env.PROBOXAI_EMPLOYEE_OPENAI_DECISIONS === "on")
+    return "legacy" as const;
+  return decisionProviders.find((p) => p === preferred) ?? "off";
+}
 
 export type ModelRoute = {
   providerId: EmployeeProvider;
@@ -63,6 +75,7 @@ export class EmployeeModelCatalog {
     readonly models: ModelRoute[],
     private readonly defaultPlanner: ModelRoute | null,
     private readonly defaultWorker: ModelRoute | null,
+    private readonly geminiDecisions = false,
   ) {}
 
   static async load(db: Pick<Tx, "managedModel">) {
@@ -83,24 +96,40 @@ export class EmployeeModelCatalog {
     const eligible = (["deepmind", "openai", "anthropic"] as const).filter(
       (p) => providerKey(p),
     );
+    const now = new Date();
     const rows = eligible.length
       ? await db.managedModel.findMany({
           where: {
             providerId: { in: eligible },
-            isActive: true,
-            isAvailable: true,
-            OR: [{ sunsetAt: null }, { sunsetAt: { gt: new Date() } }],
+            OR: [
+              {
+                isActive: true,
+                isAvailable: true,
+                OR: [{ sunsetAt: null }, { sunsetAt: { gt: now } }],
+              },
+              // An explicit retirement of the scorer overrides the provider default.
+              { providerId: "deepmind", id: decisionModels.deepmind },
+            ],
           },
           select: {
             providerId: true,
             id: true,
             displayName: true,
             maxOutputTokens: true,
+            isActive: true,
+            isAvailable: true,
+            sunsetAt: true,
           },
           orderBy: [{ providerId: "asc" }, { priority: "asc" }, { id: "asc" }],
         })
       : [];
     const models: ModelRoute[] = rows.flatMap((row) => {
+      // Scorers without generation support must never become planners.
+      if (
+        row.providerId === "deepmind" &&
+        row.id.startsWith("gemini-decision-")
+      )
+        return [];
       const key = row.providerId + ":" + row.id;
       if (!nativeModelPattern.test(key) || row.maxOutputTokens < 1) return [];
       return [
@@ -123,7 +152,16 @@ export class EmployeeModelCatalog {
       ? (models.find((m) => m.providerId === preferred && m.model === worker) ??
         null)
       : first;
-    return new EmployeeModelCatalog(models, first, second);
+    const scorer = rows.find(
+      (row) =>
+        row.providerId === "deepmind" && row.id === decisionModels.deepmind,
+    );
+    const geminiDecisions = scorer
+      ? scorer.isActive &&
+        scorer.isAvailable &&
+        (!scorer.sunsetAt || scorer.sunsetAt > now)
+      : models.some((m) => m.providerId === "deepmind");
+    return new EmployeeModelCatalog(models, first, second, geminiDecisions);
   }
 
   resolve(settings?: ModelSettings | null) {
@@ -152,10 +190,28 @@ export class EmployeeModelCatalog {
     };
   }
 
+  decisionProviders() {
+    // Gateway installations have no native routes. Gemini Decision is a
+    // scoring-only API, enabled alongside the native Gemini provider.
+    return decisionProviders.filter(
+      (provider) =>
+        providerKey(provider) &&
+        (provider === "deepmind"
+          ? this.geminiDecisions
+          : this.models.some(
+              (m) =>
+                m.providerId === provider && m.model === decisionModels.openai,
+            )),
+    );
+  }
+
   runtime(settings: ModelSettings | null) {
     const { planner, worker } = this.resolve(settings);
     return {
       planner: Boolean(planner && worker),
+      decisionProviders: this.decisionProviders(),
+      defaultDecisionProvider:
+        planner?.providerId === "gateway" ? "off" : defaultDecisionProvider(),
       ...(settings?.plannerModel
         ? {
             plannerModel: settings.plannerModel,

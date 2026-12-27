@@ -154,6 +154,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
   private recoveryTimer?: NodeJS.Timeout;
   private recoveryBusy = false;
   private creationDispatchBusy = false;
+  private creationDispatchRequested = false;
   constructor(
     private readonly prisma: PrismaService,
     private readonly runner: ProboxAiRunner,
@@ -855,6 +856,12 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
 
   private scheduleCreationDispatch() {
     setImmediate(() => {
+      // Parallel assignments can commit after a dispatch scan took its
+      // snapshot. Coalesce those wakeups instead of waiting for recovery.
+      if (this.creationDispatchBusy) {
+        this.creationDispatchRequested = true;
+        return;
+      }
       void this.dispatchPendingCreations().catch(() =>
         this.logger.error("Durable session dispatch unavailable"),
       );
@@ -939,6 +946,10 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       }
     } finally {
       this.creationDispatchBusy = false;
+      if (this.creationDispatchRequested) {
+        this.creationDispatchRequested = false;
+        this.scheduleCreationDispatch();
+      }
     }
   }
 

@@ -1,5 +1,6 @@
 import {
   ArrayMaxSize,
+  ArrayMinSize,
   ArrayUnique,
   IsArray,
   IsBoolean,
@@ -15,10 +16,15 @@ import {
   Min,
   Matches,
   ValidateIf,
+  ValidateNested,
 } from "class-validator";
 import { capabilities, Capability } from "./employee-contract";
 import { taskFilters, type TaskFilter } from "./employee-task-check";
-import { nativeModelPattern } from "./employee-model-catalog";
+import {
+  decisionProviders,
+  type DecisionProvider,
+  nativeModelPattern,
+} from "./employee-model-catalog";
 import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
 import { Type } from "class-transformer";
 
@@ -66,6 +72,31 @@ export class EmployeeSettingsDto {
     description: "Null uses the planning model",
   })
   workerModel?: string | null;
+  @ValidateIf((_o, v) => v !== undefined && v !== null)
+  @IsIn(["off", ...decisionProviders])
+  @ApiPropertyOptional({
+    enum: ["off", ...decisionProviders],
+    nullable: true,
+    description:
+      "Preferred Decisions API. Null inherits the installation default.",
+  })
+  decisionProvider?: "off" | DecisionProvider | null;
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsBoolean()
+  @ApiPropertyOptional({
+    type: Boolean,
+    description:
+      "Also allow the other Decisions API to process complete, compatible evidence on failure or unsupported input.",
+  })
+  decisionFallback?: boolean;
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsBoolean()
+  @ApiPropertyOptional({
+    type: Boolean,
+    description:
+      "Compare eligible automatic task reviews in the background. Never grants permission.",
+  })
+  decisionReview?: boolean;
   @IsArray()
   @ArrayUnique()
   @ArrayMaxSize(capabilities.length)
@@ -243,12 +274,31 @@ export class EmployeeMemoryDto {
   @ApiPropertyOptional({ format: "uuid" })
   sourceMessageId?: string;
 }
+class EmployeeImageApprovalDto {
+  @IsUUID("4") @ApiProperty({ format: "uuid" }) id!: string;
+  @IsInt() @Min(0) @ApiProperty({ minimum: 0 }) expectedFence!: number;
+}
 export class EmployeeDecisionDto {
   @IsInt() @Min(0) @ApiProperty({ minimum: 0 }) expectedFence!: number;
   @IsInt() @Min(1) @ApiProperty({ minimum: 1 }) expectedRevision!: number;
   @IsIn(["approve", "deny", "answer"])
   @ApiProperty({ enum: ["approve", "deny", "answer"] })
   decision!: "approve" | "deny" | "answer";
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(8)
+  @IsObject({ each: true })
+  @ValidateNested({ each: true })
+  @Type(() => EmployeeImageApprovalDto)
+  @ApiPropertyOptional({
+    type: [EmployeeImageApprovalDto],
+    minItems: 1,
+    maxItems: 8,
+    description:
+      "Approve only these distinct Image Editor assignments and their verified PNG saves. Include the requested work ID and fence. All items must share one imageReviewId.",
+  })
+  imageBatch?: EmployeeImageApprovalDto[];
   @ValidateIf((_o, v) => v !== undefined)
   @IsString()
   @Length(1, 3000)
