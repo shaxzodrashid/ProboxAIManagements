@@ -98,6 +98,7 @@ export async function sessionOptions(
   ownerId: string,
   catalog: ModelCatalogService,
   canCreateTask: boolean,
+  pro = false,
 ) {
   // A temporarily unavailable Session catalog must not block unrelated
   // planning work for agents with several enabled capabilities.
@@ -159,7 +160,10 @@ export async function sessionOptions(
       (canCreateTask
         ? "Use taskId new when no task is specified. "
         : "Ask for a missing task. ") +
-      "For managed media add plugin from sessionTools (image-editor for a PNG or video for an MP4), jobId and inputRevisionIds ([] if none). Use workspace-write and ask-for-approval or approve-for-me. Use only owner-supplied IDs. " +
+      "For managed media add plugin from sessionTools (image-editor for a PNG or video for an MP4), jobId and inputRevisionIds ([] if none). Use workspace-write and ask-for-approval or approve-for-me. " +
+      (pro
+        ? "Use only attached library revision IDs or revisions verified by file.inspect in this turn. Project file inputs go to owner review. "
+        : "Use only owner-supplied IDs. ") +
       (canCreateTask
         ? "For new media destinations set both taskId and jobId to new. "
         : "") +

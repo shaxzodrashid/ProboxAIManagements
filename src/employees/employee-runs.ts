@@ -6,9 +6,14 @@ import {
   ProjectEmployee,
   Prisma,
 } from "@prisma/client";
+import { proCallLimit, proEnabled } from "./employee-pro-policy";
 import { randomUUID } from "node:crypto";
 import { Tx, unavailable, employeeAccess, ownerOf } from "./employee-access";
-import { ownerAnswer, questionOptions } from "./employee-questions";
+import {
+  displayQuestion,
+  ownerAnswer,
+  questionOptions,
+} from "./employee-questions";
 import { fingerprint, validTimezone, resolvedRuns } from "./employee-contract";
 import { EmployeeMessageDto } from "./employee.dto";
 import {
@@ -107,6 +112,20 @@ export async function reportFailure(
   delayed = false,
   facts?: ReturnType<typeof planningFacts>,
 ) {
+  if (run.pro) {
+    await notifyAgentOwner(
+      tx,
+      e,
+      run.id,
+      delayed
+        ? "agent.delayed"
+        : run.lane === "chat"
+          ? "agent.reply_failed"
+          : "agent.blocked",
+      delayed ? { workId: step.id } : { workId: step.id, fence: step.fence },
+    );
+    return;
+  }
   const key = delayed
     ? "attention:delay:" + step.id
     : "attention:" + step.id + ":" + step.fence;
@@ -287,6 +306,7 @@ export async function refreshRun(
     }
   }
   if (
+    !r.pro &&
     completed &&
     r.lane === "work" &&
     !deliveredFile &&
@@ -385,6 +405,7 @@ export async function admit(
   files: PreparedFile[] = [],
   checked?: { filter: TaskFilter; report: TaskReport },
 ) {
+  const pro = proEnabled(e.projectId);
   const supplied = dto.text?.trim();
   if (!supplied && !files.length)
     throw new BadRequestException("Include a message or file");
@@ -406,7 +427,7 @@ export async function admit(
   };
   const timezone = dto.timezone ?? "UTC";
   validTimezone(timezone);
-  const { mode, language } = messageMode(dto, origin);
+  const { mode, language } = messageMode(dto, origin, pro);
   if (files.length && mode === "status")
     throw new BadRequestException("Status does not take attachments");
   const requestKey =
@@ -458,9 +479,10 @@ export async function admit(
       revision: intake?.acceptedTopicId ? 1 : previous.run.revision,
     };
   }
-  if (e.paused && mode !== "status")
+  if (e.paused && (pro || mode !== "status"))
     throw new ConflictException("Employee is paused");
   const note =
+    !pro &&
     origin === "owner" &&
     !files.length &&
     (mode === "work" || mode === "route") &&
@@ -519,6 +541,7 @@ export async function admit(
   let direct:
     { work: EmployeeWork & { run: EmployeeRun }; answer: string } | undefined;
   let quotedRefs: ReturnType<typeof sourceRefs> = [];
+  let unavailableQuote = false;
   if (dto.replyToId) {
     const anchor = await tx.employeeMessage.findFirst({
       where: { id: dto.replyToId, topic: { employeeId: e.id } },
@@ -537,13 +560,20 @@ export async function admit(
       ...anchor.attachments.map(fileRef),
       ...sourceRefs(anchor.resultWork?.sourceRefs),
     ];
+    if (pro && !prior && quotedRefs.length) {
+      const grants = await employeeAccess(tx, ownerOf(e), e.projectId);
+      unavailableQuote =
+        (await searchSources(tx, e, grants, { q: "" }, quotedRefs)).length !==
+        quotedRefs.length;
+      if (unavailableQuote) quotedRefs = [];
+    }
     if (topicId && topicId !== anchor.topicId)
       throw new ConflictException(
         "Reply and revision belong to different topics",
       );
     topicId = anchor.topicId;
     const q = anchor.resultWork;
-    if (mode === "route" && q?.kind === "question" && !dto.focusRunId) {
+    if (!pro && mode === "route" && q?.kind === "question" && !dto.focusRunId) {
       const number = supplied && /^([0-9]{1,3})[.)]?$/.exec(supplied);
       const custom = supplied && /^\/answer\s+([\s\S]+)$/iu.exec(supplied);
       if ((number && questionOptions(q).length) || custom || !supplied) {
@@ -601,17 +631,20 @@ export async function admit(
   const run = await tx.employeeRun.create({
     data: {
       messageId: message.id,
+      pro,
       lane: mode === "work" && !note ? "work" : "chat",
-      ...(mode === "status" || note || direct ? { status: "completed" } : {}),
+      ...((!pro && mode === "status") || note || direct
+        ? { status: "completed" }
+        : {}),
       topicId,
       initiativeId: prior?.initiativeId ?? randomUUID(),
       revision: (prior?.revision ?? 0) + 1,
       policyRevision: e.revision,
-      calls: prior?.calls ?? 0,
-      limit: 0,
+      calls: pro ? 0 : (prior?.calls ?? 0),
+      limit: pro ? proCallLimit() : 0,
     },
   });
-  if (origin === "schedule" && checked) {
+  if (!pro && origin === "schedule" && checked) {
     await deliverTaskCheck(tx, e, run, checked.filter, checked.report);
     return {
       messageId: message.id,
@@ -627,6 +660,63 @@ export async function admit(
       quotedRefs.map((ref) => [ref.type + ":" + ref.id, ref]),
     ).values(),
   ];
+  if (pro) {
+    if (prior) {
+      await queueBrief(tx, e, run, text, prior, dto.impactKeys, quotedRefs);
+    } else {
+      if (checked) {
+        await tx.employeeWork.create({
+          data: {
+            runId: run.id,
+            key: "_tasks",
+            kind: "task_check",
+            state: "done",
+            title: checked.report.heading,
+            instruction: checked.report.heading,
+            target: { filter: checked.filter },
+            result: checked.report.text,
+            digest: checked.report.digest,
+            sourceRefs: refsJson(checked.report.refs),
+          },
+        });
+      }
+      const intake = run.lane === "chat";
+      await tx.employeeWork.create({
+        data: {
+          runId: run.id,
+          key: intake ? "_route" : "_plan",
+          kind: intake ? "route" : "plan",
+          title: "Pro",
+          instruction: "Respond to the current event using verified evidence.",
+          dependencies: checked ? ["_tasks"] : [],
+          sourceRefs: refsJson(quotedRefs),
+          target: {
+            acceptedTopicId: topicId,
+            unavailableQuote,
+            allowReaction:
+              origin === "owner" &&
+              mode !== "status" &&
+              !dto.focusRunId &&
+              !unavailableQuote &&
+              !!supplied,
+            readOnly:
+              unavailableQuote ||
+              !!checked ||
+              mode === "chat" ||
+              mode === "status" ||
+              !!dto.focusRunId,
+            ...(focus ? { focusRunId: focus.id } : {}),
+          },
+        },
+      });
+    }
+    return {
+      messageId: message.id,
+      topicId,
+      runId: run.id,
+      revision: run.revision,
+    };
+  }
   if (direct) {
     const { work, answer } = direct;
     const updated = await tx.employeeWork.updateMany({
@@ -1084,6 +1174,18 @@ export async function queueBrief(
         sourceRefs: refsJson(quotedRefs),
       },
     });
+  if (run.pro && steps.length)
+    await tx.employeeWork.create({
+      data: {
+        runId: run.id,
+        key: "_verify",
+        kind: "plan",
+        title: "Verify revised work",
+        instruction: "Check the revised result against the latest request.",
+        dependencies: steps.map((s) => s.key),
+        sourceRefs: refsJson(quotedRefs),
+      },
+    });
   await refreshRun(tx, e, run);
 }
 export async function topicContext(
@@ -1151,7 +1253,13 @@ export async function topicContext(
   ]);
   const selected = new Map<
     string,
-    { id: string; role: string; text: string; sequence: number }
+    {
+      id: string;
+      role: string;
+      text: string;
+      sequence: number;
+      employeeReaction?: string;
+    }
   >();
   let left = 22000;
   const original =
@@ -1253,7 +1361,14 @@ export async function topicContext(
             ? { kind: { not: "task_check" } }
             : {}),
         },
-        select: { id: true, result: true, sourceRefs: true },
+        select: {
+          id: true,
+          kind: true,
+          instruction: true,
+          target: true,
+          result: true,
+          sourceRefs: true,
+        },
       });
       const key = (v: SourceRef) => JSON.stringify([v.type, v.id, v.version]);
       const present = new Set(refs.map(key));
@@ -1273,6 +1388,16 @@ export async function topicContext(
         const evidence = sourceRefs(w.sourceRefs);
         if (!w.result || evidence.some((v) => !readable.has(key(v)))) continue;
         if (
+          r.pro &&
+          !employee.capabilities.includes("search") &&
+          evidence.some(
+            (ref) =>
+              !["memory", "attachment"].includes(ref.type) ||
+              (ref.type === "attachment" && !present.has(key(ref))),
+          )
+        )
+          continue;
+        if (
           w.id === identification?.resultWorkId &&
           (!evidence.some((v) => v.type === "attachment") ||
             evidence.some(
@@ -1280,14 +1405,21 @@ export async function topicContext(
             ))
         )
           continue;
-        hydrated.set(w.id, w.result.slice(0, 6000));
+        const text = w.kind === "question" ? displayQuestion(w) : w.result;
+        hydrated.set(
+          w.id,
+          text.slice(0, r.pro && w.id === anchor?.resultWorkId ? 14000 : 6000),
+        );
       }
       for (const m of messages) {
         if (!m?.resultWorkId || !hydrated.has(m.resultWorkId)) continue;
         const w = recentResults.find((result) => result.id === m.resultWorkId);
         for (const ref of sourceRefs(w?.sourceRefs))
           if (!present.has(key(ref))) {
-            refs.push(ref);
+            if (r.pro && ref.type === "attachment" && m.id !== anchor?.id) {
+              if (employee.capabilities.includes("search"))
+                refs.push({ ...ref, type: "upload_handle" });
+            } else refs.push(ref);
             present.add(key(ref));
           }
       }
@@ -1308,7 +1440,13 @@ export async function topicContext(
         : m.text;
     const text = content.slice(0, left);
     left -= text.length;
-    selected.set(m.id, { id: m.id, role: m.role, text, sequence: m.sequence });
+    selected.set(m.id, {
+      id: m.id,
+      role: m.role,
+      text,
+      sequence: m.sequence,
+      ...(r.pro && m.reaction ? { employeeReaction: m.reaction } : {}),
+    });
   }
   return [...selected.values()].sort((a, b) => a.sequence - b.sequence);
 }

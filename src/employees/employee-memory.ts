@@ -109,6 +109,7 @@ export async function applyMemoryIntent(
     const previous = await tx.employeeMemory.findFirst({
       where: {
         employeeId: e.id,
+        OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
         text: intent.note.text,
         category: intent.note.category,
       },
@@ -144,6 +145,7 @@ export async function listMemories(
   const q = query?.trim().slice(0, 180);
   const where: Prisma.EmployeeMemoryWhereInput = {
     employeeId: e.id,
+    AND: [{ OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] }],
     ...(q
       ? {
           OR: [
@@ -179,6 +181,7 @@ export async function saveMemory(
   e: ProjectEmployee,
   id: string,
   dto: EmployeeMemoryDto,
+  expiresAt?: Date | null,
 ) {
   const title = dto.title.trim(),
     text = dto.text.trim();
@@ -203,14 +206,17 @@ export async function saveMemory(
     category: dto.category,
     pinned: dto.pinned,
     sourceMessageId,
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
   };
   const old = await tx.employeeMemory.findUnique({ where: { id } });
   if (old && old.employeeId !== e.id) throw unavailable();
   if (
     old &&
     old.revision === dto.expectedRevision + 1 &&
-    Object.entries(fields).every(
-      ([key, value]) => old[key as keyof EmployeeMemory] === value,
+    Object.entries(fields).every(([key, value]) =>
+      value instanceof Date
+        ? old.expiresAt?.getTime() === value.getTime()
+        : old[key as keyof EmployeeMemory] === value,
     )
   )
     return tx.employeeMemory.findUniqueOrThrow({ where: { id }, select });
@@ -220,7 +226,11 @@ export async function saveMemory(
     dto.pinned &&
     !old?.pinned &&
     (await tx.employeeMemory.count({
-      where: { employeeId: e.id, pinned: true },
+      where: {
+        employeeId: e.id,
+        pinned: true,
+        OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+      },
     })) >= 8
   )
     throw new ConflictException("Unpin a memory before pinning another");
@@ -307,14 +317,22 @@ export async function recallMemories(
   const rows = await tx.$queryRaw<
     Pick<
       EmployeeMemory,
-      "title" | "text" | "pinned" | "category" | "id" | "revision" | "updatedAt"
+      | "title"
+      | "text"
+      | "pinned"
+      | "category"
+      | "id"
+      | "revision"
+      | "updatedAt"
+      | "expiresAt"
+      | "sourceMessageId"
     >[]
   >(Prisma.sql`
     WITH notes AS MATERIALIZED (
-      SELECT id,title,text,pinned,category,revision,"updatedAt",employee_lexical_key(title) AS heading,employee_lexical_key(text) AS body
-      FROM "EmployeeMemory" WHERE "employeeId"=${e.id}
+      SELECT id,title,text,pinned,category,revision,"updatedAt","expiresAt","sourceMessageId",employee_lexical_key(title) AS heading,employee_lexical_key(text) AS body
+      FROM "EmployeeMemory" WHERE "employeeId"=${e.id} AND ("expiresAt" IS NULL OR "expiresAt">now())
     )
-    SELECT id,title,text,pinned,category,revision,"updatedAt" FROM notes
+    SELECT id,title,text,pinned,category,revision,"updatedAt","expiresAt","sourceMessageId" FROM notes
     CROSS JOIN LATERAL (
       SELECT sum(weight * CASE WHEN strpos(heading,term)>0 THEN 4 WHEN strpos(body,term)>0 THEN 1 ELSE 0 END) AS score
       FROM (SELECT unnest(${terms}::text[]) AS term, 4 AS weight UNION ALL SELECT unnest(${related}::text[]),1) AS words

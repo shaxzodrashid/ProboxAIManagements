@@ -131,7 +131,7 @@ export class EmployeeMessageDto {
   @ApiPropertyOptional({
     enum: ["work", "chat", "status"],
     description:
-      "Omit for a durable, context-aware routing decision. Chat is read-only. Status reads live progress without a provider. Work acknowledges the brief before dispatch.",
+      "Omit for a durable, context-aware turn. Chat and status are read-only. Pro uses the model for every conversational reply. Legacy status reads progress without a provider.",
   })
   mode?: "work" | "chat" | "status";
   @ValidateIf((_o, v) => v !== undefined)

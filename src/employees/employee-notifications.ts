@@ -1,5 +1,6 @@
 import { Prisma, type ProjectEmployee } from "@prisma/client";
 import type { Language } from "./employee-chat";
+import { proEnabled } from "./employee-pro-policy";
 import { publishNotification } from "../notifications/publish-notification";
 
 export const agentTitles = {
@@ -78,10 +79,21 @@ export function notifyAgentOwner(
 
 export async function notifyScheduleDelay(
   tx: Prisma.TransactionClient,
-  agent: Pick<ProjectEmployee, "ownerId" | "workspaceId" | "name" | "id">,
+  agent: Pick<
+    ProjectEmployee,
+    "ownerId" | "workspaceId" | "name" | "id" | "projectId"
+  >,
   schedule: { id: string; nextAt: Date; language: string },
 ) {
   const occurrence = schedule.nextAt.toISOString();
+  if (proEnabled(agent.projectId))
+    return publishNotification(tx, {
+      workspaceId: agent.workspaceId,
+      userId: agent.ownerId,
+      eventType: "agent.schedule_delayed",
+      dedupeKey: schedule.id + ":" + occurrence,
+      payload: { scheduleId: schedule.id, occurrence },
+    });
   const language = schedule.language as Language;
   // Use UTC even if a bad schedule timezone caused the failure.
   const time =
@@ -180,14 +192,14 @@ export const agentProjection = Prisma.sql`
     END
   UNION ALL
   SELECT e.name AS subject, p.name AS context, s.language,
-         '/projects/' || p.id || '/employee?message=' || m.id AS path
+         '/projects/' || p.id || '/employee' || coalesce('?message=' || m.id,'') AS path
   FROM "EmployeeSchedule" s
   JOIN "ProjectEmployee" e ON e.id=s."employeeId"
-  JOIN "EmployeeMessage" m ON m.id=n.payload->>'messageId' AND m.role='employee'
-  JOIN "EmployeeTopic" t ON t.id=m."topicId" AND t."employeeId"=e.id
+  LEFT JOIN "EmployeeMessage" m ON m.id=n.payload->>'messageId' AND m.role='employee'
+  LEFT JOIN "EmployeeTopic" t ON t.id=m."topicId" AND t."employeeId"=e.id
   JOIN "Project" p ON p.id=e."projectId" AND p."workspaceId"=e."workspaceId"
   JOIN "ProjectMember" pm ON pm."projectId"=p.id AND pm."userId"=e."ownerId"
-  WHERE n."eventType"='agent.schedule_delayed' AND s.id=n.payload->>'scheduleId'
+  WHERE n."eventType"='agent.schedule_delayed' AND (NOT (n.payload ? 'messageId') OR t.id IS NOT NULL) AND s.id=n.payload->>'scheduleId'
     AND s.enabled AND s."failureCount">0 AND s."retryAt" IS NOT NULL AND NOT e.paused
     AND to_char(s."nextAt" AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')=n.payload->>'occurrence'
     AND e."ownerId"=u.id AND p."workspaceId"=u."workspaceId"

@@ -24,12 +24,17 @@ export type Language = "en" | "uz" | "ru";
 
 // Explicit API operations and slash commands are authoritative. No wording,
 // punctuation, keyword, or UI locale selects a natural-language action.
-export function messageMode(dto: EmployeeMessageDto, origin: string) {
+export function messageMode(
+  dto: EmployeeMessageDto,
+  origin: string,
+  pro = false,
+) {
   const mode =
     origin !== "owner" || dto.reviseRunId
       ? "work"
       : (dto.mode ??
-        (["/status", "/schedules"].includes(dto.text.trim().toLowerCase())
+        (!pro &&
+        ["/status", "/schedules"].includes(dto.text.trim().toLowerCase())
           ? "status"
           : "route"));
   if (

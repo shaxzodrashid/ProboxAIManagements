@@ -355,6 +355,15 @@ export class EmployeeQueue {
           data: { status: confirmed ? "cancelled" : "needs_verification" },
         });
         if (confirmed || !changed.count) return;
+        if (r.pro) {
+          await notifyAgentOwner(
+            tx,
+            r.topic.employee,
+            r.id,
+            "agent.verification",
+          );
+          return;
+        }
         const text = failureText(
           "SESSION_STOP_UNCONFIRMED",
           r.message.language as Language,

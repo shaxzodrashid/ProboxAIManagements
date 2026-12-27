@@ -25,8 +25,17 @@ export async function inboxHead(
     include: { inboxClock: true },
   });
   const catalog = await EmployeeModelCatalog.load(tx);
+  // Expiration changes the readable source set without a database write.
+  const expiry = e
+    ? await tx.employeeMemory.findFirst({
+        where: { employeeId: e.id, expiresAt: { gt: new Date() } },
+        orderBy: { expiresAt: "asc" },
+        select: { expiresAt: true },
+      })
+    : null;
   const epoch = fingerprint([
-    "employee-v2",
+    "employee-v3",
+    expiry?.expiresAt,
     view,
     actor.workspaceId,
     actor.id,

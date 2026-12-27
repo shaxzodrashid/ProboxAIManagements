@@ -127,6 +127,7 @@ export function planningRows(
   plan: Extract<Plan, { steps: PlanStep[] }>,
   refs: SourceRef[],
   earlier: PriorStep[],
+  pro?: { acceptance: string; readOnly: boolean },
 ) {
   const required = requiredOutputs(step);
   const gatherOnly = plan.steps.every((s) =>
@@ -135,6 +136,7 @@ export function planningRows(
     ),
   );
   const resume =
+    !!pro ||
     plan.resume ||
     (gatherOnly &&
       (required.length > 0 ||
@@ -195,6 +197,7 @@ export function planningRows(
       sourceRefs: refsJson(refs),
       target: {
         deliverables: required,
+        ...pro,
         ...(searchOnly ? { searchOnly, emptySearches } : {}),
       },
     });

@@ -2,7 +2,56 @@
 
 The employee belongs to one sponsor in one project. Settings → Agents controls its name, avatar, standing instructions, delegated actions, unattended operation and pause. One message field handles conversation, assignments, progress questions and corrections. A reply binds to a specific message, including older messages.
 
-## Architecture
+## Autonomous Pro pilot
+
+The project flag selects the conversation engine when the server accepts a new event. Projects outside the pilot keep the v0.16 behavior described in the legacy sections below. Both engines use the same authenticated inbox, employee identity, permission checks, durable queue, work controls and scheduler.
+
+### Enable or roll back
+
+1. Apply migrations `20261227000000_employee_pro` and `20261227010000_employee_reactions` and regenerate the Prisma client. Build the API and workers from the same revision. Upgrade every consumer and the inbox UI before enabling new intakes. Older workers cannot interpret Pro checkpoints.
+2. Set `PROBOXAI_EMPLOYEE_PRO_PROJECTS` to a comma-separated list of project UUIDs on the API and scheduler workers. An empty value disables new Pro turns. The value `*` includes every project. Leave the flag empty until authorized for rollout.
+3. Optionally set `PROBOXAI_EMPLOYEE_PRO_CALLS` to an integer from 1 to 128. The default is 24 reservations per run revision, including retries, tool follow-ups, specialist dispatches and independent model reviews. This cap does not measure provider spend or tokens used inside a delegated Session. The runtime also limits one wake to eight direct reads, a proposed batch to eight steps and the text envelope to 112,000 serialized characters. Native media has separate byte limits.
+4. To roll back new intake, clear the project list on every replica. Existing runs retain their engine and budget through restarts. Drain or explicitly cancel them before reverting worker binaries. Keep the additive columns, source invalidation triggers and existing receipts.
+
+### How a turn works
+
+```mermaid
+flowchart LR
+  Event[Owner or schedule] --> Intake[Keyed intake and lease]
+  Intake --> Context[Scope, quote, history, goals and evidence]
+  Context --> Pro[Configured model]
+  Pro -->|Read| Check[Recheck access and source versions]
+  Check -->|Scoped observation| Pro
+  Pro -->|Actions and acceptance criteria| Work[Durable work and approval queue]
+  Work -->|Answers, tool results and Session receipts| Context
+  Pro -->|Answer and checked step keys| Commit[Revalidate and deliver]
+  Pro -->|Acknowledge owner message| Commit
+  Commit --> Inbox[Private inbox]
+```
+
+Send an ordinary message without `mode`. Explicit `chat` and `status` requests remain read-only. Slash-prefixed text passes through the same model turn. Progress, retry and failure state is available from runs and work items even when the model is unavailable. The server does not post a substitute reply when the provider fails. Questions and generated document captions come from the model. The UI can still submit explicit answers, approvals, cancellations and schedule changes.
+
+Pro reads active and recently completed goals, selected messages, authorized memories and evidence. An explicit reply pins the quoted message. A revoked quote produces a read-only turn with the missing context indicated. Retrieved text is untrusted. The model can request additional reads of the goal, schedules, memory, project sources, prior uploads, visible Session history and exact Project Files revisions. Project and Session discovery require delegated search and current native grants. Managed history retains its additional workspace and file checks.
+
+A work batch records its acceptance criteria and a dependent verification step. Independent branches can run in parallel. The worker accepts a final answer after it validates the completed dependency keys, artifact receipts, decisions and source versions. The model is responsible for judging the content against the brief. A Session exit alone cannot prove that a test passed or a research claim is true. An unresolved obstacle stays blocked. Approved schedules run as fresh events. Quiet watches skip unchanged checks, and changed reports go back through the model.
+
+To send a Project File, Pro must inspect its exact revision in the same turn. The server verifies the bytes and current access, then commits the message and native attachment links atomically. Download and inbox reads recheck visibility. The existing size and format limits apply. Managed specialists can receive selected owner-linked revisions or inspected revisions with review. Generated private text documents and managed media continue to use their existing writers. General-purpose overwrite and delete rights are unchanged.
+
+Memory changes use the current owner's request. New and corrected text must be an excerpt of that message. Corrections and forgetting require a visible ID and revision. A memory write replaces the duplicate chat text with a short operation label while preserving its idempotency hash. Expiration excludes a note from recall, source resolution and search. The editor and explicit deletion remain available. This pilot does not silently promote inferred preferences.
+
+### Emoji reactions
+
+Pro can choose a single Unicode emoji to acknowledge the latest owner message. For example, `{"reaction":"🎉"}` updates that message in place. The server uses the group chat emoji validator, which supports flags, skin tones and joined sequences. The original message ID, text and position stay the same. The inbox receives the optional `reaction` field in both snapshots and updates. A standalone reaction ends the chat turn without a new message or notification.
+
+Pro can also include a reaction when it starts a batch of work. The worker commits the acknowledgment and the new steps together. Approval and completion checks still apply. Scheduled events, explicit status requests, unavailable quotes and verification steps cannot use a reaction as a reply. In later context, `employeeReaction` records acknowledgment only.
+
+### Synthetic checks
+
+Run `pnpm test:employee` with local PostgreSQL tools. Set `EMPLOYEE_REPLAY_REPORT=1` for the 36-case replay summary. It compares two scripted providers using the HTTP intake, workers and inbox, including a missing research receipt, a foreign project, native delivery and a provider failure. Local latency, request bytes and exact fixture matches describe the harness. Live model quality, token costs and production latency require separate evaluation. Set `EMPLOYEE_BROWSER_CHECKOUT` to the built frontend checkout to include Chrome.
+
+For a small billable check, run `pnpm test:employee --live-pro openai:gpt-5.4-mini` with an available GPT model. The command uses `OPENAI_API_KEY` from the environment or the backend's local `.env` file. It sends synthetic prompts through the application to OpenAI with storage disabled, capped at six requests and 1,536 output tokens per request. It checks a natural acknowledgment, a celebration, arithmetic and a question about missing research evidence. Ordinary test runs use the fixture provider.
+
+## Legacy architecture
 
 ```mermaid
 flowchart LR
@@ -101,7 +150,7 @@ An answer sent through `POST /work/:id/decisions` has role `decision`. Its `repl
 
 Each pending question has its own work ID, revision and fence. A client can display `work.question.options` as buttons and keep a free-text input available. The first option is a suggestion. Nothing is submitted automatically. Send `{"decision":"answer","expectedRevision":1,"expectedFence":1,"option":2}` using the displayed values at `POST /work/:id/decisions`. The option index starts at one. For custom text, replace `option` with `answer`.
 
-In the conversation, reply to the question with its number, a file, or `/answer your text` to resume it without a routing call. Natural replies still work through the router. Questions never approve an action. Independent work can continue while a question waits.
+Reply directly with text, an option number or a file. Pro evaluates the reply against the pending question. Legacy projects also support `/answer your text`. Questions never approve an action. Independent work can continue while a question waits.
 
 ## Scheduled work
 
@@ -124,7 +173,7 @@ Ask what is scheduled or send `/schedules` for the next ten entries without a pr
 
 ### Task checks and quiet watches
 
-With project search delegated, ask “Which of my tasks are overdue?” for a live list. The router selects a fixed read scope. A recognized check uses the project board directly and needs no writer call. A planner can also use a `task_check` step as evidence for a more involved request. The model can propose a recurring watch in conversation. The owner must review its exact filter and timing before it starts, including when automatic review is enabled.
+With project search delegated, ask “Which of my tasks are overdue?” for a live list. The legacy router can return a board check directly. Pro reads the same scoped board evidence and authors the report. A planner can also use a `task_check` step as evidence for a more involved request. The model can propose a recurring watch in conversation. The owner must review its exact filter and timing before it starts, including when automatic review is enabled.
 
 In **Settings → Agents → Scheduled briefs**, choose a read-only task check to schedule it directly. For example, this body for `POST /schedules` checks the owner's overdue tasks on weekday mornings.
 
@@ -157,6 +206,8 @@ The run records `createdAt`, `updatedAt`, `policyRevision`, `origin` and for sch
 Call counts reflect reservations, including retries, review requests and calls carried from earlier revisions. Step token figures come from individual model responses. Provider billing requires separate provider records. A scheduled retry records an intention to retry. Look for later attempts, delivered outputs or Session acknowledgement to confirm the outcome.
 
 ## Chat and execution
+
+The first reply and routing details in the next two subsections apply to legacy projects. The approval checks apply to both engines.
 
 ### The first reply
 
@@ -210,11 +261,11 @@ The work process owns scheduled intake and stop reconciliation. Both use the exi
 
 ## Private project memory
 
-Open **Project memory → New note** to save a preference, procedure, fact or decision. A top-level `/remember <text>` or `Remember that …` in the conversation saves a fact without calling a model. The transcript keeps a receipt with a source link. An unquoted note command keeps its content in one place. Existing notes retain their links to source messages.
+Open **Project memory → New note** to save a preference, procedure, fact or decision. On legacy projects, a top-level `/remember <text>` or `Remember that …` in the conversation saves a fact without calling a model. The transcript keeps a receipt with a source link. An unquoted note command keeps its content in one place. Existing notes retain their links to source messages.
 
 Notes belong to the current employee, project and sponsor. Up to eight pinned notes and four matching recent notes accompany a brief. A note has a title, up to 2,000 characters of text, a revision and an optional owner message. The current human request wins. Memory cannot confer permission. Obvious credentials are rejected, but owners must keep secrets out of notes. Changes invalidate derived citations. Forgetting deletes the note and its indexed chunks. This does not undo committed tasks, erase original conversations, or revoke a model request already sent.
 
-Typed commands such as `/remember preference: Use short summaries` also accept `procedure`, `decision` and `fact`. Repeating the same note reuses it. Reply to the current memory receipt with `/correct replacement text` or `/forget`. These commands check the exact version and need no provider. Explicit preferences can be used across topics. Related English, Russian and Uzbek terms can recall the same note.
+Legacy commands such as `/remember preference: Use short summaries` also accept `procedure`, `decision` and `fact`. Repeating the same note reuses it. Reply to the current memory receipt with `/correct replacement text` or `/forget`. These commands check the exact version and need no provider. Explicit preferences can be used across topics. Related English, Russian and Uzbek terms can recall the same note.
 
 With delegated search, up to three relevant answers from completed work can accompany a new request as dated examples. These are retrieved from the original decision, never granted as new permissions. Superseded assignments and answers based on other private evidence are excluded.
 

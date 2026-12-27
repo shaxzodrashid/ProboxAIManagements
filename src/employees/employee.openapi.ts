@@ -60,6 +60,12 @@ const messageFields = {
 const message = object(
   {
     ...messageFields,
+    reaction: {
+      type: "string",
+      maxLength: 32,
+      description:
+        "One Unicode emoji chosen by Pro to acknowledge this owner message. A reaction neither approves work nor confirms completion.",
+    },
     workId: {
       ...nullable(id),
       description:

@@ -2125,6 +2125,7 @@ model EmployeePortrait {
 }
 
 model EmployeeMemory {
+  expiresAt       DateTime?       @db.Timestamptz(3)
   id              String          @id
   employeeId      String
   category        String
@@ -2175,6 +2176,7 @@ model EmployeeTopic {
 }
 
 model EmployeeMessage {
+  reaction     String?              @db.VarChar(32)
   language     String               @default("en")
   resultWorkId String?
   resultWork   EmployeeWork?        @relation(fields: [resultWorkId], references: [id], onDelete: SetNull)
@@ -2219,6 +2221,7 @@ model EmployeeAttachment {
 }
 
 model EmployeeRun {
+  pro            Boolean            @default(false)
   events         EmployeeRunEvent[]
   lane           String             @default("work")
   id             String             @id @default(uuid())

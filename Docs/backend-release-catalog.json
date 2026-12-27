@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.17.0",
+      "gitRef": "refs/tags/v0.17.0",
+      "channel": "production",
+      "deployment": "not-deployed"
+    },
+    {
       "version": "0.16.0",
       "gitRef": "refs/tags/v0.16.0",
       "channel": "production",
@@ -415,6 +421,20 @@
     }
   ],
   "features": [
+    {
+      "id": "employee-pro-turns",
+      "title": "Opt-in model-led employee turns with durable work, scoped evidence and expiring memory",
+      "since": "0.17.0",
+      "state": "foundation",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "employee-message-reactions",
+      "title": "Employee emoji acknowledgments on owner messages in inbox snapshots and updates",
+      "since": "0.17.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
     {
       "id": "employee-message-work-links",
       "title": "Link employee messages and explicit answers to the exact readable work step",

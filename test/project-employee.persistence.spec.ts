@@ -33,6 +33,7 @@ import { startInboxGateway, verifyInboxSocket } from "./employee-inbox-socket";
 import { verifyNotifications } from "./notifications";
 import { notificationInbox } from "../src/notifications/notification-inbox";
 import { EmployeesService } from "../src/employees/employees.service";
+import { replayPro } from "./employee-pro-replay";
 import { ProjectsService } from "../src/projects/projects.service";
 import {
   EmployeeModel,
@@ -44,14 +45,23 @@ import type { Interaction } from "../src/sessions/app-server-session";
 import { validatePlan } from "../src/employees/employee-contract";
 import { designTarget } from "../src/employees/employee-design-review";
 import { LibraryStorage } from "../src/library/library-storage";
+import { digest } from "../src/employees/employee-attachments";
+import {
+  attachProFiles,
+  readProFile,
+  searchProFiles,
+} from "../src/employees/employee-pro-files";
+import { ownedEmployee } from "../src/employees/employee-access";
 import { employeeToolConfig, mediaFile } from "../src/employees/employee-tools";
 import { PluginWorker } from "../src/plugins/plugin-worker";
 import { topicContext } from "../src/employees/employee-runs";
 import { indexBatch, nearest, withHash } from "../src/employees/employee-index";
 import { encode, generation } from "../src/employees/employee-encoder";
 import { allowedSources } from "../src/employees/employee-sources";
+import { proSessions } from "../src/employees/employee-pro-sessions";
+import { readProContext } from "../src/employees/employee-pro-context";
 import { Prisma } from "@prisma/client";
-import { searchProject } from "../src/employees/employee-search";
+import { searchProject, searchSources } from "../src/employees/employee-search";
 import { EmployeeQueue } from "../src/employees/employee-queue";
 import { checkTasks } from "../src/employees/employee-task-check";
 import { parseTaskDeadline } from "../src/tasks/task-deadline-value";
@@ -144,6 +154,9 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
   }> = [];
   let release: (() => void) | undefined, entered: (() => void) | undefined;
   let plan: unknown;
+  let proAnswer: (ctx: any) => unknown = () => ({
+    answer: "Pro synthetic reply.",
+  });
   const routed = new Map<string, (context: any) => unknown>();
   const decision = (
     action: string,
@@ -272,13 +285,15 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         });
       }
       const value =
-        ctx.step === "route"
-          ? (routed.get(ctx.message)?.(ctx) ?? decision("assign"))
-          : ctx.step === "review"
-            ? reviewResponse
-            : ctx.step === "plan"
-              ? (plan ?? { answer: "Acknowledged fixture." })
-              : { text: "Verified fixture output for " + ctx.instruction };
+        ctx.step === "pro"
+          ? proAnswer(ctx)
+          : ctx.step === "route"
+            ? (routed.get(ctx.message)?.(ctx) ?? decision("assign"))
+            : ctx.step === "review"
+              ? reviewResponse
+              : ctx.step === "plan"
+                ? (plan ?? { answer: "Acknowledged fixture." })
+                : { text: "Verified fixture output for " + ctx.instruction };
       res.setHeader("Content-Type", "application/json");
       res.end(
         JSON.stringify({
@@ -437,6 +452,487 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
   });
+  describe("opt-in Pro turns", () => {
+    const topics = new Set<string>();
+    const send = async (
+      text: string,
+      options: Record<string, unknown> = {},
+    ) => {
+      const receipt = await brief(text, options);
+      topics.add(receipt.topicId);
+      return receipt;
+    };
+    const run = (id: string) =>
+      db.employeeRun.findUniqueOrThrow({
+        where: { id },
+        include: { work: true },
+      });
+    beforeEach(() => {
+      process.env.PROBOXAI_EMPLOYEE_PRO_PROJECTS = p;
+    });
+    afterEach(async () => {
+      delete process.env.PROBOXAI_EMPLOYEE_PRO_PROJECTS;
+      delete process.env.PROBOXAI_EMPLOYEE_PRO_CALLS;
+      await db.employeeMemory.deleteMany({
+        where: { employee: { projectId: p }, title: { startsWith: "Quasar" } },
+      });
+      await db.employeeTopic.deleteMany({ where: { id: { in: [...topics] } } });
+      topics.clear();
+      proAnswer = () => ({ answer: "Pro synthetic reply." });
+    });
+    it("delivers one model reaction on the original message and preserves it on retries, reloads and later quotes", async () => {
+      const requestId = uuid();
+      const text = "I finished the code review. Thanks!";
+      const message = await send(text, { requestId });
+      const other = await send("Second message", { mode: "chat" });
+      const before = (
+        await api().get(root).query({ view: "conversation" }).expect(200)
+      ).body;
+      proAnswer = (ctx) => ({ reaction: ctx.message === text ? "👩🏽‍💻" : "🇺🇿" });
+      await drain();
+      expect(await send(text, { requestId })).toEqual(message);
+      const delta = (
+        await api()
+          .get(root)
+          .query({ view: "conversation", after: before.cursor })
+          .expect(200)
+      ).body;
+      expect(delta.messages).toEqual([
+        expect.objectContaining({
+          id: message.messageId,
+          role: "owner",
+          text,
+          reaction: "👩🏽‍💻",
+        }),
+        expect.objectContaining({ id: other.messageId, reaction: "🇺🇿" }),
+      ]);
+      expect(delta.runIds).not.toContain(message.runId);
+      expect(await run(message.runId)).toMatchObject({
+        status: "completed",
+        lane: "chat",
+        calls: 1,
+        work: [{ kind: "chat", state: "done", result: null, leaseUntil: null }],
+      });
+      expect((await api().get(root).expect(200)).body.messages).toEqual(
+        delta.messages,
+      );
+      expect(
+        (await api().get(root).set("x-peer", "1").expect(200)).body.messages,
+      ).toEqual([]);
+      const views: any[] = [];
+      proAnswer = (ctx) => {
+        views.push(ctx);
+        return ctx.observations?.length
+          ? { answer: "I acknowledged the review." }
+          : { tool: "message.read", messageId: message.messageId };
+      };
+      await send("What did you acknowledge?", { replyToId: message.messageId });
+      await drain();
+      const acknowledged = expect.objectContaining({
+        id: message.messageId,
+        text,
+        employeeReaction: "👩🏽‍💻",
+      });
+      expect(views[0].topic).toContainEqual(acknowledged);
+      expect(views[0].history).toContainEqual(
+        expect.objectContaining({
+          id: other.messageId,
+          employeeReaction: "🇺🇿",
+        }),
+      );
+      expect(views[1].observations[0].result).toEqual(acknowledged);
+    });
+    it("can acknowledge while starting work, but must still verify results and deliver an answer", async () => {
+      const item = await send("Review the proposal.");
+      proAnswer = (ctx) =>
+        ctx.dependencies.length
+          ? { reaction: "✅" }
+          : {
+              reaction: "👀",
+              acceptance: "A verified review",
+              steps: [fixtureStep("analysis", "review")],
+            };
+      await drain();
+      const pending = await run(item.runId);
+      const verify = pending.work.find((w) => w.kind === "plan")!;
+      expect(verify.result).toBe("MODEL_PLAN_INVALID");
+      expect(pending.status).not.toBe("completed");
+      expect((await api().get(root).expect(200)).body.messages).toEqual([
+        expect.objectContaining({ id: item.messageId, reaction: "👀" }),
+      ]);
+      proAnswer = () => ({
+        answer: "Here is the review.",
+        verifiedKeys: ["review"],
+      });
+      await db.employeeWork.update({
+        where: { id: verify.id },
+        data: { dueAt: new Date(0) },
+      });
+      await drain();
+      expect((await run(item.runId)).status).toBe("completed");
+      expect((await api().get(root).expect(200)).body.messages).toEqual([
+        expect.objectContaining({ id: item.messageId, reaction: "👀" }),
+        expect.objectContaining({
+          replyToId: item.messageId,
+          text: "Here is the review.",
+        }),
+      ]);
+    });
+    it.each(["status", "work"])(
+      "cannot replace explicit %s with a standalone reaction",
+      async (mode) => {
+        const item = await send("Report on the project", { mode });
+        proAnswer = () => ({ reaction: "🫡" });
+        await drain();
+        expect((await run(item.runId)).work[0]?.result).toBe(
+          "MODEL_PLAN_INVALID",
+        );
+        expect(
+          (await api().get(root).expect(200)).body.messages[0]?.reaction,
+        ).toBeUndefined();
+      },
+    );
+    it("keeps an accepted engine across rollback, waits on a question, resumes both branches and verifies the actual results", async () => {
+      const outcome =
+        "Review both alternatives and confirm the owner's deadline";
+      const original = await send(
+        "Compare two options, then apply my deadline.",
+      );
+      proAnswer = () => ({
+        acceptance: outcome,
+        steps: [
+          fixtureStep("analysis", "first", [], "Review the first option"),
+          fixtureStep("analysis", "second", [], "Review the second option"),
+          fixtureStep("question", "date", [], "Which deadline should I use?"),
+        ],
+      });
+      delete process.env.PROBOXAI_EMPLOYEE_PRO_PROJECTS;
+      await drain();
+      const waiting = await run(original.runId);
+      expect(waiting).toMatchObject({
+        pro: true,
+        status: "waiting",
+        lane: "work",
+      });
+      expect(
+        waiting.work.filter((w) => w.kind === "analysis" && w.state === "done"),
+      ).toHaveLength(2);
+      const question = await db.employeeMessage.findFirstOrThrow({
+        where: { replyToId: original.messageId, role: "employee" },
+      });
+      expect(question.text).toBe("Which deadline should I use?");
+      expect(
+        await db.employeeMessage.count({
+          where: { replyToId: original.messageId },
+        }),
+      ).toBe(1);
+      process.env.PROBOXAI_EMPLOYEE_PRO_PROJECTS = p;
+      const answer = await send("Friday", { replyToId: question.id });
+      const seen: any[] = [];
+      proAnswer = (ctx) => {
+        seen.push(ctx);
+        return ctx.message === "Friday"
+          ? {
+              answer: "I’ll use Friday.",
+              goal: {
+                action: "answer",
+                runId: original.runId,
+                revision: 1,
+                stepKey: "date",
+              },
+            }
+          : {
+              answer: "Both options fit Friday.",
+              verifiedKeys: ["first", "second", "date"],
+            };
+      };
+      await drain();
+      expect(seen[0]).toMatchObject({
+        event: { id: answer.messageId, replyToId: question.id },
+        topic: expect.arrayContaining([
+          expect.objectContaining({ id: question.id, text: question.text }),
+        ]),
+      });
+      expect(seen[1]).toMatchObject({
+        acceptance: outcome,
+        dependencies: expect.arrayContaining([
+          expect.objectContaining({ key: "date", result: "Friday" }),
+          expect.objectContaining({
+            key: "second",
+            result: "Verified fixture output for Review the second option",
+          }),
+        ]),
+      });
+      expect((await run(original.runId)).status).toBe("completed");
+      const inbox = (await api().get(root).expect(200)).body;
+      expect(
+        inbox.messages
+          .filter((m: any) => m.role === "employee")
+          .map((m: any) => m.text),
+      ).toEqual([
+        question.text,
+        "I’ll use Friday.",
+        "Both options fit Friday.",
+      ]);
+    });
+    it("won't close a goal for an unchecked result, or spend past the persisted budget", async () => {
+      process.env.PROBOXAI_EMPLOYEE_PRO_CALLS = "3";
+      proAnswer = (ctx) =>
+        ctx.dependencies.length
+          ? { answer: "Unchecked result." }
+          : {
+              acceptance: "A supported recommendation",
+              steps: [fixtureStep("analysis", "check")],
+            };
+      const job = await send("Make a recommendation.");
+      await drain();
+      let pending = await run(job.runId);
+      const check = pending.work.find((w) => w.kind === "plan")!;
+      expect(check.result).toBe("MODEL_PLAN_INVALID");
+      await db.employeeWork.update({
+        where: { id: check.id },
+        data: { dueAt: new Date(0) },
+      });
+      await drain();
+      pending = await run(job.runId);
+      expect(pending).toMatchObject({ status: "blocked", calls: 3, limit: 3 });
+      expect(pending.work.find((w) => w.kind === "plan")?.result).toBe(
+        "CALL_BUDGET_EXHAUSTED",
+      );
+      expect(
+        await db.employeeMessage.count({
+          where: { role: "employee", replyToId: job.messageId },
+        }),
+      ).toBe(0);
+    });
+    it("does not admit a write through read-only turns or grant memory authority to a schedule", async () => {
+      proAnswer = () => ({
+        answer: "Saved.",
+        memory: { action: "remember", text: "Quasar read", category: "fact" },
+      });
+      const job = await send("Quasar read", { mode: "chat" });
+      await drain();
+      expect((await run(job.runId)).work[0]?.result).toBe("MODEL_PLAN_INVALID");
+      const schedule = await db.employeeSchedule.create({
+        data: {
+          id: uuid(),
+          employeeId: (
+            await db.projectEmployee.findFirstOrThrow({
+              where: { projectId: p, ownerId: owner },
+            })
+          ).id,
+          brief: "Quasar read",
+          timezone: "UTC",
+          nextAt: new Date(Date.now() - 1000),
+          inputHash: "test",
+        },
+      });
+      try {
+        await worker.tick();
+        const scheduled = await db.employeeRun.findFirstOrThrow({
+          where: { message: { requestKey: { contains: schedule.id } } },
+          include: { work: true },
+        });
+        topics.add(scheduled.topicId);
+        expect(scheduled.work[0]?.result).toBe("MODEL_PLAN_INVALID");
+        expect(
+          await db.employeeMemory.count({ where: { text: "Quasar read" } }),
+        ).toBe(0);
+      } finally {
+        await db.employeeSchedule.delete({ where: { id: schedule.id } });
+      }
+    });
+    it("uses Pro for a scheduled report and skips an unchanged watch", async () => {
+      const employee = await db.projectEmployee.findFirstOrThrow({
+        where: { projectId: p, ownerId: owner },
+      });
+      const watch = await db.employeeSchedule.create({
+        data: {
+          id: uuid(),
+          employeeId: employee.id,
+          brief: "Watch the board",
+          timezone: "UTC",
+          watch: "open",
+          nextAt: new Date(Date.now() - 1000),
+          intervalMinutes: 60,
+          inputHash: "test",
+        },
+      });
+      try {
+        proAnswer = (ctx) => ({
+          answer: "My board report.",
+          verifiedKeys: ctx.dependencies.map((d: any) => d.key),
+        });
+        await worker.tick();
+        await drain();
+        const where = { message: { requestKey: { contains: watch.id } } };
+        const job = await db.employeeRun.findFirstOrThrow({ where });
+        topics.add(job.topicId);
+        expect(job).toMatchObject({ pro: true, status: "completed" });
+        const inbox = (await api().get(root).expect(200)).body;
+        expect(
+          inbox.messages
+            .filter((m: any) => m.replyToId === job.messageId)
+            .map((m: any) => m.text),
+        ).toEqual(["My board report."]);
+        await db.employeeSchedule.update({
+          where: { id: watch.id },
+          data: { nextAt: new Date(Date.now() - 1000) },
+        });
+        await worker.tick();
+        expect(await db.employeeRun.count({ where })).toBe(1);
+      } finally {
+        await db.employeeSchedule.delete({ where: { id: watch.id } });
+      }
+    });
+    it("treats a revoked quote as unavailable without repeating the old fact or issuing a write", async () => {
+      proAnswer = () => ({
+        answer: "Saved Quasar violet.",
+        memory: {
+          action: "remember",
+          category: "preference",
+          text: "Quasar violet",
+        },
+      });
+      const first = await send("Remember Quasar violet.");
+      await drain();
+      const quote = await db.employeeMessage.findFirstOrThrow({
+        where: { replyToId: first.messageId, role: "employee" },
+      });
+      const memory = await db.employeeMemory.findFirstOrThrow({
+        where: { text: "Quasar violet" },
+      });
+      await api()
+        .delete(root + "/memories/" + memory.id)
+        .query({ expectedRevision: 1 })
+        .expect(200);
+      const seen: any[] = [];
+      proAnswer = (ctx) => {
+        seen.push(ctx);
+        return { answer: "The earlier note is unavailable." };
+      };
+      await send("Can you confirm this?", { replyToId: quote.id });
+      await drain();
+      expect(seen).toMatchObject([
+        {
+          readOnly: true,
+          event: { replyToId: quote.id, unavailableQuote: true },
+        },
+      ]);
+      expect(JSON.stringify(seen)).not.toContain("Quasar violet");
+    });
+    it("reads the exact poster goal and distinguishes a design analysis from a research receipt", async () => {
+      const job = await send("Explore layout ideas for my phone poster.");
+      proAnswer = (ctx) =>
+        ctx.dependencies.length
+          ? { answer: "I compared the layouts.", verifiedKeys: ["layout"] }
+          : {
+              acceptance: "Compare layouts",
+              steps: [
+                fixtureStep("analysis", "layout", [], "Compare two layouts"),
+              ],
+            };
+      await drain();
+      const seen: any[] = [];
+      proAnswer = (ctx) => {
+        seen.push(ctx);
+        return ctx.observations.length
+          ? {
+              answer:
+                "I have a layout comparison, but no verified phone specifications.",
+            }
+          : { tool: "goal.inspect", runId: job.runId };
+      };
+      const ask = await send("Did you research the phones?", {
+        replyToId: job.messageId,
+      });
+      await drain();
+      expect(seen).toHaveLength(2);
+      expect(seen[1]).toMatchObject({
+        message: "Did you research the phones?",
+        observations: [
+          {
+            tool: "goal.inspect",
+            result: {
+              runId: job.runId,
+              steps: [{ kind: "analysis", key: "layout", sources: [] }],
+            },
+          },
+        ],
+      });
+      const reply = await db.employeeMessage.findFirstOrThrow({
+        where: { replyToId: ask.messageId, role: "employee" },
+      });
+      expect(reply.text).toContain("no verified phone specifications");
+    });
+    it("invalidates remembered text on correction, expiry and forgetting including historical recall", async () => {
+      const change = async (text: string, memory: object) => {
+        proAnswer = () => ({ answer: "Updated the project note.", memory });
+        const item = await send(text);
+        await drain();
+        expect((await run(item.runId)).status).toBe("completed");
+      };
+      await change("Please remember Quasar blue", {
+        action: "remember",
+        category: "preference",
+        text: "Quasar blue",
+      });
+      const { id } = await db.employeeMemory.findFirstOrThrow({
+        where: { text: "Quasar blue" },
+      });
+      await change("Replace that preference with Quasar red", {
+        action: "correct",
+        category: "preference",
+        text: "Quasar red",
+        id,
+        revision: 1,
+      });
+      const cursor = (await api().get(root).expect(200)).body.cursor;
+      await change("Please forget my Quasar preference", {
+        action: "forget",
+        id,
+        revision: 2,
+      });
+      expect(await db.employeeMemory.findUnique({ where: { id } })).toBeNull();
+      await change("Remember Quasar green for one hour", {
+        action: "remember",
+        category: "preference",
+        text: "Quasar green",
+        expiresAt: new Date(Date.now() + 3600000).toISOString(),
+      });
+      const timed = (await api().get(root).expect(200)).body.cursor;
+      await db.employeeMemory.updateMany({
+        where: { text: "Quasar green" },
+        data: { expiresAt: new Date(0) },
+      });
+      const refreshed = (
+        await api().get(root).query({ after: timed }).expect(200)
+      ).body;
+      expect(refreshed.cursor).not.toBe(cursor);
+      expect(
+        refreshed.messages.filter(
+          (m: any) =>
+            m.role === "employee" && m.text === "Updated the project note.",
+        ),
+      ).toHaveLength(1);
+      const seen: any[] = [];
+      proAnswer = (ctx) => {
+        seen.push(ctx);
+        return ctx.observations.length
+          ? { answer: "No active notes." }
+          : { tool: "project.search", q: "Quasar" };
+      };
+      await send("What do you remember about Quasar?");
+      await drain();
+      expect(seen).toHaveLength(2);
+      expect(JSON.stringify(seen)).not.toMatch(/Quasar (blue|green|red)/);
+    });
+  });
+  it(
+    "replays 36 frozen Pro turns against the baseline",
+    () => replayPro(db, app, worker, owner, workspaceId, p),
+    60000,
+  );
   it("publishes the keyed intake and inbox contracts in OpenAPI", () => {
     const spec = SwaggerModule.createDocument(
       app,
@@ -2537,7 +3033,7 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       workId: q.id,
       text: expect.stringContaining("Who will read it?"),
     });
-    await brief("Explain the attached report", {
+    const followUp = await brief("Explain the attached report", {
       mode: "chat",
       replyToId: receipt.id,
     });
@@ -2549,7 +3045,53 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           f.passages[0].text.includes("Report verified totals"),
       ),
     ).toBe(true);
+    // Pro can find earlier owner files without sending their text or
+    // private bytes until the model selects one exact upload.
+    const { employee, grants: access } = await ownedEmployee(
+      db,
+      { id: owner, workspaceId },
+      p,
+    );
+    const current = await db.employeeWork.findFirstOrThrow({
+      where: { runId: followUp.runId },
+      include: { run: { include: { message: true } } },
+    });
+    const handles = await readProContext(db, employee, access, current, {
+      tool: "attachment.search",
+      messageId: accepted.messageId,
+    });
+    expect(handles.result).toMatchObject({
+      uploads: [{ name: "orders.csv" }, { name: "notes.txt" }],
+    });
+    expect(JSON.stringify(handles)).not.toContain("13.80");
+    expect(handles.refs.map((r) => r.type)).toEqual([
+      "upload_handle",
+      "upload_handle",
+    ]);
+    const selected = async (attachmentId: string) =>
+      readProContext(db, employee, access, current, {
+        tool: "attachment.inspect",
+        attachmentId,
+      });
+    expect((await selected(files[0].id)).result).toMatchObject({ text: data });
+    expect(JSON.stringify(await selected(files[1].id))).not.toContain(
+      "hidden123",
+    );
+    expect((await selected(output.id)).result).toEqual({ unavailable: true });
+    const prior = await readProContext(db, employee, access, current, {
+      tool: "goal.inspect",
+      runId: accepted.runId,
+    });
+    expect(prior.refs.some((r) => r.type === "attachment")).toBe(false);
+    expect(prior.refs.some((r) => r.type === "upload_handle")).toBe(true);
+    expect(
+      await searchSources(db, employee, access, { q: "" }, handles.refs),
+    ).toHaveLength(2);
     await api().delete(files[0].href).expect(200);
+    expect((await selected(files[0].id)).result).toEqual({ unavailable: true });
+    expect(
+      await searchSources(db, employee, access, { q: "" }, handles.refs),
+    ).toHaveLength(1);
     await api().get(files[0].href).expect(404);
     await api().get(output.href).expect(404);
     expect((await getRun()).status).toBe("stale");
@@ -4403,6 +4945,191 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       });
     }
   });
+  it("pins Pro file delivery to inspected bytes and rechecks access at read, commit and inbox display", async () => {
+    const role = await db.role.findFirstOrThrow({
+      where: { workspaceId, key: "employee-test" },
+    });
+    const key = "projects.files.read";
+    const grant = { roleId: role.id, permissionKey: key };
+    await db.permission.upsert({
+      where: { key },
+      create: { key, name: key, category: "Fixture", description: "Synthetic" },
+      update: {},
+    });
+    const added = await db.rolePermission.createMany({
+      data: [grant],
+      skipDuplicates: true,
+    });
+    const actor = { id: owner, workspaceId };
+    const { employee: e, grants: access } = await ownedEmployee(db, actor, p);
+    const { departmentId } = await db.project.findUniqueOrThrow({
+      where: { id: p },
+    });
+    const other = await db.project.create({
+      data: {
+        workspaceId,
+        departmentId,
+        creatorId: owner,
+        name: "Other project",
+        directoryName: uuid(),
+      },
+    });
+    const name = "pro-catalog.csv";
+    const roots = await db.libraryEntry.createMany({
+      data: [p, other.id].map((projectId) => ({
+        id: projectId,
+        projectId,
+        kind: "root",
+        name: "Library",
+        nameKey: "library",
+        ownerId: owner,
+      })),
+      skipDuplicates: true,
+    });
+    const entry = async (projectId: string) =>
+      db.libraryEntry.create({
+        data: {
+          projectId,
+          name,
+          nameKey: name,
+          kind: "file",
+          ownerId: owner,
+          parentId: projectId,
+          ancestors: [projectId],
+        },
+      });
+    const local = await entry(p);
+    const foreign = await entry(other.id);
+    const bytes = Buffer.from("sku,quantity\nSKU-ABC,45");
+    const revision = (file: typeof local, content: Buffer, createdAt: Date) =>
+      db.libraryRevision.create({
+        data: {
+          id: uuid(),
+          projectId: file.projectId,
+          entryId: file.id,
+          requestedName: file.name,
+          authorId: owner,
+          sha256: digest(content),
+          size: content.length,
+          objectKey: "fixture/" + uuid(),
+          createdAt,
+        },
+      });
+    const old = await revision(local, bytes, new Date(1));
+    const latest = await revision(
+      local,
+      Buffer.from("New contents"),
+      new Date(2),
+    );
+    const denied = await revision(foreign, bytes, new Date(3));
+    const storage = { verified: jest.fn(async () => bytes) };
+    const topic = await db.employeeTopic.create({
+      data: { employeeId: e.id, title: "File delivery" },
+    });
+    const message = await db.employeeMessage.create({
+      data: {
+        topicId: topic.id,
+        role: "employee",
+        authorName: e.name,
+        text: "Synthetic reply",
+        requestKey: uuid(),
+      },
+    });
+    const read = (revisionId: string) =>
+      readProFile(db, e, storage, { revisionId });
+    const search = () => searchProFiles(db, e, access, { q: "PRO-catalog" });
+    try {
+      const hits = await search();
+      expect(hits.result.files).toMatchObject([
+        { revisionId: latest.id, latest: true },
+      ]);
+      expect(JSON.stringify(hits)).not.toContain("fixture/");
+      expect(
+        (await searchProFiles(db, e, access, { entryId: local.id })).result
+          .files,
+      ).toMatchObject([
+        { revisionId: latest.id, latest: true },
+        { revisionId: old.id, latest: false },
+      ]);
+      expect(
+        await searchSources(db, e, access, { q: "" }, hits.refs),
+      ).toHaveLength(hits.refs.length);
+      await expect(read(denied.id)).rejects.toThrow();
+      expect(storage.verified).not.toHaveBeenCalled();
+      await expect(read(latest.id)).rejects.toThrow("SOURCE_CHANGED");
+      const { prepared, result, refs } = await read(old.id);
+      expect(result).toMatchObject({
+        text: bytes.toString(),
+        file: { revisionId: old.id, mime: "text/csv" },
+      });
+      const find = (offset: number) =>
+        readProFile(db, e, storage, { revisionId: old.id, q: "ABC", offset });
+      const index = bytes.indexOf("ABC");
+      expect((await find(0)).result.matchOffset).toBe(index);
+      expect((await find(index + 1)).result).toMatchObject({
+        text: "",
+        matchOffset: null,
+        nextOffset: null,
+      });
+      const deliver = () =>
+        db.$transaction(async (tx) => {
+          const current = await ownedEmployee(tx, actor, p, true);
+          return attachProFiles(
+            tx,
+            current.employee,
+            current.grants,
+            message.id,
+            [prepared],
+          );
+        });
+      await db.rolePermission.deleteMany({ where: grant });
+      await expect(deliver()).rejects.toThrow();
+      await db.rolePermission.create({ data: grant });
+      const [receipt] = await deliver();
+      expect(receipt).toMatchObject({
+        type: "attachment",
+        version: old.sha256,
+      });
+      const attachments = async () =>
+        (
+          await api()
+            .get(root + "/messages/" + message.id)
+            .expect(200)
+        ).body.messages.find((m: any) => m.id === message.id).attachments;
+      expect(await attachments()).toMatchObject([
+        {
+          id: receipt!.id,
+          libraryRevisionId: old.id,
+          sha256: old.sha256,
+          href: "/projects/" + p + "/library/revisions/" + old.id + "/download",
+        },
+      ]);
+      storage.verified.mockImplementationOnce(async () => {
+        await db.libraryEntry.update({
+          where: { id: local.id },
+          data: { archived: true },
+        });
+        return bytes;
+      });
+      await expect(read(old.id)).rejects.toThrow();
+      expect((await search()).result.files).toEqual([]);
+      expect(await searchSources(db, e, access, { q: "" }, refs)).toEqual([]);
+      expect(await attachments()).toEqual([]);
+    } finally {
+      await db.employeeTopic.delete({ where: { id: topic.id } });
+      await db.libraryEntry.deleteMany({
+        where: { id: { in: [local.id, foreign.id] } },
+      });
+      if (roots.count === 2) await db.libraryEntry.delete({ where: { id: p } });
+      await db.project.delete({ where: { id: other.id } });
+      if (added.count) await db.rolePermission.deleteMany({ where: grant });
+      else
+        await db.rolePermission.createMany({
+          data: [grant],
+          skipDuplicates: true,
+        });
+    }
+  });
   it("attaches an existing library revision without copying its original and revokes derived evidence when access changes", async () => {
     const role = await db.role.findFirstOrThrow({
       where: { workspaceId, key: "employee-test" },
@@ -4628,6 +5355,8 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
         data: {
           sessionId: session.id,
           prompt: "Refund policy handbook",
+          encryptedPrompt: "private ciphertext",
+          attachmentPaths: ["/private/secret-path/report.csv"],
           status: "COMPLETED",
         },
       });
@@ -4668,12 +5397,189 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           }),
         ]),
       );
+      const { employee, grants: access } = await ownedEmployee(
+        db,
+        { id: owner, workspaceId },
+        p,
+      );
+      const find = { tool: "session.search", query: "refund policy handbook" };
+      const inspect = { tool: "session.inspect", sessionId: session.id };
+      expect(
+        (await proSessions(db, employee, access, find)).result,
+      ).toMatchObject({
+        sessions: [
+          expect.objectContaining({
+            sessionId: session.id,
+            taskId: task.id,
+            workId: null,
+          }),
+        ],
+      });
+      const event = await db.sessionEvent.create({
+        data: {
+          sessionId: session.id,
+          turnId: turn.id,
+          sequence: 3,
+          type: "item.completed",
+          projectionVersion: 4,
+          rawPayload: {
+            item: { type: "web_search", status: "completed" },
+            toolDetails: {
+              label: "refund periods",
+              output: "source A. Bearer private-token",
+            },
+          },
+          payloadHash: "c".repeat(64),
+        },
+      });
+      const read = await proSessions(db, employee, access, inspect);
+      expect(read.result).toMatchObject({
+        timeline: expect.arrayContaining([
+          expect.objectContaining({
+            details: expect.objectContaining({
+              text: "Refund policy handbook",
+              attachmentNames: ["report.csv"],
+            }),
+          }),
+          expect.objectContaining({
+            details: expect.objectContaining({
+              text: "Approved refund receipt",
+            }),
+          }),
+          expect.objectContaining({
+            id: event.id,
+            details: expect.objectContaining({
+              tool: "web_search",
+              label: "refund periods",
+              output: "source A. Bearer [REDACTED]",
+            }),
+          }),
+        ]),
+      });
+      expect(JSON.stringify(read)).not.toContain("private");
+      const resolve = () =>
+        searchSources(db, employee, access, { q: "" }, read.refs);
+      expect(await resolve()).toMatchObject([
+        {
+          type: "session_history",
+          id: session.id,
+          href: "/projects/" + p + "/sessions?sessionId=" + session.id,
+        },
+      ]);
+      await expect(
+        proSessions(db, employee, new Set(), inspect),
+      ).rejects.toThrow();
+      await expect(
+        proSessions(db, { ...employee, capabilities: [] }, access, inspect),
+      ).rejects.toThrow();
+      await expect(
+        proSessions(db, { ...employee, projectId: uuid() }, access, inspect),
+      ).rejects.toThrow();
+      await db.sessionEvent.create({
+        data: {
+          sessionId: session.id,
+          turnId: turn.id,
+          sequence: 4,
+          type: "item.completed",
+          projectionVersion: 4,
+          rawPayload: {
+            snapshot: true,
+            item: {
+              type: "agent_message",
+              text: "x".repeat(7800) + "end of long reply",
+            },
+          },
+          payloadHash: "d".repeat(64),
+        },
+      });
+      // A Session event must invalidate cached inbox views even when this
+      // employee only read the Session and did not launch it.
+      const observer = await db.employeeTopic.create({
+        data: { employeeId: employee.id, title: "Session reader" },
+      });
+      try {
+        const message = await db.employeeMessage.create({
+          data: {
+            topicId: observer.id,
+            role: "owner",
+            authorName: "Fixture",
+            text: "Read this Session.",
+            requestKey: uuid(),
+          },
+        });
+        await db.employeeRun.create({
+          data: {
+            topicId: observer.id,
+            messageId: message.id,
+            initiativeId: uuid(),
+            revision: 1,
+            policyRevision: employee.revision,
+            status: "completed",
+            limit: 4,
+            pro: true,
+            work: {
+              create: {
+                key: "summary",
+                kind: "analysis",
+                title: "Session history",
+                instruction: "Summarize",
+                state: "done",
+                sourceRefs: read.refs.map(({ type, id, version }) => ({
+                  type,
+                  id,
+                  version,
+                })),
+              },
+            },
+          },
+        });
+        const clock = async () =>
+          (
+            await db.employeeInboxClock.findUniqueOrThrow({
+              where: { employeeId: employee.id },
+            })
+          ).conversationRevision;
+        const before = await clock();
+        await db.proboxAiSession.update({
+          where: { id: session.id },
+          data: { lastSequence: 4 },
+        });
+        expect(await clock()).toBeGreaterThan(before);
+      } finally {
+        await db.employeeTopic.delete({ where: { id: observer.id } });
+      }
+      expect(await resolve()).toEqual([]);
+      const first = await proSessions(db, employee, access, inspect);
+      const cursor = (first.result as { nextCursor: string }).nextCursor;
+      expect(cursor).toEqual(expect.any(String));
+      expect(JSON.stringify(first.result)).not.toContain("end of long reply");
+      const second = await proSessions(db, employee, access, {
+        ...inspect,
+        cursor,
+      });
+      expect(JSON.stringify(second.result)).toContain("end of long reply");
+      await expect(
+        proSessions(db, employee, access, {
+          ...inspect,
+          eventId: event.id,
+          cursor,
+        }),
+      ).rejects.toThrow();
       expect(await search(uuid())).toEqual([]);
       await db.task.update({
         where: { id: task.id },
         data: { managerId: peer },
       });
       expect(await search(session.id)).toEqual([]);
+      await expect(
+        proSessions(db, employee, access, inspect),
+      ).rejects.toThrow();
+      expect(
+        (await proSessions(db, employee, access, find)).result,
+      ).toMatchObject({ sessions: [] });
+      expect(
+        await searchSources(db, employee, access, { q: "" }, first.refs),
+      ).toEqual([]);
     } finally {
       await db.task.update({
         where: { id: task.id },
@@ -5490,6 +6396,42 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           where: { sessionId: review.artifactId },
         }),
       ).toBe(1);
+      const { employee, grants: access } = await ownedEmployee(
+        db,
+        { id: owner, workspaceId },
+        p,
+      );
+      const output = await db.libraryRevision.findFirstOrThrow({
+        where: { sessionId: review.artifactId },
+      });
+      const request = {
+        tool: "session.read_artifacts",
+        sessionId: review.artifactId,
+      };
+      const receipt = await proSessions(db, employee, access, request);
+      expect(receipt.result).toMatchObject({
+        files: [
+          {
+            relation: "output",
+            revisionId: output.id,
+            sha256: output.sha256,
+            size: output.size,
+            name,
+          },
+        ],
+      });
+      expect(JSON.stringify(receipt)).not.toContain(output.objectKey);
+      expect(
+        await searchSources(db, employee, access, { q: "" }, receipt.refs),
+      ).toMatchObject([
+        { type: "session_history", id: review.artifactId },
+        { type: "revision", id: output.id, version: output.sha256 },
+      ]);
+      const revoked = new Set(access);
+      revoked.delete("projects.files.write");
+      await expect(
+        proSessions(db, employee, revoked, request),
+      ).rejects.toThrow();
       const setAutonomous = async (autonomous: boolean, autoReview = false) => {
         const { employee } = (await api().get(root).expect(200)).body;
         await api()
@@ -6248,6 +7190,14 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
       expect(child.exitCode).toBeNull();
     });
   }, 40000);
+  (process.env.EMPLOYEE_LIVE_PRO ? it : it.skip)(
+    "live Pro acknowledgements and questions with a six-request ceiling",
+    async () => {
+      const { verifyLivePro } = await import("./employee-pro-live");
+      await verifyLivePro(app, db, worker, p, process.env.EMPLOYEE_LIVE_PRO!);
+    },
+    240000,
+  );
   (process.env.EMPLOYEE_LIVE_MODEL ? it : it.skip)(
     "live synthetic employee follow-ups with an eight-request ceiling",
     async () => {
@@ -6601,11 +7551,17 @@ integration("project employee HTTP, PostgreSQL and model gateway", () => {
           )
             return new Response(null, { status: 400 });
           const { input, text } = JSON.parse(String(init.body));
+          const prompt = Array.isArray(input)
+            ? input[0]?.content?.[0]?.text
+            : input;
           const json = text?.format?.type === "json_object";
           const prefix = "Respond with a JSON object.\n";
-          if (json && !input.startsWith(prefix))
+          if (
+            typeof prompt !== "string" ||
+            (json && !prompt.startsWith(prefix))
+          )
             return new Response(null, { status: 400 });
-          const ctx = JSON.parse(json ? input.slice(prefix.length) : input);
+          const ctx = JSON.parse(json ? prompt.slice(prefix.length) : prompt);
           captures.push(ctx);
           const hello = "Hello 👋",
             recent = "What have you been doing lately ?",

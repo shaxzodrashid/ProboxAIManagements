@@ -39,12 +39,57 @@ export function priorAnswers(employeeId: string, ownerId: string) {
 }
 
 export function liveRevisions(projectId: string) {
-  return Prisma.sql`SELECT r.id,r."requestedName",r."objectKey",r.sha256,r.size FROM "LibraryRevision" r
+  return Prisma.sql`SELECT r.id,r."requestedName",r."objectKey",r.sha256,r.size,r."createdAt",r."entryId",r."sessionId",r."jobId" FROM "LibraryRevision" r
     JOIN "LibraryEntry" f ON f.id=r."entryId" AND f."projectId"=r."projectId"
     JOIN "Project" p ON p.id=r."projectId" AND p.status='READY' AND p."archivedAt" IS NULL
     WHERE r."projectId"=${projectId} AND f.kind='file' AND NOT f.archived AND f."trashDepth"=0 AND f."trashedAt" IS NULL
       AND NOT EXISTS (SELECT 1 FROM "LibraryEntry" a WHERE a."projectId"=r."projectId" AND
         (a.id=ANY(f.ancestors) OR a.id=r."jobId") AND (a.archived OR a."trashDepth">0 OR a."trashedAt" IS NOT NULL))`;
+}
+
+// The Session list, transcript reads and evidence hydration must all use
+// the same live scope. A previous employee delegation is not required for
+// a sponsor's own Sessions. Managed history also needs library execution
+// rights and the original creator, as on the native Sessions page.
+function sessionHistory(
+  e: Pick<ProjectEmployee, "ownerId" | "workspaceId" | "projectId"> & {
+    id?: string;
+  },
+  grants: Set<string>,
+) {
+  const managed =
+    grants.has("projects.files.read") && grants.has("projects.files.write")
+      ? Prisma.sql`OR (s."creatorId"=${e.ownerId} AND s."selectedProjectId"=${e.projectId} AND EXISTS (
+        SELECT 1 FROM "LibraryBinding" b
+        JOIN "LibraryEntry" j ON j.id=b."jobId" AND j."projectId"=b."projectId"
+        JOIN "Department" d ON d.id=p."departmentId" AND d."workspaceId"=p."workspaceId"
+        WHERE b."sessionId"=s.id AND b."projectId"=p.id AND d.status='ACTIVE'
+          AND j.kind='job' AND NOT j.archived AND j."trashDepth"=0 AND j."trashedAt" IS NULL
+          AND NOT EXISTS (SELECT 1 FROM "LibraryEntry" a WHERE a."projectId"=p.id AND a.id=ANY(j.ancestors)
+            AND (a.archived OR a."trashDepth">0 OR a."trashedAt" IS NOT NULL))
+          AND NOT EXISTS (SELECT 1 FROM "LibraryInput" i WHERE i."sessionId"=s.id
+            AND NOT EXISTS (SELECT 1 FROM (${liveRevisions(e.projectId)}) r WHERE r.id=i."revisionId"))
+      ))`
+      : Prisma.empty;
+  return Prisma.sql`
+    SELECT 'session_history'::text AS type,s.id,t.title,s.status::text AS body,
+      s."createdAt" AT TIME ZONE 'UTC' AS at,
+      jsonb_build_array(s."lastSequence",s."stopConfirmation",s."employeeWorkId",s."managedWorkspaceId")::text AS revision,
+      t.id AS parent,NULL::text AS role
+    FROM "ProboxAiSession" s JOIN "Task" t ON t.id=s."taskId"
+    JOIN "TaskBoardEntry" a ON a."taskId"=t.id JOIN "TaskBoard" board ON board.id=a."boardId"
+    JOIN "Project" p ON p.id=board."projectId"
+    JOIN "ProjectMember" m ON m."projectId"=p.id AND m."userId"=${e.ownerId}
+    JOIN "TaskHumanState" h ON h."taskId"=t.id
+    WHERE p.id=${e.projectId} AND p."workspaceId"=${e.workspaceId} AND p.status='READY' AND p."archivedAt" IS NULL
+      AND s."workspaceId"=p."workspaceId" AND t."workspaceId"=p."workspaceId" AND t."managerId"=${e.ownerId}
+      AND (s."selectedProjectId" IS NULL OR s."selectedProjectId"=p.id)
+      AND (s."employeeWorkId" IS NULL OR EXISTS (
+        SELECT 1 FROM "EmployeeWork" w JOIN "EmployeeRun" r ON r.id=w."runId"
+        JOIN "EmployeeTopic" topic ON topic.id=r."topicId"
+        WHERE w.id=s."employeeWorkId" AND topic."employeeId"=${e.id ?? null}))
+      AND h."archivedAt" IS NULL AND h."deletedAt" IS NULL
+      AND (s."managedWorkspaceId" IS NULL ${managed})`;
 }
 
 // All three routes (lexical, indexing and dense) use these live source joins.
@@ -65,13 +110,22 @@ export async function allowedSources(
     queries.push(priorAnswers(e.id, e.ownerId));
   // Private message files are resolved by their exact references only.
   // Do not index file contents or include them in unrelated project searches.
-  if (e.id && types?.has("attachment"))
+  // A historical upload handle tracks revocation but is never sent to
+  // attachmentContext as a current, owner-selected binary input.
+  for (const type of ["attachment", "upload_handle"]) {
+    if (
+      !e.id ||
+      !types?.has(type) ||
+      (type === "upload_handle" && !e.capabilities?.includes("search"))
+    )
+      continue;
     queries.push(Prisma.sql`
-    SELECT 'attachment'::text AS type,f.id,f.name AS title,f.mime AS body,m."createdAt" AS at,f.sha256::text AS revision,m.id AS parent,m.role
+    SELECT ${type}::text AS type,f.id,f.name AS title,f.mime AS body,m."createdAt" AS at,f.sha256::text AS revision,m.id AS parent,m.role
     FROM "EmployeeAttachment" f JOIN "EmployeeMessage" m ON m.id=f."messageId" JOIN "EmployeeTopic" t ON t.id=m."topicId"
     WHERE t."employeeId"=${e.id} AND (f."libraryRevisionId" IS NULL OR
       (${grants.has("projects.files.read")} AND EXISTS (SELECT 1 FROM (${liveRevisions(e.projectId)}) r
         WHERE r.id=f."libraryRevisionId" AND r.sha256=f.sha256)))`);
+  }
   if (e.id && (want("message") || want("decision")))
     queries.push(Prisma.sql`
     SELECT 'message'::text AS type,m.id,t.title,m.text AS body,m."createdAt" AS at,m.sequence::text AS revision,m."topicId" AS parent,m.role
@@ -82,7 +136,7 @@ export async function allowedSources(
   if (e.id && want("memory"))
     queries.push(Prisma.sql`
     SELECT 'memory'::text AS type,m.id,m.title,m.text AS body,m."updatedAt" AS at,m.revision::text AS revision,m."sourceMessageId" AS parent,m.category AS role
-    FROM "EmployeeMemory" m WHERE m."employeeId"=${e.id}`);
+    FROM "EmployeeMemory" m WHERE m."employeeId"=${e.id} AND (m."expiresAt" IS NULL OR m."expiresAt">now())`);
   // Human project tasks use current project membership. Execution metadata,
   // private audit entries and cross-project associations are excluded.
   if (types?.has("task_check") && e.capabilities?.includes("search"))
@@ -129,11 +183,29 @@ export async function allowedSources(
         FROM jsonb_to_recordset(${JSON.stringify(drafts)}::jsonb) AS d(id text,title text,text text)`);
     }
   }
-  if ((want("file") || want("job")) && grants.has("projects.files.read")) {
+  // Exact receipts stay out of unfiltered search and background indexing.
+  if (
+    types?.has("session_history") &&
+    e.capabilities?.includes("search") &&
+    grants.has("sessions.read")
+  )
+    queries.push(sessionHistory(e, grants));
+  const revisions =
+    types?.has("revision") && e.capabilities?.includes("search");
+  if (
+    (want("file") || want("job") || revisions) &&
+    grants.has("projects.files.read")
+  ) {
     try {
       await libraryAccess(tx, e.ownerId, e.projectId);
+      if (revisions)
+        queries.push(Prisma.sql`
+          SELECT 'revision'::text AS type,r.id,r."requestedName" AS title,r."requestedName" AS body,
+            r."createdAt" AT TIME ZONE 'UTC' AS at,r.sha256::text AS revision,r."entryId" AS parent,NULL::text AS role
+          FROM (${liveRevisions(e.projectId)}) r`);
       const kinds = ["file", "job"].filter(want);
-      queries.push(Prisma.sql`
+      if (kinds.length)
+        queries.push(Prisma.sql`
         SELECT f.kind AS type,f.id,f.name AS title,
           CASE WHEN f.kind='file' THEN f.name ELSE concat_ws(' ',f.brief,f.language,f.channel,f."assetType",array_to_string(f.tags,' ')) END AS body,
           f."updatedAt" AT TIME ZONE 'UTC' AS at,f."updatedAt"::text AS revision,f."parentId" AS parent,NULL::text AS role
@@ -219,6 +291,8 @@ export async function validatedRows(
 
 function sourceVersion(r: SourceRow) {
   switch (r.type) {
+    case "session_history":
+      return fingerprint([r.parent, r.title, r.body, r.revision]);
     case "task":
       return fingerprint([r.title, r.body, Number(r.revision)]);
     case "draft":
@@ -251,10 +325,17 @@ export const sourcePaths: Record<string, string> = {
   file: "library?entry=",
   job: "library?entry=",
   session: "sessions?sessionId=",
+  session_history: "sessions?sessionId=",
 };
 export function sourceHref(project: string, r: SourceRow) {
   const root = "/projects/" + project + "/";
-  if (r.type === "attachment" || r.type === "experience")
+  if (r.type === "revision")
+    return root + "library/revisions/" + r.id + "/download";
+  if (
+    r.type === "attachment" ||
+    r.type === "upload_handle" ||
+    r.type === "experience"
+  )
     return root + "employee?message=" + r.parent;
   if (r.type === "turn" || r.type === "response")
     return root + "sessions?sessionId=" + r.parent + "&" + r.type + "=" + r.id;

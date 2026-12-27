@@ -124,6 +124,7 @@ const messageView = (m: EmployeeMessage, runId: string | null) => ({
             : "message",
   authorName: m.authorName,
   text: m.text,
+  ...(m.reaction ? { reaction: m.reaction } : {}),
   replyToId: m.replyToId,
   createdAt: m.createdAt,
 });
@@ -905,7 +906,6 @@ export class EmployeesService {
           where: active,
           data: {
             policyRevision: e.revision,
-            limit: 0,
             ...(changed ? { status: "blocked" } : {}),
           },
         });
@@ -1050,13 +1050,14 @@ export class EmployeesService {
         )
           throw new ConflictException("Schedule proposal changed");
         await saveSchedule(tx, e, s.id, normalized, first);
-        await notice(
-          tx,
-          e,
-          s.run,
-          "scheduled",
-          scheduleConfirmation(normalized, first),
-        );
+        if (!s.run.pro)
+          await notice(
+            tx,
+            e,
+            s.run,
+            "scheduled",
+            scheduleConfirmation(normalized, first),
+          );
       }
       if (
         dto.decision === "approve" &&
@@ -1222,13 +1223,14 @@ export class EmployeesService {
         throw new ConflictException("Initiative is closed");
       if (dto.action === "cancel") {
         const status = await cancelPending(tx, id);
-        await notice(
-          tx,
-          e,
-          run,
-          "cancel",
-          cancellationText(status, run.message.language as Language),
-        );
+        if (!run.pro)
+          await notice(
+            tx,
+            e,
+            run,
+            "cancel",
+            cancellationText(status, run.message.language as Language),
+          );
         return { id, status };
       }
       if (e.paused) throw new ConflictException("Employee is paused");

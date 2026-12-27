@@ -1,6 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, writeFileSync, rmSync, realpathSync } from "node:fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+  rmSync,
+  realpathSync,
+} from "node:fs";
+import { parseEnv } from "node:util";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { createServer } from "node:net";
@@ -13,8 +20,9 @@ const comparison =
     : undefined;
 const conversation = process.argv[2] === "--live-conversation";
 const followups = process.argv[2] === "--live-followups";
+const pro = process.argv[2] === "--live-pro";
 const live =
-  process.argv[2] === "--live" || conversation || followups
+  process.argv[2] === "--live" || conversation || followups || pro
     ? process.argv[3]
     : undefined;
 const providers = {
@@ -26,16 +34,28 @@ if (
   process.argv.length > 2 &&
   !comparison &&
   (!live ||
+    (pro && !live.startsWith("openai:gpt-")) ||
     !/^(openai|anthropic|deepmind):[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(
       live,
     ))
 )
   throw new Error(
-    "Usage: pnpm test:employee [--live|--live-conversation|--live-followups provider:model | --compare path-to-v0.4.19]",
+    "Usage: pnpm test:employee [--live|--live-conversation|--live-followups provider:model | --live-pro openai:gpt-... | --compare path-to-v0.4.19]",
   );
 const credential = live && providers[live.split(":")[0]];
-if (credential && !process.env[credential]?.trim())
-  throw new Error(credential + " is missing");
+let apiKey = credential && process.env[credential]?.trim();
+// Only the explicit live Pro test may read a local key. Never import other
+// .env settings into the disposable database or route synthetic tests live.
+if (pro && !apiKey) {
+  try {
+    apiKey = parseEnv(
+      readFileSync(new URL("../.env", import.meta.url), "utf8"),
+    ).OPENAI_API_KEY?.trim();
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+  }
+}
+if (credential && !apiKey) throw new Error(credential + " is missing");
 const socket = createServer();
 await new Promise((ok, fail) => {
   socket.once("error", fail);
@@ -77,11 +97,12 @@ for (const key of Object.keys(env))
     /^PROBOXAI_EMPLOYEE_(IMAGE_WORKER|MODEL_|PLANNER_|WORKER_MODEL|PROVIDER|WORKSPACE_)/.test(
       key,
     ) ||
-    /^PROBOXAI_(SEARCH_|E5_|EMPLOYEE_(BROWSER_|LANE|OPENAI_DECISIONS))/.test(
+    /^PROBOXAI_(SEARCH_|E5_|EMPLOYEE_(BROWSER_|LANE|OPENAI_DECISIONS|PRO_))/.test(
       key,
     ) ||
     Object.values(providers).includes(key) ||
-    key === "EMPLOYEE_LIVE_MODEL"
+    key === "EMPLOYEE_LIVE_MODEL" ||
+    key === "EMPLOYEE_LIVE_PRO"
   )
     delete env[key];
 function run(bin, args, stdio = "inherit") {
@@ -173,8 +194,8 @@ try {
     );
     env.EMPLOYEE_TEST_DATABASE_URL = env.DATABASE_URL;
     if (live) {
-      env.EMPLOYEE_LIVE_MODEL = live;
-      env[credential] = process.env[credential];
+      env[pro ? "EMPLOYEE_LIVE_PRO" : "EMPLOYEE_LIVE_MODEL"] = live;
+      env[credential] = apiKey;
     }
     run(process.execPath, [
       require.resolve("jest/bin/jest"),
@@ -183,11 +204,13 @@ try {
       ...(live
         ? [
             "--testNamePattern",
-            followups
-              ? "live synthetic employee follow-ups"
-              : conversation
-                ? "live synthetic conversation"
-                : "live scheduled delivery",
+            pro
+              ? "live Pro acknowledgements"
+              : followups
+                ? "live synthetic employee follow-ups"
+                : conversation
+                  ? "live synthetic conversation"
+                  : "live scheduled delivery",
           ]
         : []),
       ...(!live && env.EMPLOYEE_SEARCH_TEST_ONLY === "1"
@@ -199,6 +222,7 @@ try {
     ]);
   }
 } finally {
+  if (credential) delete env[credential];
   if (running) run("pg_ctl", ["-D", data, "-m", "fast", "-w", "stop"]);
   if (dirname(realpathSync(dir)) === resolve(temp))
     rmSync(dir, { recursive: true, force: true, maxRetries: 3 });

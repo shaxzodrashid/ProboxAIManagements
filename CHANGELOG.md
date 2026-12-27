@@ -1,5 +1,18 @@
 # Backend changelog
 
+## 0.17.0 — Employee Pro pilot and message reactions
+
+- Opt selected projects into [model-led turns](Docs/project-employee.md#autonomous-pro-pilot).
+  Each run keeps its original engine across restarts. Pro can review scoped
+  Session history, deliver inspected Project Files and verify completed steps.
+- Exclude expired memories from recall and refresh the inbox when source
+  permissions change.
+- Include an optional `reaction` on owner messages in snapshots and updates.
+  A standalone emoji acknowledgment leaves the original message in place.
+- Follow the [app2 rollout](Docs/release-0.17.0-rollout.md) to back up the
+  database and apply both migrations. Keep the project list empty until
+  the workers and inbox UI support Pro.
+
 ## 0.16.0 — Employee conversation links and faster Sessions and Spaces
 
 - Use the optional `workId` on employee messages to match a question or an
