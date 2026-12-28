@@ -1,5 +1,18 @@
 # Backend changelog
 
+## 0.20.0 — Project agents, private delegation and progress reports
+
+- Select a single primary in [agent settings](Docs/project-employee.md).
+  Choose two priorities from quality, speed and cost. The primary can
+  consult project sources, recall earlier decisions and delegate private
+  tasks. Agent call budgets no longer stop work. Provider charges apply.
+- Ask for the current stage of a task in the inbox. The agent can also
+  send a short update when a long assignment changes. Reactions attach
+  to the original message and can accompany the start of work.
+- Use the [app2 rollout](Docs/release-0.20.0-rollout.md) to verify a
+  backup, apply both migrations and restart the API and workers together.
+  Update the frontend after checking the new API.
+
 ## 0.19.0 — Project task views, creation receipts and Session revisions
 
 - Load compact [task cards and counts](Docs/redis-and-task-views.md) by
@@ -8,33 +21,33 @@
 - Save a project task, assignees, deadline and checklist together. If the
   response is lost, recover the receipt with the original request ID or
   retry the same draft without creating a duplicate.
-- Ask an [employee](Docs/project-employee.md) to change a proposed Session’s
+- Ask a [project agent](Docs/project-employee.md) to change a proposed Session’s
   model or reasoning effort before launch and review the updated selection.
 - Follow the [app2 rollout](Docs/release-0.19.0-rollout.md) to back up
   PostgreSQL, configure a private Redis cache and apply both migrations
   before switching the API. Upgrade the frontend after the backend.
   Existing task routes remain available.
 
-## 0.18.0 — Employee file retrieval, image reviews and decision providers
+## 0.18.0 — Agent file retrieval, image reviews and decision providers
 
 - Find and [resend earlier deliveries](Docs/project-employee.md#resending-an-earlier-file)
-  by name, subject or local date. The employee checks access again and sends
+  by name, subject or local date. The agent checks access again and sends
   the original revision. Workers with the optional [PDF renderer](Docs/project-employee.md#creating-a-private-pdf)
   can also create private reports.
 - Review up to eight matching Image Editor assignments together. Each verified
   PNG appears in the inbox as soon as it is saved, even if other work stalls.
 - Choose an optional [decision provider](Docs/employee-decisions.md) and
   control whether the other provider can receive evidence on failure.
-  Pro can suggest which open question a reply answers. Task review comparisons
-  cannot authorize changes.
+  On model-led turns, the provider can suggest which open question a reply
+  answers. Task review comparisons cannot authorize changes.
 - Follow the [app2 rollout](Docs/release-0.18.0-rollout.md) to back up
   PostgreSQL and apply the image review and decision migrations before
   switching the API and workers. Upgrade the inbox UI after the backend.
 
-## 0.17.0 — Employee Pro pilot and message reactions
+## 0.17.0 — Model-led turns and message reactions for project agents
 
-- Opt selected projects into [model-led turns](Docs/project-employee.md#autonomous-pro-pilot).
-  Each run keeps its original engine across restarts. Pro can review scoped
+- Opt selected projects into [model-led turns](Docs/project-employee.md#model-led-turns).
+  Each run keeps its original engine across restarts. The agent can review scoped
   Session history, deliver inspected Project Files and verify completed steps.
 - Exclude expired memories from recall and refresh the inbox when source
   permissions change.
@@ -42,11 +55,11 @@
   A standalone emoji acknowledgment leaves the original message in place.
 - Follow the [app2 rollout](Docs/release-0.17.0-rollout.md) to back up the
   database and apply both migrations. Keep the project list empty until
-  the workers and inbox UI support Pro.
+  the workers and inbox UI support model-led turns.
 
-## 0.16.0 — Employee conversation links and faster Sessions and Spaces
+## 0.16.0 — Agent conversation links and faster Sessions and Spaces
 
-- Use the optional `workId` on employee messages to match a question or an
+- Use the optional `workId` on agent messages to match a question or an
   explicit answer to its exact step, even when several questions share a run.
   Unavailable sources keep their work IDs private.
 - Page through Sessions with indexed cursors and avoid loading retained

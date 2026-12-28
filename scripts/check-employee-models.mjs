@@ -17,7 +17,7 @@ if (mode && mode !== "--live") {
 const db = new PrismaClient();
 try {
   const catalog = await EmployeeModelCatalog.load(db);
-  const { planner, worker } = catalog.resolve();
+  const { planner } = catalog.resolve();
   const { defaultDecisionProvider, decisionProviders } = catalog.runtime(null);
   console.log(
     "Decision provider default",
@@ -26,18 +26,11 @@ try {
     decisionProviders.join(", ") || "none",
   );
   const routes = new Map(catalog.models.map((r) => [r.key, r]));
-  for (const route of [planner, worker])
-    if (route) routes.set(route.key, route);
-  console.log(
-    "Default planner",
-    planner?.key ?? "unconfigured",
-    "worker",
-    worker?.key ?? "unconfigured",
-  );
+  if (planner) routes.set(planner.key, planner);
+  console.log("Primary model", planner?.key ?? "unconfigured");
   const defaults = [];
   if (planner?.providerId === "gateway") {
     defaults.push(planner.key);
-    if (worker) defaults.push(worker.key);
   } else {
     for (const provider of ["openai", "anthropic", "deepmind"]) {
       const available = catalog.models.filter((r) => r.providerId === provider);
@@ -53,7 +46,7 @@ try {
   }
   if (mode !== "--live") {
     console.log("Configuration only. Use --live for synthetic model calls.");
-    if (!planner || !worker) process.exitCode = 1;
+    if (!planner) process.exitCode = 1;
   } else {
     const checks = new Set(requested.length ? requested : defaults);
     if (!checks.size) process.exitCode = 1;
@@ -65,14 +58,18 @@ try {
         continue;
       }
       try {
-        const result = await new EmployeeModel().generate(
-          "plan",
+        const result = await new EmployeeModel().respondToTurn(
           route,
           {
             employeeName: "Synthetic check",
             mandate: "Respond briefly.",
             capabilities: [],
-            remainingCalls: 0,
+            step: "turn",
+            readOnly: true,
+            readTools: [],
+            allowChanges: false,
+            allowReaction: false,
+            dependencies: [],
             message:
               "Respond to this simple greeting with the exact answer PROBOX_READY.",
           },

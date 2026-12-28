@@ -69,22 +69,6 @@ export function decisionModelKey(provider: DecisionProvider) {
   return provider + ":" + decisionModels[provider];
 }
 
-// Calls made for measurement never reduce the planner's budget. The workspace
-// lock serializes the quota read and reservation across concurrent workers.
-async function shadowRoom(tx: Tx, employeeId: string) {
-  const limit = Number(
-    process.env.PROBOXAI_EMPLOYEE_DECISIONS_SHADOW_LIMIT ?? 100,
-  );
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10000) return false;
-  const start = new Date();
-  start.setUTCHours(0, 0, 0, 0);
-  const spent = await tx.employeeDecisionObservation.aggregate({
-    where: { employeeId, variant: "shadow", createdAt: { gte: start } },
-    _sum: { attempts: true },
-  });
-  return (spent._sum.attempts ?? 0) < limit;
-}
-
 export async function prepareDecision(
   tx: Tx,
   s: InboxItem,
@@ -98,7 +82,6 @@ export async function prepareDecision(
 ): Promise<DecisionJob | undefined> {
   const providers = decisionOrder(policy, catalog.decisionProviders(), batch);
   if (!providers.length) return;
-  if (variant === "shadow" && !(await shadowRoom(tx, e.id))) return;
   const key = { workId: s.id, phase, evidenceHash };
   // Expire completed measurements on subsequent activity. A pending action
   // retains its reservation across restarts, even after a long owner delay.
@@ -123,8 +106,6 @@ export async function reserveAlternative(
   job: DecisionJob,
   employeeId: string,
 ) {
-  if (job.variant === "shadow" && !(await shadowRoom(tx, employeeId)))
-    return false;
   return (
     (
       await tx.employeeDecisionObservation.updateMany({

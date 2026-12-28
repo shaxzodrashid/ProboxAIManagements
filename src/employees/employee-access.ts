@@ -8,7 +8,7 @@ import { lockWorkspace } from "../prisma/workspace-lock";
 export type Tx = Prisma.TransactionClient;
 export type Scope = { id: string; workspaceId: string };
 export const unavailable = () =>
-  new NotFoundException("Project employee unavailable");
+  new NotFoundException("Project agent unavailable");
 export async function employeeAccess(
   tx: Tx,
   actor: Scope,
@@ -40,7 +40,7 @@ export async function employeeAccess(
   if (!project) throw unavailable();
   const grants = new Set(project.permissions);
   if (!grants.has("projects.read") || !grants.has("employees.manage-own"))
-    throw new ForbiddenException("Project employee access required");
+    throw new ForbiddenException("Project agent access required");
   if (write && (project.status !== "READY" || project.archivedAt))
     throw new ConflictException("Project is inactive");
   return grants;
@@ -70,6 +70,7 @@ export function employeeSettings(e: ProjectEmployee) {
     mandate: e.mandate,
     plannerModel: e.plannerModel,
     workerModel: e.workerModel,
+    priorities: e.priorities,
     decisionProvider: e.decisionProvider,
     decisionFallback: e.decisionFallback,
     decisionReview: e.decisionReview,

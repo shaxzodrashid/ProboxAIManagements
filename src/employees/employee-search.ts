@@ -328,25 +328,38 @@ export async function searchSources(
   refs?: SourceRef[],
 ): Promise<SearchHit[]> {
   if (refs) return hydrate(tx, e, grants, refs);
+  return (await searchSourcePage(tx, e, grants, input)).items;
+}
+
+// Rank a stable block at a time so a broad query can reach the entire
+// authorized project without materializing all source text on every read.
+export async function searchSourcePage(
+  tx: Tx,
+  e: ProjectEmployee,
+  grants: Set<string>,
+  input: EmployeeSearchDto,
+  page = 0,
+  markCompleteText = false,
+): Promise<{ items: SearchHit[]; nextOffset: number | null }> {
+  const blockSize = 64;
+  const base = Math.floor(page / blockSize) * blockSize;
+  const within = page - base;
   const route = lookup(input, e);
-  if (route.invalid || !route.q) return [];
+  if (route.invalid || !route.q) return { items: [], nextOffset: null };
   const { q, id, alias, terms } = route;
   const { rows, recall } = await scoped(tx, e, grants, input, route);
   const candidates =
     route.exact || recall
       ? Prisma.sql`SELECT * FROM (${rows}) d
-    ${id ? Prisma.sql`WHERE d.id=${id}` : Prisma.empty} ORDER BY d.at DESC,d.id LIMIT 64`
+    ${id ? Prisma.sql`WHERE d.id=${id}` : Prisma.empty} ORDER BY d.at DESC,d.id,d.type LIMIT ${blockSize + 1} OFFSET ${base}`
       : Prisma.sql`WITH normalized AS MATERIALIZED (SELECT d.*,employee_lexical_key(d.title) AS name,employee_lexical_key(d.body) AS content FROM (${rows}) d)
     SELECT type,id,title,body,at,revision,parent,role FROM normalized
     WHERE name LIKE ANY(${terms.map((t) => "%" + escapeLike(t) + "%")}::text[]) OR content LIKE ANY(${terms.map((t) => "%" + escapeLike(t) + "%")}::text[])
     ORDER BY (name=${q} OR name=${alias ?? q}) DESC,(strpos(name,${q})>0) DESC,(strpos(content,${q})>0) DESC,
-      ts_rank_cd(to_tsvector('simple',left(name||' '||content,60000)),plainto_tsquery('simple',${q})) DESC,at DESC,id LIMIT 64`;
+      ts_rank_cd(to_tsvector('simple',left(name||' '||content,60000)),plainto_tsquery('simple',${q})) DESC,at DESC,id,type LIMIT ${blockSize + 1} OFFSET ${base}`;
   const ranked = [];
-  for (const row of await validatedRows(
-    tx,
-    e,
-    await tx.$queryRaw<SourceRow[]>(candidates),
-  )) {
+  const matches = await tx.$queryRaw<SourceRow[]>(candidates);
+  for (const row of await validatedRows(tx, e, matches.slice(0, blockSize))) {
     const title = lexicalKey(row.title),
       body = lexicalKey(row.body);
     const exact = route.exact || recall || title === q || title === alias;
@@ -366,9 +379,17 @@ export async function searchSources(
       match: exact ? "exact" : "lexical",
       ...(offset ? { start: Array.from(row.title).length + 1 + offset } : {}),
     });
+    // Only the model needs to know whether a second read would supply
+    // additional text. Keep the public search response backward compatible.
+    if (markCompleteText && ["task", "article", "draft"].includes(row.type))
+      Object.assign(hit, {
+        complete:
+          hit.title === row.title && !offset && hit.excerpt === row.body.trim(),
+      });
     ranked.push({ hit, score: score + (row.role === "decision" ? 8 : 0) });
   }
-  return paths(
+  const end = within + (input.limit ?? 10);
+  const items = await paths(
     tx,
     e,
     ranked
@@ -376,11 +397,53 @@ export async function searchSources(
         (a, b) =>
           b.score - a.score ||
           b.hit.at.localeCompare(a.hit.at) ||
-          a.hit.id.localeCompare(b.hit.id),
+          a.hit.id.localeCompare(b.hit.id) ||
+          a.hit.type.localeCompare(b.hit.type),
       )
-      .slice(0, input.limit ?? 10)
+      .slice(within, end)
       .map((r) => r.hit),
   );
+  const nextOffset =
+    end < ranked.length
+      ? base + end
+      : matches.length > blockSize
+        ? base + blockSize
+        : null;
+  return { items, nextOffset };
+}
+
+export async function readProjectText(
+  tx: Tx,
+  e: ProjectEmployee,
+  grants: Set<string>,
+  type: string,
+  id: string,
+  offset: number,
+) {
+  if (
+    !e.capabilities.includes("search") ||
+    !["task", "article", "draft"].includes(type)
+  )
+    return;
+  const sources = await allowedSources(tx, e, grants, new Set([type]));
+  const rows = await tx.$queryRaw<SourceRow[]>(
+    Prisma.sql`SELECT * FROM (${sources}) r WHERE r.type=${type} AND r.id=${id}`,
+  );
+  const [row] = await validatedRows(tx, e, rows);
+  if (!row) return;
+  const chars = Array.from(row.body);
+  const next = offset + 6000;
+  return {
+    result: {
+      type,
+      id,
+      title: row.title,
+      at: row.at,
+      text: chars.slice(offset, next).join(""),
+      nextOffset: next < chars.length ? next : null,
+    },
+    refs: [{ type, id, version: row.version }],
+  };
 }
 
 async function semantic(

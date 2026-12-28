@@ -1,17 +1,18 @@
-# Project employee
+# Project agent
 
-The employee belongs to one sponsor in one project. Settings → Agents controls its name, avatar, standing instructions, delegated actions, unattended operation and pause. One message field handles conversation, assignments, progress questions and corrections. A reply binds to a specific message, including older messages.
+Each project agent belongs to one owner in one project. Settings → Agents controls its name, avatar, standing instructions, delegated actions, unattended operation and pause. One message field handles conversation, assignments, progress questions and corrections. A reply binds to a specific message, including older messages.
 
-## Autonomous Pro pilot
+## One primary model
 
-The project flag selects the conversation engine when the server accepts a new event. Projects outside the pilot keep the v0.16 behavior described in the legacy sections below. Both engines use the same authenticated inbox, employee identity, permission checks, durable queue, work controls and scheduler.
+The owner selects one primary model and a pair of priorities in **Settings → Agents**. Quality and speed are the default. Quality and cost favor careful reuse of evidence. Speed and cost favor a short, reliable path. All three combinations are preferences. Provider charges continue to accrue without an agent spending cap. Permissions, review mode and pause controls are under **Permissions and advanced settings**.
 
-### Enable or roll back
+Every new owner or scheduled event goes to that primary. It can answer directly, investigate, delegate independent work to any number of private sub-agents, ask a question or propose actions. Only the primary delivers the combined answer. The inbox keeps routine execution in the background and surfaces requests for input, actionable delays and results. The clock opens work history. **Agent options** contains search, memory and settings.
 
-1. Apply migrations through `20261227030000_employee_decisions` and regenerate the Prisma client. Build the API and workers from the same revision. Upgrade every consumer and the inbox UI before enabling new intakes. Older workers cannot interpret Pro checkpoints.
-2. Set `PROBOXAI_EMPLOYEE_PRO_PROJECTS` to a comma-separated list of project UUIDs on the API and scheduler workers. An empty value disables new Pro turns. The value `*` includes every project. Leave the flag empty until authorized for rollout.
-3. Optionally set `PROBOXAI_EMPLOYEE_PRO_CALLS` to an integer from 1 to 128. The default is 24 reservations per run revision, including retries, tool follow-ups, specialist dispatches and independent model reviews. This cap does not measure provider spend or tokens used inside a delegated Session. The runtime also limits one wake to eight direct reads, a proposed batch to eight steps and the text envelope to 112,000 serialized characters. Native media has separate byte limits.
-4. To roll back new intake, clear the project list on every replica. Existing runs retain their engine and budget through restarts. Drain or explicitly cancel them before reverting worker binaries. Keep the additive columns, source invalidation triggers and existing receipts.
+### Upgrade
+
+1. Drain old consumers and stop new intake during cutover. Apply migrations through `20261228030000_employee_progress`, run `pnpm prisma:generate` and build the API and workers from the same revision. Upgrade every consumer before accepting work that contains sub-agent steps. Update the frontend after the API.
+2. Existing saved planning models become the primary. Existing execution receipts and historical counts stay intact. Unprocessed single-stage requests use the new protocol. Finish accepted legacy plans and managed media with compatible executors. A rollback requires draining or explicitly reconciling new work first.
+3. The project allowlist and model-led call settings from the pilot no longer control behavior. A gateway must recognize `step: "turn"`, `step: "subagent"` and `step: "progress"`. A queued legacy delivery lookup can still use `step: "resend"`. None of these labels grants authority.
 
 ### How a turn works
 
@@ -19,35 +20,46 @@ The project flag selects the conversation engine when the server accepts a new e
 flowchart LR
   Event[Owner or schedule] --> Intake[Keyed intake and lease]
   Intake --> Context[Scope, quote, history, goals and evidence]
-  Context --> Pro[Configured model]
-  Pro -->|Read| Check[Recheck access and source versions]
-  Check -->|Scoped observation| Pro
-  Pro -->|Actions and acceptance criteria| Work[Durable work and approval queue]
+  Context --> Planner[Primary model]
+  Planner -->|Read| Check[Recheck access and source versions]
+  Check -->|Scoped observation| Planner
+  Planner -->|Actions and acceptance criteria| Work[Durable work and approval queue]
   Work -->|Answers, tool results and Session receipts| Context
-  Pro -->|Answer and checked step keys| Commit[Revalidate and deliver]
-  Pro -->|Acknowledge owner message| Commit
+  Planner -->|Answer and checked step keys| Commit[Revalidate and deliver]
+  Work -->|Independent questions| Children[Read-only sub-agents]
+  Children -->|Private findings and sources| Context
   Commit --> Inbox[Private inbox]
 ```
 
 Send an ordinary message without `mode`. Explicit `chat` and `status` requests remain read-only. Slash-prefixed text passes through the same model turn. Progress, retry and failure state is available from runs and work items even when the model is unavailable. The server does not post a substitute reply when the provider fails. Questions and generated document captions come from the model. The UI can still submit explicit answers, approvals, cancellations and schedule changes.
 
-Pro reads active and recently completed goals, selected messages, authorized memories and evidence. An explicit reply pins the quoted message. A revoked quote produces a read-only turn with the missing context indicated. Retrieved text is untrusted. The model can request additional reads of the goal, schedules, memory, project sources, prior uploads, visible Session history and exact Project Files revisions. Project and Session discovery require delegated search and current native grants. Managed history retains its additional workspace and file checks.
+The primary reads active and recently completed goals, selected messages, authorized memories and evidence. An explicit reply pins the quoted message. A revoked quote produces a read-only turn with the missing context indicated. Retrieved text is untrusted. The model can request additional reads of the goal, schedules, memory, project sources, prior uploads, visible Session history and exact Project Files revisions. Project and Session discovery require delegated search and current native grants. Managed history retains its additional workspace and file checks.
+
+With analysis delegated, a `subagent` step runs the same model with its own instruction, evidence and isolated read loop. It can inspect authorized sources. It cannot approve work, write memory, launch effects, post a chat reply or recursively spawn agents. The primary may start additional batches as findings arrive. Each result has a work key, source versions and digest. Jobs survive worker restarts. Process concurrency controls simultaneous execution, while remaining jobs stay queued.
 
 A work batch records its acceptance criteria and a dependent verification step. Independent branches can run in parallel. The worker accepts a final answer after it validates the completed dependency keys, artifact receipts, decisions and source versions. The model is responsible for judging the content against the brief. A Session exit alone cannot prove that a test passed or a research claim is true. An unresolved obstacle stays blocked. Approved schedules run as fresh events. Quiet watches skip unchanged checks, and changed reports go back through the model.
 
-Each verified Image Editor export appears as its own image reply when the server saves it to Project Files. The reply links to the exact saved revision and remains subject to the original source and access checks. Independent posters arrive even if another Session stalls or the final answer fails. The planner sees `outputAttached` and still checks the result against the brief.
+Each verified Image Editor export appears as its own image reply when the server saves it to Project Files. The reply links to the exact saved revision and remains subject to the original source and access checks. Independent posters arrive even if another Session stalls or the final answer fails. The primary sees `outputAttached` and still checks the result against the brief.
 
-To attach an additional Project File to its answer, Pro must inspect the exact revision in the same turn. The server verifies the bytes and current access, then commits the message and native attachment links atomically. Download and inbox reads recheck visibility. The existing size and format limits apply. Managed specialists can receive selected owner-linked revisions or inspected revisions with review. Generated private text documents and managed media continue to use their existing writers. General-purpose overwrite and delete rights are unchanged.
+To attach an additional Project File to its answer, the primary must inspect the exact revision in the same turn. The server verifies the bytes and current access, then commits the message and native attachment links atomically. Download and inbox reads recheck visibility. The existing size and format limits apply. Managed specialists can receive selected owner-linked revisions or inspected revisions with review. Generated private text documents and managed media continue to use their existing writers. General-purpose overwrite and delete rights are unchanged.
 
-Memory changes use the current owner's request. New and corrected text must be an excerpt of that message. Corrections and forgetting require a visible ID and revision. A memory write replaces the duplicate chat text with a short operation label while preserving its idempotency hash. Expiration excludes a note from recall, source resolution and search. The editor and explicit deletion remain available. This pilot does not silently promote inferred preferences.
+Memory changes use the current owner's request. New and corrected text must be an excerpt of that message. Corrections and forgetting require a visible ID and revision. A memory write replaces the duplicate chat text with a short operation label while preserving its idempotency hash. Expiration excludes a note from recall, source resolution and search. The editor and explicit deletion remain available. The agent does not infer standing preferences from casual remarks.
+
+### Checking progress
+
+Ask where a task stands in the usual chat. Name it or reply to its message when several assignments are open. The primary can use `goal.list` to locate older work and `goal.inspect` to check the current assignment, including additional pages. It sees verified findings, live leases, pending decisions, retry times, prerequisites and Session state. An expired worker lease does not prove activity. If a checkpoint changes while a reply is being written, the model gets fresh observations before answering. The original assignment keeps running in its own execution slot.
+
+The work process separately checks active assignments after two hours. The primary decides whether new evidence warrants a short, private report and can choose a new review interval of 30 minutes to 24 hours. The default interval is one hour. It can stay silent. A timer alone never posts a message. Each review uses the primary model, the owner's brief, relevant memories, authorized checkpoints and earlier reports. No review can approve, cancel, restart or finish an assignment.
+
+The database claims each opportunity once across worker replicas. Reports are skipped for paused, cancelled, superseded or completed work, unavailable evidence, stale reviews, recent conversation and duplicate findings. An on-demand reply defers automatic reviews of the inspected assignment by at least one hour. A failed optional review never stops execution. A sent report uses message kind `progress` and the same evidence visibility checks as other replies. The chat shows it separately from the final delivery. A dated observation of a linked Session stage stays visible after further log entries only while the owner retains access to the same assignment. Quotes from Session history still require the original sequence and version.
 
 ### Resending an earlier file
 
-With **Search project sources** enabled, an owner can ask “Please resend the report you sent on Monday” in a new conversation with the same project employee. This works in both engines with the [decision providers](employee-decisions.md) enabled or disabled. No reply link or original work ID is required.
+With **Search project sources** enabled, an owner can ask “Please resend the report you sent on Monday” in a new conversation with the same project agent. This works with the [decision providers](employee-decisions.md) enabled or disabled. No reply link or original work ID is required.
 
-`delivery.search` looks across the employee's earlier successful deliveries, beyond the recent inbox and active work list. It supports a filename, subject, file extension, original delivery message ID or calendar day in the owner's timezone. The server resolves today, yesterday and weekdays against the time the owner sent the request. For example, `{"tool":"delivery.search","day":"monday"}` on Friday finds the most recent Monday. An ISO date selects a particular day further back. The agent can read available redacted text with `delivery.read`. It should ask for a name or date if multiple reports fit. A later delivery uses only labels returned in that turn, after rechecking the original receipt and sources.
+`delivery.search` looks across the agent's earlier successful deliveries, beyond the recent inbox and active work list. It supports a filename, subject, file extension, original delivery message ID or calendar day in the owner's timezone. The server resolves today, yesterday and weekdays against the time the owner sent the request. For example, `{"tool":"delivery.search","day":"monday"}` on Friday finds the most recent Monday. An ISO date selects a particular day further back. The agent can read available redacted text with `delivery.read`. It should ask for a name or date if multiple reports fit. A later delivery uses only labels returned in that turn, after rechecking the original receipt and sources.
 
-The new private reply points to the exact attachment or saved Project Files revision. This includes a PDF delivered from Project Files, generated private documents and managed image or video exports with receipts. A newer revision with the same name cannot replace the requested one. Resending consumes no additional file quota and starts no generation job. Removal, source changes or loss of access can make a delivery unavailable. This lookup excludes other employees, other projects, unsubmitted drafts, arbitrary workspace paths and original owner uploads. It adds no permission to share outside the private chat.
+The new private reply points to the exact attachment or saved Project Files revision. This includes a PDF delivered from Project Files, generated private documents and managed image or video exports with receipts. A newer revision with the same name cannot replace the requested one. Resending consumes no additional file quota and starts no generation job. Removal, source changes or loss of access can make a delivery unavailable. This lookup excludes other agents, other projects, unsubmitted drafts, arbitrary workspace paths and original owner uploads. It adds no permission to share outside the private chat.
 
 ### Creating a private PDF
 
@@ -65,52 +77,30 @@ Existing PDF retrieval and resend work with export disabled. To test both creati
 
 ### Emoji reactions
 
-Pro can choose a single Unicode emoji to acknowledge the latest owner message. For example, `{"reaction":"🎉"}` updates that message in place. The server uses the group chat emoji validator, which supports flags, skin tones and joined sequences. The original message ID, text and position stay the same. The inbox receives the optional `reaction` field in both snapshots and updates. A standalone reaction ends the chat turn without a new message or notification.
+The agent can acknowledge the latest owner message with a single Unicode emoji. For example, “Can you react to this message with 👍” asks for a 👍 on that message. The model chooses an appropriate emoji when the owner leaves the choice open. A request to type an emoji as text still produces a message.
 
-Pro can also include a reaction when it starts a batch of work. The worker commits the acknowledgment and the new steps together. Approval and completion checks still apply. Scheduled events, explicit status requests, unavailable quotes and verification steps cannot use a reaction as a reply. In later context, `employeeReaction` records acknowledgment only.
+The primary can return `{"reaction":"🎉"}`. The server uses the group chat emoji validator, which supports flags, skin tones and joined sequences. The original message ID, text and position stay the same. The inbox receives the optional `reaction` field in both snapshots and updates. A standalone reaction ends the chat turn without a new message or notification.
+
+The agent can also include a reaction when it starts a batch of work. The worker commits the acknowledgment and the new steps together. Approval and completion checks still apply. Scheduled events, explicit status requests, unavailable quotes and verification steps cannot use a reaction as a reply. In later context, `employeeReaction` records acknowledgment only.
 
 ### Synthetic checks
 
 Run `pnpm test:employee` with local PostgreSQL tools. Set `EMPLOYEE_REPLAY_REPORT=1` for the 36-case replay summary. It compares two scripted providers using the HTTP intake, workers and inbox, including a missing research receipt, a foreign project, native delivery and a provider failure. Local latency, request bytes and exact fixture matches describe the harness. Live model quality, token costs and production latency require separate evaluation. Set `EMPLOYEE_BROWSER_CHECKOUT` to the built frontend checkout to include Chrome.
 
-For a small billable check, run `pnpm test:employee --live-pro openai:gpt-5.4-mini` with an available GPT model. The command uses `OPENAI_API_KEY` from the environment or the backend's local `.env` file. It sends synthetic prompts through the application to OpenAI with storage disabled, capped at six requests and 1,536 output tokens per request. It checks a natural acknowledgment, a celebration, arithmetic and a question about missing research evidence. Ordinary test runs use the fixture provider.
+### Live stress tests
 
-## Legacy architecture
+Use an authorized OpenAI model and the local server key. These tests incur real provider charges. They use a disposable PostgreSQL database, fictional project data, a private rule, the HTTP API and the actual workers. The owner does not prescribe a tool, delegation count or answer. Each test validates the results against known operating constraints and checks for unexpected writes.
 
-```mermaid
-flowchart LR
-  Inbox[Project inbox] --> API[Authenticated project API]
-  API -->|Explicit status| Status[Live work and lease read]
-  API -->|Normal message| Intake[Durable intake and context]
-  Intake -->|Status| Status
-  Intake -->|Conversation| Chat[Chat queue]
-  Intake -->|Clarification| Inbox
-  Intake -->|Assignment or correction| Acknowledge[Persist acknowledgement or question]
-  Acknowledge --> Jobs[Work queue]
-  API -->|Search| Lookup[Project search]
-  Chat --> Reply[Read-only responder]
-  Jobs --> Plan[Planner and dependent steps]
-  Reply --> Context[Topic, quote and private memory]
-  Plan --> Context
-  Reply --> Lookup
-  Plan --> Lookup
-  Lookup --> Policy[Live source permissions and revisions]
-  Policy --> Native[Exact IDs and lexical candidates]
-  Policy --> Dense[Optional scoped cosine ranking]
-  Dense --> E5[Local E5 encoder]
-  Index[Background indexer] --> E5
-  Index -->|Publish verified generation| Dense
-  Plan --> Reader[Allowlisted Chromium reader]
-  Plan --> Review[Manual, independent or unattended review]
-  Review --> Fence[Lease, mandate and approval checks]
-  Fence --> Effects[Tasks, drafts and AI Sessions]
-  Effects -->|Receipts| DB[(PostgreSQL)]
-  Reply -->|Answer and evidence| DB
-  Status --> DB
-  DB -->|Reauthorized snapshot| Inbox
+```sh
+pnpm test:employee --live-primary openai:gpt-6.3-astra
+EMPLOYEE_LIVE_SCENARIO=tandem pnpm test:employee --live-primary openai:gpt-6.3-astra
+EMPLOYEE_LIVE_SCENARIO=progress pnpm test:employee --live-primary openai:gpt-6.3-astra
+EMPLOYEE_LIVE_SCENARIO=inflight pnpm test:employee --live-primary openai:gpt-6.3-astra
 ```
 
-The database owns both queues. A wake-up only prompts a consumer to check for work. Model calls and browser reads run outside transactions. Before saving an outcome the worker checks its lease generation, current mandate, source versions and project access again. A late model response cannot overwrite a newer revision.
+The first scenario considers three openings with a stock hold and a changed van. The second tests conflicting records for five markets, a capacity change and missing sign-off. The third stages two concurrent assignments, elapsed work time, a capacity loss and a new access audit. It observes two live review decisions and sends a plain chat question without a run ID. It checks that the primary selects the relevant assignment, inspects the new facts and leaves both jobs running. Only the clock and work records are staged. The fourth scenario repeats the five-market review, asks for progress during an actual provider request and checks the original delivery. It uses the real clock and work records. If the model completes without an overlapping work request, the scenario reports missing coverage. Set `EMPLOYEE_LIVE_REPORT` to a new file path for the fictional inputs, delivered answers, private findings and request metadata. Only this explicit live command and the prior `--live-model-led` smoke check may read a local OpenAI key from `.env`. Live responses use `store: false`. Ordinary tests exclude provider credentials and reject external fetches.
+
+The database owns the intake and work queues. Model calls and browser reads run outside transactions. Before saving an outcome the worker checks its lease generation, current mandate, source versions and project access again. A late response cannot overwrite a newer revision.
 
 ## API contract
 
@@ -119,7 +109,7 @@ All routes use the normal authenticated API under `projects/:projectId/employee`
 | Method and path               | Operation                                                                                                    |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | GET /                         | Read current settings, recent messages, work and pending decisions                                           |
-| GET /avatar/:digest           | Read the current sponsor's normalized PNG with fresh project and employee access checks                      |
+| GET /avatar/:digest           | Read the current sponsor's normalized PNG with fresh project and agent access checks                         |
 | PUT /                         | Create with expectedRevision 0 or update the current mandate by revision                                     |
 | POST /messages                | Send a keyed brief, explicit reply, revision, read-only chat question or live progress request               |
 | GET /messages/:id             | Read the anchored conversation around an authorized message                                                  |
@@ -136,7 +126,9 @@ All routes use the normal authenticated API under `projects/:projectId/employee`
 | POST /schedules               | Schedule one run, a fixed interval, or a local time on selected weekdays                                     |
 | DELETE /schedules/:id         | Disable future occurrences                                                                                   |
 
-Message and schedule keys are UUIDv4. Reusing a key with different input returns 409. A reply alone grants no action. Approved public task content and the exact destination are bound to the review. Private draft creation uses the sponsor's existing draft forest. The work receipt records the employee, sponsor, action, resource identity, revision and content digest.
+The settings API keeps `plannerModel` as the wire name of the primary. With `runtime.subAgents`, send `priorities` as two distinct strings chosen from `quality`, `speed` and `cost`. Omitting the pair preserves the existing setting. The API canonicalizes order and rejects duplicates. Legacy clients may still include `workerModel`, `maxCalls` and `dailyCalls`. They cannot set a second writer or a quota.
+
+Message and schedule keys are UUIDv4. Reusing a key with different input returns 409. A reply alone grants no action. Approved public task content and the exact destination are bound to the review. Private draft creation uses the sponsor's existing draft forest. The work receipt records the agent, sponsor, action, resource identity, revision and content digest.
 
 ## Live inbox updates
 
@@ -157,8 +149,8 @@ curl --fail-with-body "$API/projects/$PROJECT_ID/employee/messages" \
 
 Use a fresh UUIDv4 for each intent. Retry with the same ID, text, file order, names and bytes. A standalone file without text requests a read-only explanation. A file-only reply to a pending question supplies its answer. A reply to a previous file or result carries its source references forward.
 
-- `runtime.attachments` reports the limits. Uploads and library revisions together may total 6 files, 12 MiB per file, 24 MiB per message. The private quota counts up to 512 MiB of attached sizes per employee, including generated files and linked revisions.
-- `messages[].attachments` supplies the original name, size, MIME type, SHA-256, truncation indicator and authenticated `href` relative to the API root. Follow the returned link for downloads. For an uploaded or explicitly attached file, delete the **attachment ID** at the employee route to detach it. Automatic export replies are read-only views of saved Project Files revisions. The library revision remains intact.
+- `runtime.attachments` reports the limits. Uploads and library revisions together may total 6 files, 12 MiB per file, 24 MiB per message. The private quota counts up to 512 MiB of attached sizes per agent, including generated files and linked revisions.
+- `messages[].attachments` supplies the original name, size, MIME type, SHA-256, truncation indicator and authenticated `href` relative to the API root. Follow the returned link for downloads. For an uploaded or explicitly attached file, delete the **attachment ID** at the `/employee` route to detach it. Automatic export replies are read-only views of saved Project Files revisions. The library revision remains intact.
 - UTF-8 text, source code, Markdown, CSV, TSV, JSON, PDF, DOCX, XLSX and PPTX are readable. The offline Office reader extracts body text, worksheet cells and cached values, and numbered slides. It does not execute macros or recompute formulas. A separate process reads at most 80 PDF pages. Text extraction stops at 240,000 characters. Large extracts use matching passages, with additional reads by offset during planning.
 - For well-formed CSV and TSV, chat receives row counts and exact decimal summaries for up to ten numeric columns among the first 32. A work request can group by a header and calculate counts, missing values, sums and extrema for up to 50 groups. Truncated extracts, inconsistent row widths, duplicate headers and non-decimal values cannot establish exact totals. Use plain decimal numbers with up to nine fractional digits.
 - PNG, JPEG, WebP and GIF inputs use a metadata-free JPEG preview, up to 1600 px on either side. Only the first frame is used. Uploaded PDFs missing a text layer can use native PDF input on the selected OpenAI, Anthropic or Google model. Availability depends on the model. The chat-completions gateway and linked library PDFs use extracted text. Do not include secrets. Files can be sent to the configured model provider.
@@ -174,11 +166,11 @@ An answer sent through `POST /work/:id/decisions` has role `decision`. Its `repl
 
 Each pending question has its own work ID, revision and fence. A client can display `work.question.options` as buttons and keep a free-text input available. The first option is a suggestion. Nothing is submitted automatically. Send `{"decision":"answer","expectedRevision":1,"expectedFence":1,"option":2}` using the displayed values at `POST /work/:id/decisions`. The option index starts at one. For custom text, replace `option` with `answer`.
 
-Reply directly with text, an option number or a file. Pro evaluates the reply against the pending question. Legacy projects also support `/answer your text`. Questions never approve an action. Independent work can continue while a question waits.
+Reply directly with text, an option number or a file. The primary evaluates the reply against the pending question. Questions never approve an action. Independent work can continue while a question waits.
 
 ## Scheduled work
 
-Ask the employee to run a task at a future time. The employee presents a single proposal with the exact brief, first occurrence and rule. Only the sponsor can approve this proposal through the existing decision route. A scheduled occurrence or file cannot schedule more work. For direct API creation send a keyed request to `POST /schedules`.
+Ask the agent to run a task at a future time. The agent presents a single proposal with the exact brief, first occurrence and rule. Only the sponsor can approve this proposal through the existing decision route. A scheduled occurrence or file cannot schedule more work. For direct API creation send a keyed request to `POST /schedules`.
 
 ```json
 {
@@ -193,11 +185,11 @@ Ask the employee to run a task at a future time. The employee presents a single 
 
 ISO weekdays run from Monday (1) through Sunday (7). Local-clock rules skip a nonexistent minute and use only the first instance of a repeated minute. For a single run or fixed interval, replace both calendar fields with an absolute `nextAt` and optional `intervalMinutes`. Use `until` for an inclusive absolute cutoff and `remaining` to limit actual starts. Missed occurrences coalesce. An unresolved run prevents overlapping copies of that schedule.
 
-Ask what is scheduled or send `/schedules` for the next ten entries without a provider call. The authorized snapshot lists active schedules with `lastRunId` and `lastAt`. Disabling a schedule stops future starts. Use run control separately to cancel work already admitted.
+Ask what is scheduled to see upcoming work. The primary can page through current schedules. The authorized snapshot lists active schedules with `lastRunId` and `lastAt`. Disabling a schedule stops future starts. Use run control separately to cancel work already admitted.
 
 ### Task checks and quiet watches
 
-With project search delegated, ask “Which of my tasks are overdue?” for a live list. The legacy router can return a board check directly. Pro reads the same scoped board evidence and authors the report. A planner can also use a `task_check` step as evidence for a more involved request. The model can propose a recurring watch in conversation. The owner must review its exact filter and timing before it starts, including when automatic review is enabled.
+With project search delegated, ask “Which of my tasks are overdue?” for a live list. The primary can request a `task_check` step and write a report from the current scoped board evidence. The model can propose a recurring watch in conversation. The owner must review its exact filter and timing before it starts, including when automatic review is enabled.
 
 In **Settings → Agents → Scheduled briefs**, choose a read-only task check to schedule it directly. For example, this body for `POST /schedules` checks the owner's overdue tasks on weekday mornings.
 
@@ -215,8 +207,9 @@ In **Settings → Agents → Scheduled briefs**, choose a read-only task check t
 
 - Choose `open`, `today` or `overdue` for this project, or `my_open`, `my_today` or `my_overdue` for the owner's assignments. The server derives the displayed label from the filter. It never executes the supplied `brief` for a watch. The supported report languages are `en`, `uz` and `ru`. Omitting `watch` preserves ordinary scheduled work.
 - Checks cover original tasks on this board. They exclude deleted, archived and explicitly completed tasks. They never infer completion from a workflow column or execution status. A timed deadline uses its pinned instant. A date-only task becomes overdue after its calendar day in the selected timezone.
-- The first successful check posts a report, including a zero count. Subsequent reports require a change to the matching set, a title, a deadline or the owner's assignment, including the last match disappearing. Every match contributes to the comparison. Reports link up to ten examples and omit descriptions. Checks run at the selected times and cannot reconstruct changes that were reversed between checks.
-- Recurring checks use no model calls. An unchanged check advances the schedule without a message or run. It counts against `remaining`. The settings view shows `checkedAt`, `matchCount`, consecutive `quietChecks` and the last report link. `lastAt` identifies the scheduled time and `lastStartedAt` records when the worker actually began. Removing project search disables existing watches. Restoring it leaves them disabled.
+- The first successful check triggers a report, including a zero count. Subsequent reports require a change to the matching set, a title, a deadline or the owner's assignment, including the last match disappearing. Every match contributes to the comparison. Reports link up to ten examples and omit descriptions. Checks run at the selected times and cannot reconstruct changes that were reversed between checks.
+- An unchanged check advances the schedule without a model call, message or run. It counts against `remaining`. The settings view shows `checkedAt`, `matchCount`, consecutive `quietChecks` and the last report link. `lastAt` identifies the scheduled time and `lastStartedAt` records when the worker actually began. Removing project search disables existing watches. Restoring it leaves them disabled.
+- For the first check and later changes, the primary writes the report from the board snapshot. A completed check alone does not confirm delivery.
 - A failed start preserves the pending occurrence and the last successful comparison. The schedule exposes `failedAt`, `failureCount` and `retryAt`. Delays grow from 30 seconds to 15 minutes. A successful start clears these fields. `previousOpen` means the prior occurrence needs to finish or be resolved before the next can start.
 
 ## Background run history
@@ -227,37 +220,17 @@ Open **Background work** in the inbox or **View run details** on a reply. **Work
 
 The run records `createdAt`, `updatedAt`, `policyRevision`, `origin` and for scheduled work the nominal `scheduledFor`, timezone and schedule ID. Its `activity` returns the latest 32 milestones in order, with `activityTruncated` when earlier entries exist. The log stores structured transitions and known reason codes. It excludes prompts, private reasoning, approval payloads and arbitrary output. Inaccessible step details are hidden. No historical milestones are inferred for work that predates the migration.
 
-Call counts reflect reservations, including retries, review requests and calls carried from earlier revisions. Step token figures come from individual model responses. Provider billing requires separate provider records. A scheduled retry records an intention to retry. Look for later attempts, delivered outputs or Session acknowledgement to confirm the outcome.
+Call counts track dispatches, retries and reviews in each revision. Step token figures come from individual model responses. Provider billing requires separate provider records. A scheduled retry records an intention to retry. Look for later attempts, delivered outputs or Session acknowledgement to confirm the outcome.
 
 ## Chat and execution
 
-The first reply and routing details in the next two subsections apply to legacy projects. The approval checks apply to both engines.
+Send a keyed brief and keep its receipt. The API saves the owner message and a durable job, then returns without waiting for inference. Use `replyToId` for a particular quote. Use `mode: "work"` for an explicit assignment, or `mode: "chat"` and `mode: "status"` for read-only questions. A revision with `expectedRevision` keeps unaffected work and invalidates changed dependents.
 
-### The first reply
+The primary can use `message.search`, `message.read`, `goal.list`, `goal.inspect`, `memory.search`, `schedule.list`, `work.list` and `work.read`. With project search, it can page through `project.search` and read a full task, article or private draft through `project.read`. Exact Session, file, delivery and upload tools depend on current grants and the kind of work. Use the returned `nextOffset` for a subsequent page.
 
-A normal request omits `mode`. The API saves the owner's message and a routing job, then returns a stable intake receipt. It does not wait for a provider. Read the subsequent conversation by `messageId` or `runId`. The initial topic and revision are the intake values. After interpretation the same message and run can belong to an existing topic at a newer revision. Retrying the same request ID returns the original receipt.
+Older observations and lengthy dependency results are compacted as the prompt grows. The request and quoted message stay in scope. The primary can retrieve omitted findings and exact keys from durable records. If a provider rejects the context, a retry must send a smaller prompt. Repeating an identical read and unchanged result first signals repetition, then stops that loop with `MODEL_NO_PROGRESS`. A different query, page or changed record can continue. An unavailable model produces status and retry information without an invented chat response.
 
-An assignment starts with an employee message about the requested outcome, or a concrete question if the employee needs an essential detail. The acknowledgement and the new work become visible in the same database commit. Receipts use `kind: "acknowledgement"` and `role: "employee"` so clients can distinguish them from the final delivery. No worker can claim that plan before its message exists. Explicit work, scheduled occurrences and brief revisions also acknowledge the request. A question can wait for an answer without reserving a provider slot. The response is visible in the conversation, not a repeating progress card.
-
-### Routing and continuity
-
-- An explicit `clarify` decision asks the owner immediately. The server supplies the wording and any numbered choices from the owner's open assignments. It ignores model-provided questions, options and instructions on this decision. When a reply identifies one assignment, the agent can ask what the owner wants to do with it.
-- On an unusable routing response, the standard retry includes format guidance and a safe clarification example. Malformed JSON records `MODEL_JSON_INVALID`. A JSON value that fails decision validation records `MODEL_RESPONSE_INVALID`. If the selected planner still returns unusable or truncated output on retry, the server asks for clarification in the request's language, finishes the conversation turn and leaves all assignments untouched. The resulting question requires no further model call. Refusals, access checks, outages and failures after routing keep their own handling.
-- The configured planning model receives the latest request, an optional quote, a short recent history, and turn-local labels for up to 12 active and four recent completed assignments. A direct quote can identify an older initiative. The backend checks the target, owner, current version, state, and any selected workstream again when the response arrives. A later owner instruction cannot appear in an earlier routing request.
-- The model chooses conversation, read-only lookup, live status, recent activity, assignment, revision, answer to a pending question, single-assignment cancellation or clarification. A low-confidence write, unrelated target or ambiguous correction leaves work alone. The confidence gates (0.80 for new work, revisions and answers, 0.95 for cancellation) are conservative defaults, not measured probabilities. A reply can resolve a numbered choice without repeating the change. The previous conversational reply can be referenced when turning it into a deliverable. Tool payloads and saved memories cannot approve a review.
-- When the owner refers to an earlier upload, the router can return an opaque label for one of up to twelve recent private files. A reply to an open question can also refer back to a recent upload outside that topic. The server verifies the original owner, agent, sequence and file version. A managed Session must still name the file explicitly and receive owner review. Unavailable files stop dependent steps.
-- Questions about a specific failure can use the read-only writer. It sees the current step, cause, attempts, planning counts and up to eight recent failure events from the selected revision. Recovered steps are identified separately. If a model cannot respond, the server gives a private explanation using the selected work record. The work panel and chat count the same steps, including finished planning rounds. A step count describes activity and does not measure completion of a deliverable.
-- The employee name identifies the speaker. The router and read-only chat see both sides of a status exchange, so a follow-up like “Do you want one?” can refer to the last mention of assignments. An offer of work alone leaves the employee in chat. A concrete brief still requires an acknowledgement or a question before execution.
-- `mode: "work"`, a revision with `expectedRevision`, `mode: "chat"` and `mode: "status"` remain available to API clients. Use `/status` for a direct, model-free read even during a provider outage. A natural-language status request uses the router and then reads live records. Fresh request IDs get fresh snapshots. Explicit chat has no action dispatcher.
-- A general question about recent work shows up to three verified completions from the past seven days and current availability or live progress. A natural-language status question with no active jobs can include the latest delivery. The recap uses the owner's original brief, recorded outcomes and local calendar dates. Only this employee's deliveries are eligible. The backend rechecks references and excludes stale results. This read adds no targets for editing or cancellation.
-- In the employee composer, type `:hell` to suggest 👋. Use the arrow keys to choose an emoji, Enter or Tab to insert it, and Escape to dismiss the list. Selecting an emoji keeps the message in the editor.
-- A question-only plan automatically continues once answered. A planner may set `resume: true` on a read-only set of search, page and question steps to decide what comes next from the results. The planner reuses completed evidence for duplicate steps and preserves dependencies. After a repeated proposal or two searches-only rounds with no new evidence, the first planning attempt can request one correction. Continued repetition stops with an explanation. A bounded source window prioritizes selected uploads, exact references, media files and fresh evidence. A single final analysis that already consumes the preceding work is delivered directly. If a routed assignment specifically requires a file, draft or task, a prose answer cannot satisfy that requirement. An incomplete plan is returned for correction before any step is started.
-- A selective correction keeps unaffected steps and invalidates their affected dependents. Live specialist guidance stays bound to the selected turn. The managed Claude editor applies owner changes before export and requires a fresh preview. On a follow-up edit the server verifies the previous PNG against its pinned digest and provides a scaled reference to the same selected image worker. Completed employee drafts update the same article only if the previous title and body still match. Verified media corrections reuse the same task, job and file, pin the previous revision as input, and append a new revision. Human edits, moved files and unverified effects require reconciliation. A saved file and the inbox receipt commit together.
-- Use a direct memory command or the note editor to save private notes. Casual remarks do not silently become policy.
-
-Routing uses the selected planner by default. Each project employee can opt into [OpenAI Decisions or Gemini Decisions](employee-decisions.md) independently of the native planner. When backup sharing is enabled, the worker can try the other service once if it can process the complete input. A refusal stops classification. Gateway installations stay on the gateway.
-
-On Pro, the service can suggest which open question a reply answers. The planner still selects the change and the worker rechecks the question before resuming it. An optional comparison for **Approve for me** runs separately from the live reviewer and cannot approve a task. The [pilot plan](employee-pro-decisions-pilot.md) describes how to measure these choices.
+The optional [decision service](employee-decisions.md) can suggest which open question an owner answered. The primary still selects the change. The worker rechecks the question, access and versions. A comparison for automatic review is advisory and has no authority to release work.
 
 ### Approvals
 
@@ -277,9 +250,9 @@ When a group needs clarification, expand **Review Image Editor assignments** to 
 
 This approach takes the separation between an acting agent and its reviewer from [Codex's approval configuration](https://github.com/openai/codex/blob/main/codex-rs/core/config.schema.json) and [OpenAI's automatic review guide](https://developers.openai.com/api/docs/guides/agents-api/sessions/approvals). ProboxAI uses its own provider and native application permissions. It does not run a second CLI or delegate a human's identity to a model.
 
-The project detail returns only the authorized sponsor’s employee name and avatar key. The sidebar and breadcrumb use the saved name. The avatar picker supports five presets, initials and a custom PNG/JPEG. The browser takes a square thumbnail from the center of a file up to 5 MiB. A settings write accepts a preset or a thumbnail up to 192 px and 48 KiB. Omitting `avatar` retains the previous choice. The server normalizes uploads and stores one private thumbnail separately from the work queue. Replacing a photo revokes its previous URL. Changing only appearance leaves active leases intact.
+The project detail returns only the authorized sponsor’s agent name and avatar key. The sidebar and breadcrumb use the saved name. The avatar picker supports five presets, initials and a custom PNG/JPEG. The browser takes a square thumbnail from the center of a file up to 5 MiB. A settings write accepts a preset or a thumbnail up to 192 px and 48 KiB. Omitting `avatar` retains the previous choice. The server normalizes uploads and stores one private thumbnail separately from the work queue. Replacing a photo revokes its previous URL. Changing only appearance leaves active leases intact.
 
-The default `PROBOXAI_EMPLOYEE_LANE=both` reserves two routing slots, two chat slots and four work slots. Tune `PROBOXAI_EMPLOYEE_ROUTE_CONCURRENCY`, `PROBOXAI_EMPLOYEE_CHAT_CONCURRENCY` and `PROBOXAI_EMPLOYEE_CONCURRENCY` individually. Routing runs in the chat process. For process isolation, disable embedded consumption on the API and use two supervised processes with the same database and provider configuration.
+The default `PROBOXAI_EMPLOYEE_LANE=both` reserves two intake slots, two legacy chat slots and four work slots. Tune `PROBOXAI_EMPLOYEE_ROUTE_CONCURRENCY`, `PROBOXAI_EMPLOYEE_CHAT_CONCURRENCY` and `PROBOXAI_EMPLOYEE_CONCURRENCY` individually. Primary intake runs in the chat process. For process isolation, disable embedded consumption on the API and use two supervised processes with the same database and provider configuration.
 
 ```sh
 # Run each command in a separate service.
@@ -291,27 +264,25 @@ The work process owns scheduled intake and stop reconciliation. Both use the exi
 
 ## Private project memory
 
-Open **Project memory → New note** to save a preference, procedure, fact or decision. On legacy projects, a top-level `/remember <text>` or `Remember that …` in the conversation saves a fact without calling a model. The transcript keeps a receipt with a source link. An unquoted note command keeps its content in one place. Existing notes retain their links to source messages.
+Open **Agent options → Project memory → New note** to edit a preference, procedure, fact or decision. The owner can also ask the agent to remember, correct or forget something. Explicit note changes verify the requesting owner, exact text and revision.
 
-Notes belong to the current employee, project and sponsor. Up to eight pinned notes and four matching recent notes accompany a brief. A note has a title, up to 2,000 characters of text, a revision and an optional owner message. The current human request wins. Memory cannot confer permission. Obvious credentials are rejected, but owners must keep secrets out of notes. Changes invalidate derived citations. Forgetting deletes the note and its indexed chunks. This does not undo committed tasks, erase original conversations, or revoke a model request already sent.
+On each turn, the worker ranks authorized evidence across this owner’s topics for this project. Pinned notes, linked rules and relevant matches can accompany the request automatically. Additional notes and conversations remain searchable. Matching includes English, Russian and Uzbek vocabulary. The original transcript stays in its private store. An older conversation can help with continuity without becoming a standing instruction. Replies based on restricted evidence require renewed access to their sources. Even an empty board report depends on continued project search access.
 
-Legacy commands such as `/remember preference: Use short summaries` also accept `procedure`, `decision` and `fact`. Repeating the same note reuses it. Reply to the current memory receipt with `/correct replacement text` or `/forget`. These commands check the exact version and need no provider. Explicit preferences can be used across topics. Related English, Russian and Uzbek terms can recall the same note.
-
-With delegated search, up to three relevant answers from completed work can accompany a new request as dated examples. These are retrieved from the original decision, never granted as new permissions. Superseded assignments and answers based on other private evidence are excluded.
+A note has a title, up to 2,000 characters of text, a revision and an optional owner message. Memory cannot confer authority. Keep credentials out of notes. Changes invalidate derived citations. Forgetting deletes the note and its indexed chunks. It cannot undo committed tasks, erase separate conversations or retract a provider request already sent.
 
 ## Rolling out task watches and run history
 
-Drain old schedule consumers before enabling watches. Older workers would interpret a watch label as a work instruction. Apply `20261221093000_employee_activity_and_watches` after the existing employee migrations, generate the matching Prisma client, and release the matching API, chat and work processes before the frontend. Check `runtime.taskWatches` and `runtime.runIndex` in the owner's snapshot. Before reverting to a worker without watch support, disable all watches. Existing schedules keep their cadence.
+Drain old schedule consumers before enabling watches. Older workers would interpret a watch label as a work instruction. Apply `20261221093000_employee_activity_and_watches` after the existing agent migrations, generate the matching Prisma client, and release the matching API, chat and work processes before the frontend. Check `runtime.taskWatches` and `runtime.runIndex` in the owner's snapshot. Before reverting to a worker without watch support, disable all watches. Existing schedules keep their cadence.
 
 Run `pnpm test:employee` on the backend with disposable PostgreSQL. Set `EMPLOYEE_BROWSER_CHECKOUT` to a built frontend checkout to include the connected Chrome test. The frontend's `node scripts/test-employee-inbox-browser.mjs` covers keyboard access, narrow layouts, approval conflicts, history navigation and the schedule form using synthetic records.
 
 ## Deploying attachment and calendar support
 
-Apply `20261215090000_employee_attachments_and_calendar` after the earlier employee migrations. Include `scripts/employee-document.mjs` with the release. Use the locked packages and regenerate Prisma. Upgrade the API and all consumers together before accepting new work kinds. Verify `runtime.attachments`, upload a small synthetic CSV, inspect the download and confirm that another member cannot retrieve it. Run `pnpm test:employee` for the disposable database and simulated provider exercises. The examples here do not enable any production schedules.
+Apply `20261215090000_employee_attachments_and_calendar` after the earlier agent migrations. Include `scripts/employee-document.mjs` with the release. Use the locked packages and regenerate Prisma. Upgrade the API and all consumers together before accepting new work kinds. Verify `runtime.attachments`, upload a small synthetic CSV, inspect the download and confirm that another member cannot retrieve it. Run `pnpm test:employee` for the disposable database and simulated provider exercises. The examples here do not enable any production schedules.
 
 ## Verifying the minor release
 
-The change from 0.4.19 to 0.5.0 adds persistent conversation, review and memory operations to the employee API. A sponsor can answer a question and get a finished article, request a correction to that article, and ask for status while the work slot is occupied. The new review policy can pass, escalate and decline different proposals under the same mandate. These are new capabilities. Reduced round trips and avoiding a redundant summary are separate performance improvements.
+The change from 0.4.19 to 0.5.0 adds persistent conversation, review and memory operations to the agent API. A sponsor can answer a question and get a finished article, request a correction to that article, and ask for status while the work slot is occupied. The new review policy can pass, escalate and decline different proposals under the same mandate. These are new capabilities. Reduced round trips and avoiding a redundant summary are separate performance improvements.
 
 Run the comparison from a Git checkout of the candidate with the annotated v0.4.19 tag, Node, pnpm and PostgreSQL tools available. Prepare the old tag in an empty directory outside the working source tree. Use the same locked dependencies and generate the appropriate Prisma client for each tree. The following commands run locally in Bash.
 
@@ -330,11 +301,11 @@ Inspect `artifacts/employee-comparison.json` for exact operations, logical reque
 
 ## Patching v0.5.0 on app2
 
-Use the [v0.5.1 patch](../deploy/app2-release-0.5.1.sh) from the verified tag with the full release commit. The service user prepares and tests the archive while the previous API remains online. Pending migrations or active turns and employee leases prevent activation. A failed local start or health check triggers restoration of the previous runtime. The script verifies the selected commit and both local and public health. Rerunning the same pin on v0.5.1 only verifies it. No migration or provider call is required.
+Use the [v0.5.1 patch](../deploy/app2-release-0.5.1.sh) from the verified tag with the full release commit. The service user prepares and tests the archive while the previous API remains online. Pending migrations or active turns and agent leases prevent activation. A failed local start or health check triggers restoration of the previous runtime. The script verifies the selected commit and both local and public health. Rerunning the same pin on v0.5.1 only verifies it. No migration or provider call is required.
 
 ## Upgrading from v0.4.19
 
-Stop all old consumers before the cutover and take a verified database backup. The employee changes require `20261213000000_employee_chat_memory_search`, `20261213010000_employee_and_library_identity`, then `20261214000000_employee_action_review`. Review the exact pending migration list in the intended release archive. The standalone Video Plugin migration is outside this release. Regenerate Prisma, build the same release for the API and workers, and ship the frontend after the API. Confirm `/api/v1/health/ready`, OpenAPI version `0.5.0`, the `autoReview` setting and the `runtime.semanticRouting`, `runtime.separateChat` and `runtime.autoReview` flags. Keep the existing provider and managed Image Editor configuration. Search embeddings, public browsing and OpenAI Decisions are optional.
+Stop all old consumers before the cutover and take a verified database backup. The agent changes require `20261213000000_employee_chat_memory_search`, `20261213010000_employee_and_library_identity`, then `20261214000000_employee_action_review`. Review the exact pending migration list in the intended release archive. The standalone Video Plugin migration is outside this release. Regenerate Prisma, build the same release for the API and workers, and ship the frontend after the API. Confirm `/api/v1/health/ready`, OpenAPI version `0.5.0`, the `autoReview` setting and the `runtime.semanticRouting`, `runtime.separateChat` and `runtime.autoReview` flags. Keep the existing provider and managed Image Editor configuration. Search embeddings, public browsing and OpenAI Decisions are optional.
 
 For app2, use the [v0.5.0 cutover](../deploy/app2-release-0.5.0.sh) from the verified release after publication. The default `--inspect` builds and checks the pinned archive while the previous API remains online. It checks the installed commit, migration history and worker configuration. The separate `--deploy` operation drains the embedded worker, verifies a database backup, migrates and checks local and public health. Do not use this single-service rollout with separately supervised consumers.
 
@@ -342,16 +313,16 @@ Do not point pre-0.5 workers at a database with new chat, review or continuation
 
 ## Running an installation
 
-1. Apply `20261212020000_employee_continuity` after the model routes migration. Stop old consumers during cutover. The migration releases unapplied legacy budget and transient model waits for current runs. A restarted consumer can immediately make billable calls. Existing employees retain per-action review until the sponsor chooses unattended operation. Assign `employees.manage-own` and `projects.read` to eligible project members through workspace role management. Each delegated operation also requires its native permissions.
-2. Use the same provider keys on the server and any dedicated worker. The planner and analysis worker can use different providers. The shared catalog determines which active, available, unexpired models are offered.
+1. Follow the [upgrade procedure](#upgrade). Assign `employees.manage-own` and `projects.read` to eligible project members. Each operation also requires its native permissions.
+2. Use the same provider configuration on the API and workers. The shared catalog determines which active, available, unexpired models are offered.
 3. Run the built API normally for an embedded queue consumer. For a dedicated process, set `PROBOXAI_EMPLOYEE_WORKER=off` on API replicas and use `pnpm start:employee` for the consumer. Both read the same PostgreSQL database. Replicas executing managed Sessions also need the same managed storage and installation configuration.
-4. In **Settings → Agents**, select the project and models, provide a name and mandate and select capabilities. Use the approvals selector for Tasks and Sessions. Saving a setting can wake pending actions. Pause and cancellation still fence work. Private drafting and analysis run without an open browser.
+4. In **Settings → Agents**, select the project, primary model and two priorities, provide a name and mandate and select capabilities. Use the approvals selector for Tasks and Sessions. Saving a setting can wake pending actions. Pause and cancellation still fence work. Private drafting and analysis run without an open browser.
 
 ### Continuous operation
 
 The queue survives restarts in PostgreSQL. Workers listen on `probox_employee_ready` with one session-bound database connection each. Transaction commits send a payload-free wakeup. A two-second sweep covers missed notifications, delayed retries, schedules and abandoned leases. Use a direct or session-pooled database connection for low latency. The dispatch pool claims independent ready items in one statement and replenishes a free slot immediately. `PROBOXAI_EMPLOYEE_CONCURRENCY` sets simultaneous dispatches per process and defaults to four. Additional requests stay queued.
 
-There is no daily, per-request or workspace call quota. The old `maxCalls` and `dailyCalls` inputs are ignored. Zero on the corresponding settings and run limit means unmetered. Usage and attempts remain visible. Provider pricing, rate limits, installation availability, connector permissions and any project video spend policy continue to apply. There is no fixed number of schedules or open requests. See [Scheduled work](#scheduled-work) for recurrence and overlap behavior.
+New runs record `limit: 0`. App-level daily, revision and tool-call budgets are retired. Provider pricing, model capacity, rate limits, connector permissions and project video policies still apply. Owners can pause or cancel work. See [Scheduled work](#scheduled-work) for recurrence and overlap behavior.
 
 An authorized inbox or anchored message GET returns a `version`. Pass it as `sinceVersion` on a subsequent read of that same view. The server rechecks access and evidence, then returns only `{version, unchanged: true}` for an exact match. Discard the previous snapshot on identity, project or anchor changes.
 
@@ -363,19 +334,19 @@ An authorized inbox or anchored message GET returns a `version`. Pass it as `sin
 | Anthropic       | `ANTHROPIC_API_KEY` | [Messages](https://platform.claude.com/docs/en/api/messages/create)                         |
 | Google DeepMind | `GEMINI_API_KEY`    | [Gemini generateContent](https://ai.google.dev/api/generate-content)                        |
 
-Keep credentials in the service environment. Server-side calls use the selected provider’s fixed endpoint. The employee never reads interactive Codex sign-in data. Set `PROBOXAI_EMPLOYEE_PROVIDER` to `deepmind`, `openai` or `anthropic` to choose the initial provider. Without an override, the first provider in that order with a shared key and an eligible model supplies its catalog default. The optional initial `PROBOXAI_EMPLOYEE_PLANNER_MODEL` and `PROBOXAI_EMPLOYEE_WORKER_MODEL` values are raw model IDs for that provider. A particular agent can use any eligible combination from the two menus.
+Keep credentials in the service environment. Server-side calls use the selected provider’s fixed endpoint. The agent never reads interactive Codex sign-in data. Set `PROBOXAI_EMPLOYEE_PROVIDER` to `deepmind`, `openai` or `anthropic` to choose the initial provider. Without an override, the first provider in that order with a shared key and an eligible model supplies its catalog default. The optional `PROBOXAI_EMPLOYEE_PLANNER_MODEL` is a raw model ID for that provider. Keep the old worker setting only for compatible pre-upgrade jobs.
 
-`GET /employee` returns `runtime.models` with provider labels and qualified keys. The runtime booleans describe configuration. Use the live check below to confirm account access. `PUT /employee` accepts `plannerModel` and `workerModel` keys such as `deepmind:gemini-3.5-flash-lite`. Set `workerModel` to null to use the planner for writing. Older clients may omit both fields and keep the saved selection. Native defaults are saved with the employee or on the first reservation by an existing employee. Later calls and user-requested retries use the saved models. No automatic provider failover occurs.
+`GET /employee` returns `runtime.models` with provider labels and qualified keys. `PUT /employee` accepts a qualified `plannerModel`. Omitting it preserves the saved primary. Native defaults are saved with the agent or on its first reservation. Agent model calls never silently fail over to another provider.
 
 Existing Chat Completions gateways remain supported in gateway-only mode. Configuring `PROBOXAI_EMPLOYEE_MODEL_URL` or `PROBOXAI_EMPLOYEE_MODEL_KEY` selects that mode. It requires a valid HTTPS or loopback URL and an explicit planner model. Only the gateway-specific key can be sent there. Leave both gateway settings unset for the shared providers. See [.env.example](../.env.example).
 
 ### Verify and recover
 
-From the built release with the worker's environment, run `pnpm check:employee` to inspect catalog availability without calling a model. Use `pnpm check:employee --live` for one synthetic call per configured provider, or `pnpm check:employee --live deepmind:gemini-3.5-flash-lite` for one selected model. This explicit operator test incurs provider usage outside employee budgets and reads only the model catalog. It prints model names and safe results.
+From the built release with the worker's environment, run `pnpm check:employee` to inspect catalog availability without calling a model. Use `pnpm check:employee --live` for one synthetic call per configured provider, or `pnpm check:employee --live deepmind:gemini-3.5-flash-lite` for one selected model. This explicit operator test incurs provider usage and reads only the model catalog. It prints model names and safe results.
 
-A missing model or executor queues its step for another configuration check without consuming calls. Timeouts, rate limits and failed authentication back off durably. Malformed or truncated responses block on the second or later attempt, so an unusable response cannot keep a conversation retrying indefinitely. See [agent failure notifications](./notifications.md#agent-failures) for the alert and recovery rules. A saved model change wakes affected calls. The inbox reports the failure category, attempt count and next retry. Native writing returns text directly. Planning and legacy gateways keep their JSON contracts. Token allowance expands on retries within the selected model's capacity. Native destinations still validate their own content. Provider refusals, changed evidence, revoked authority and ambiguous external effects cannot be treated as successful work.
+A missing model or executor queues its step for another configuration check without consuming calls. Timeouts, rate limits and failed authentication back off durably. When a model returns unusable content, the worker can request a correction and then block the step or ask for clarification. A malformed provider envelope can still trigger a dependency retry. See [agent failure notifications](./notifications.md#agent-failures) for the alert and recovery rules. A saved model change wakes affected calls. The inbox reports the failure category, attempt count and next retry. Native writing returns text directly. Planning and legacy gateways keep their JSON contracts. Token allowance expands on retries within the selected model's capacity. Native destinations still validate their own content. Provider refusals, changed evidence, revoked authority and ambiguous external effects cannot be treated as successful work.
 
-The planner emits an ordered dependency graph. PostgreSQL owns message deduplication, claim leases, approval versions and effect receipts. A mandate change invalidates pending work. Future scheduled briefs use the new mandate and current permissions. A selective revision preserves unrelated work and invalidates downstream decisions. A Session wakes its parent when its terminal state commits. A valid lease and continued authority replace the previous 15-minute Session timeout.
+The primary emits an ordered dependency graph. PostgreSQL owns message deduplication, claim leases, approval versions and effect receipts. A mandate change invalidates pending work. Future scheduled briefs use the new mandate and current permissions. A selective revision preserves unrelated work and invalidates downstream decisions. A Session wakes its parent when its terminal state commits. A valid lease and continued authority replace the previous 15-minute Session timeout.
 
 ## Delegated AI Sessions
 
@@ -395,7 +366,7 @@ To steer a running Session, revise its brief and select the workstream. The work
 
 ### Managed media
 
-The planner receives installed tools through `sessionTools`. Image Editor and Video exports keep their Project Files job, pinned revisions and existing plugin requirements. To provision a new destination the agent can request a new task and job together. Selecting private attachments requires owner review. Project Files read and write grants and `sessions.manage` apply to media delivery. A changed installation or grant invalidates the assignment.
+The primary receives installed tools through `sessionTools`. Image Editor and Video exports keep their Project Files job, pinned revisions and existing plugin requirements. To provision a new destination the agent can request a new task and job together. Selecting private attachments requires owner review. Project Files read and write grants and `sessions.manage` apply to media delivery. A changed installation or grant invalidates the assignment.
 
 The broker checks the assigned output name, verifies PNG or MP4 content and binds its size and digest to the managed workspace checkpoint. Project Files verifies the selected bytes and saves a keyed revision under the job. Unattended delivery still requires a verified export.
 
@@ -405,13 +376,13 @@ Jobs saved before per-Session selection retain their original execution path. Th
 
 #### Claude and Image Editor
 
-From v0.4.19 an installation can set `PROBOXAI_EMPLOYEE_IMAGE_WORKER` to the exact local Docker ID of its tested `PROBOXAI_PLUGIN_IMAGE` on the rootless Unix socket. This enables the managed Image Editor for employees whose selected writing model is an eligible Anthropic model. The worker process has a fresh profile, read-only pinned inputs, one managed workspace and no network. The API sends the assignment, approved tool definitions, results and visual previews to the selected Claude model using the shared key. This path supports deterministic local image work and PNG export. It never switches providers. The API reports `runtime.imageSessions` separately from general coding availability.
+From v0.4.19 an installation can set `PROBOXAI_EMPLOYEE_IMAGE_WORKER` to the exact local Docker ID of its tested `PROBOXAI_PLUGIN_IMAGE` on the rootless Unix socket. This enables the managed Image Editor for agents with an eligible Anthropic primary or a retained legacy image route. The worker process has a fresh profile, read-only pinned inputs, one managed workspace and no network. The API sends the assignment, approved tool definitions, results and visual previews to the selected Claude model using the shared key. This path supports deterministic local image work and PNG export. It never switches providers. The API reports `runtime.imageSessions` separately from general coding availability.
 
 For the historical v0.4.18 to v0.4.19 upgrade only, use the [image rollout](../deploy/app2-release-0.4.19.sh) with the exact backend commit, approved worker ID and queued message ID. The rollout runs the normal pinned backend upgrade, then checks grants, model availability, the actual editor over stdio, preview and export, and the Claude token-count endpoint with a synthetic prompt. The provider probe does not include the owner's brief. Enabling the worker can start billable Claude calls for eligible queued image work. Read back the existing delivery with `node scripts/employee-image-status.mjs MESSAGE_ID` from the configured release. It compares the committed revision to the checked output. Repeating this read never submits a new brief.
 
 ## Optional local search pilot
 
-The deterministic route is always available. Exact typed IDs such as `task:<uuid>`, project links, old message anchors and curated feature names bypass dense ranking. The scope is the authenticated employee in one project. Sources include the inbox, explicit decisions, private memory and drafts, published articles, project tasks, Marketing files and jobs, assigned non-managed Session prompts and completed assistant snapshots. Managed checkpoints keep their own evidence checks. Tool traces, encrypted inputs and private reasoning are excluded.
+The deterministic route is always available. Exact typed IDs such as `task:<uuid>`, project links, old message anchors and curated feature names bypass dense ranking. The scope is the authenticated agent in one project. Sources include the inbox, explicit decisions, private memory and drafts, published articles, project tasks, Marketing files and jobs, assigned non-managed Session prompts and completed assistant snapshots. Managed checkpoints keep their own evidence checks. Tool traces, encrypted inputs and private reasoning are excluded.
 
 The API returns a trace ID, status (`ok`, `no_match`, `degraded`, `unavailable`), and items with revision, source link, excerpt and match reason. The index contains no copied text. A scope join checks the live revision and content hash before ranking. A fresh authorized read hydrates the chosen passages. Model inputs are bounded, treated as untrusted and rechecked at delivery. Keep access logs free of query strings.
 
@@ -426,9 +397,9 @@ python3.12 -m venv .venv-e5
 .venv-e5/bin/python deploy/employee-search/worker.py --model-dir "$E5_MODEL_DIR"
 ```
 
-1. Configure the same private `PROBOXAI_E5_TOKEN` (32–256 URL-safe characters) and optional `PROBOXAI_E5_PORT` (default 8997) on the encoder and local clients. Set `PROBOXAI_SEARCH_PROJECTS` to the selected project UUIDs separated by commas. Only employees with delegated search are indexed. No remote encoder URL is accepted.
-2. Start with `PROBOXAI_SEARCH_MODE=shadow` on the API, employees and indexer. Run `node dist/employees/employee-index.main.js --once` for an initial backfill, then supervise `pnpm start:search` for ongoing indexing. The indexer publishes a complete source atomically after rechecking access and content. Scope changes block old vectors immediately. Old generations are preserved separately.
-3. The encoder can reuse up to 128 recent numerical query embeddings for 60 seconds, partitioned by employee and project. A process-local keyed digest identifies each input. Source text, search hits and permissions are never cached in the encoder. The CPU reference uses FP32, exactly one query or passage prefix, 384-token windows with overlap and heading breaks, mask-aware mean pooling and L2 normalization. Each encoded input is checked against 512 tokens. The database stores 768 float32 values per chunk. Exact scoped ranking uses pgvector when installed in the public schema. Otherwise the API scans authorized vectors locally. A two-minute cache holds up to 8,192 numerical vectors keyed by employee, generation and content identity. It never supplies eligibility or text. Set `PROBOXAI_SEARCH_PGVECTOR=off` to force the portable path.
+1. Configure the same private `PROBOXAI_E5_TOKEN` (32–256 URL-safe characters) and optional `PROBOXAI_E5_PORT` (default 8997) on the encoder and local clients. Set `PROBOXAI_SEARCH_PROJECTS` to the selected project UUIDs separated by commas. Only agents with delegated search are indexed. No remote encoder URL is accepted.
+2. Start with `PROBOXAI_SEARCH_MODE=shadow` on the API, agent workers and indexer. Run `node dist/employees/employee-index.main.js --once` for an initial backfill, then supervise `pnpm start:search` for ongoing indexing. The indexer publishes a complete source atomically after rechecking access and content. Scope changes block old vectors immediately. Old generations are preserved separately.
+3. The encoder can reuse up to 128 recent numerical query embeddings for 60 seconds, partitioned by agent and project. A process-local keyed digest identifies each input. Source text, search hits and permissions are never cached in the encoder. The CPU reference uses FP32, exactly one query or passage prefix, 384-token windows with overlap and heading breaks, mask-aware mean pooling and L2 normalization. Each encoded input is checked against 512 tokens. The database stores 768 float32 values per chunk. Exact scoped ranking uses pgvector when installed in the public schema. Otherwise the API scans authorized vectors locally. A two-minute cache holds up to 8,192 numerical vectors keyed by agent, generation and content identity. It never supplies eligibility or text. Set `PROBOXAI_SEARCH_PGVECTOR=off` to force the portable path.
 4. Shadow serves the lexical baseline and logs aggregate timings and counts. Use independent judged queries before setting `PROBOXAI_E5_MIN_SCORE` to an agreed value strictly between 0 and 1 and switching a selected project to `canary`. Keep exact lookups first. A query encoder timeout, unavailable worker or missing calibration falls back to scoped lexical search. Revert `PROBOXAI_SEARCH_MODE` to `lexical` and stop indexing to roll back without dropping data.
 
 For a real-model test, set `EMPLOYEE_TEST_E5_PYTHON` to the absolute virtual-environment interpreter and `EMPLOYEE_TEST_E5_MODEL` to the verified directory. Run `pnpm test:employee`. Add `EMPLOYEE_SEARCH_TEST_ONLY=1 EMPLOYEE_SEARCH_SCALE=1` for 2,048 synthetic notes and 20 repeated lookups. This measures local retrieval on a fixed query. It cannot establish production accuracy or a score threshold.
@@ -437,11 +408,11 @@ For a real-model test, set `EMPLOYEE_TEST_E5_PYTHON` to the absolute virtual-env
 
 Install `deploy/employee-browser/requirements.txt` in a private Python environment. Use `python -m playwright install chromium` with its interpreter or set `PROBOXAI_BROWSER_CHANNEL=chrome` for an installed Chrome. Run `python -I deploy/employee-browser/reader.py --test` as the unprivileged worker identity to check its offline browser and sandbox. Set `PROBOXAI_EMPLOYEE_BROWSER_PYTHON` to the absolute interpreter and `PROBOXAI_EMPLOYEE_BROWSER_HOSTS` to comma-separated exact public hostnames in both API and worker environments. A sponsor must separately enable **Read public pages**.
 
-Give the employee the exact public HTTPS URL in the assignment or standing instructions. The broker permits a single bounded GET, validates the resolved public address, pins the connection and checks TLS. It refuses redirects, credentials, query strings, fragments and personal profiles. A disposable offline Chromium context can expand native disclosures, read headings and tables, scroll to text and return a bounded excerpt. Forms, embedded networking, site scripts and authenticated browsing are unavailable. The browser result is evidence only. Recheck links before acting on them.
+Give the agent the exact public HTTPS URL in the assignment or standing instructions. The broker permits a single bounded GET, validates the resolved public address, pins the connection and checks TLS. It refuses redirects, credentials, query strings, fragments and personal profiles. A disposable offline Chromium context can expand native disclosures, read headings and tables, scroll to text and return a bounded excerpt. Forms, embedded networking, site scripts and authenticated browsing are unavailable. The browser result is evidence only. Recheck links before acting on them.
 
 ## Sources and verification
 
-The owner and the employee share the same project search. It ranks exact identifiers, literal text and PostgreSQL keyword matches, with limited Uzbek/English/Russian vocabulary expansion. Results are resolved against current native records. Private drafts, published articles, original project Tasks, managed file metadata and inbox decisions each have source links. Generated answers that depend on those records are rechecked on read. “Last night” uses the caller’s IANA timezone and the interval from 18:00 to 06:00. A Figma design review binds a sponsor-supplied file, frame and version to a human review receipt.
+The owner and the agent share the same project search. It ranks exact identifiers, literal text and PostgreSQL keyword matches, with limited Uzbek/English/Russian vocabulary expansion. Results are resolved against current native records. Private drafts, published articles, original project Tasks, managed file metadata and inbox decisions each have source links. Generated answers that depend on those records are rechecked on read. “Last night” uses the caller’s IANA timezone and the interval from 18:00 to 06:00. A Figma design review binds a sponsor-supplied file, frame and version to a human review receipt.
 
 Run `pnpm test:employee` with PostgreSQL command-line tools on PATH. It creates and removes its own loopback database, exercises the NestJS HTTP API and uses synthetic provider responses. To include the browser journey, build the frontend and set `EMPLOYEE_BROWSER_CHECKOUT` to its absolute path before running the same test. The managed Session integration uses the real dispatch and checkpoint paths with a fixture process at the runner boundary.
 
@@ -451,6 +422,6 @@ For a private, synthetic check of earlier uploads, the two quoted follow-up ques
 
 For paid checks in a synthetic project only, `pnpm test:employee --live-conversation deepmind:gemini-4-hydrogen` exercises an English assignment, an Uzbek edit, a Russian status check and a separate review with a seven-request transport ceiling. `pnpm evaluate:employee --live deepmind:gemini-4-hydrogen 1 2 3 4 5 6 7` evaluates the selected routing cases with one request each. The ceiling is local to the test. These tests require an eligible model and incur provider charges. Production has no per-initiative quota.
 
-The optional `pnpm test:employee --live-followups deepmind:gemini-4-hydrogen` uses a disposable database and a fictional employee. It seeds a completed assignment through a local fixture, then checks the greeting, recap and follow-ups with an eight-request ceiling. It requires an eligible, billable provider. The ordinary integration suite runs these regressions with scripted replies.
+The optional `pnpm test:employee --live-followups deepmind:gemini-4-hydrogen` uses a disposable database and a fictional agent. It seeds a completed assignment through a local fixture, then checks the greeting, recap and follow-ups with an eight-request ceiling. It requires an eligible, billable provider. The ordinary integration suite runs these regressions with scripted replies.
 
 For a separate paid acceptance run use `pnpm test:employee --live deepmind:gemini-3.5-flash-lite` or substitute another qualified model in the seed catalog. This runs one synthetic scheduled calculation in a disposable database and verifies the report through the inbox API. No production schedule is used. Linux container and provider acceptance require the corresponding installation.

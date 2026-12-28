@@ -8,7 +8,7 @@ import {
   documentFile,
 } from "../src/employees/employee-documents";
 import { pdfFile, pdfPython } from "../src/employees/employee-pdf";
-import { failureText } from "../src/employees/employee-failures";
+import { failureCode } from "../src/employees/employee-failures";
 
 const name = "Orders.pdf";
 const render = (body: string) =>
@@ -37,8 +37,7 @@ it("enables PDF output only through the separate renderer and a safe report name
     "missing-interpreter",
   );
   expect(await render("Orders")).toBe("PDF_UNAVAILABLE");
-  for (const lang of ["en", "ru", "uz"] as const)
-    expect(failureText("PDF_UNAVAILABLE", lang)).toContain("PDF");
+  expect(failureCode("PDF_UNAVAILABLE")).toBe("PDF_UNAVAILABLE");
 });
 
 it("rejects binary instructions, credentials, controls and overlong files before invoking Python", async () => {

@@ -6,15 +6,15 @@ import {
   ProjectEmployee,
   Prisma,
 } from "@prisma/client";
-import { proCallLimit, proEnabled } from "./employee-pro-policy";
 import { randomUUID } from "node:crypto";
 import { Tx, unavailable, employeeAccess, ownerOf } from "./employee-access";
+import { displayQuestion } from "./employee-questions";
 import {
-  displayQuestion,
-  ownerAnswer,
-  questionOptions,
-} from "./employee-questions";
-import { fingerprint, validTimezone, resolvedRuns } from "./employee-contract";
+  fingerprint,
+  intakeTitle,
+  validTimezone,
+  resolvedRuns,
+} from "./employee-contract";
 import { EmployeeMessageDto } from "./employee.dto";
 import {
   searchSources,
@@ -27,28 +27,39 @@ import type { ModelCatalogService } from "../sessions/model-catalog.service";
 import { sessionRevision, type SessionChange } from "./employee-session-change";
 import { mergeEvidence } from "./employee-context-summary";
 import { mediaVersion } from "./employee-revisions";
-import {
-  memoryIntent,
-  applyMemoryIntent,
-  memoryVersion,
-} from "./employee-memory";
-import {
-  type Language,
-  focusForChat,
-  messageMode,
-  progressText,
-  workProgress,
-} from "./employee-chat";
-import { understood } from "./employee-conversation";
+import { focusForChat, messageMode } from "./employee-chat";
 import type { Output } from "./employee-routing";
-import { scheduleList } from "./employee-calendar";
-import type { TaskReport, TaskFilter } from "./employee-task-check";
+import {
+  reportEvidence,
+  type TaskReport,
+  type TaskFilter,
+} from "./employee-task-check";
 import { attach, fileRef, type PreparedFile } from "./employee-attachments";
-import { failureText, planningFacts, planningText } from "./employee-failures";
 import { notifyAgentOwner } from "./employee-notifications";
 
 export const stoppedRuns = [...resolvedRuns, "stopping", "needs_verification"];
 export const openWork = ["queued", "leased", "review", "blocked"];
+
+// The server chooses the original owner message. The model supplies only
+// the validated emoji. The caller holds the work lease in this transaction.
+export async function reactToMessage(
+  tx: Tx,
+  e: ProjectEmployee,
+  run: EmployeeRun,
+  reaction: string,
+) {
+  const acknowledged = await tx.employeeMessage.updateMany({
+    where: {
+      id: run.messageId,
+      topic: { employeeId: e.id },
+      role: "owner",
+      reaction: null,
+    },
+    data: { reaction },
+  });
+  if (acknowledged.count !== 1) throw new ConflictException("MESSAGE_CHANGED");
+}
+
 export async function notice(
   tx: Tx,
   e: ProjectEmployee,
@@ -110,91 +121,9 @@ export async function reportFailure(
   tx: Tx,
   e: ProjectEmployee,
   run: EmployeeRun,
-  step: Pick<EmployeeWork, "id" | "kind" | "fence" | "target">,
-  code: string | null,
+  step: Pick<EmployeeWork, "id" | "fence">,
   delayed = false,
-  facts?: ReturnType<typeof planningFacts>,
 ) {
-  if (run.pro) {
-    await notifyAgentOwner(
-      tx,
-      e,
-      run.id,
-      delayed
-        ? "agent.delayed"
-        : run.lane === "chat"
-          ? "agent.reply_failed"
-          : "agent.blocked",
-      delayed ? { workId: step.id } : { workId: step.id, fence: step.fence },
-    );
-    return;
-  }
-  const key = delayed
-    ? "attention:delay:" + step.id
-    : "attention:" + step.id + ":" + step.fence;
-  const existing = await tx.employeeMessage.findUnique({
-    where: { requestKey: run.id + ":" + key },
-    select: { id: true },
-  });
-  if (existing) return;
-  const message = await tx.employeeMessage.findUniqueOrThrow({
-    where: { id: run.messageId },
-    select: { language: true, timezone: true, replyToId: true },
-  });
-  const language = message.language as Language;
-  const lines = [failureText(code, language)];
-  if (code === "REPEATED_PLAN" && facts)
-    lines.push(planningText(facts, language));
-  if (delayed)
-    lines.push(
-      run.lane === "chat"
-        ? {
-            en: "I’ll retry this message automatically. You don’t need to resend it.",
-            uz: "Bu xabarni avtomatik qayta ishlayman. Uni yana yuborishingiz shart emas.",
-            ru: "Я автоматически повторю обработку этого сообщения. Отправлять его заново не нужно.",
-          }[language]
-        : {
-            en: "I’ll retry this step automatically. You don’t need to resend your request.",
-            uz: "Bu qadamni avtomatik qayta bajaraman. So‘rovni qayta yuborishingiz shart emas.",
-            ru: "Я повторю этот шаг автоматически. Отправлять запрос заново не нужно.",
-          }[language],
-    );
-  else if (step.kind === "route" || step.kind === "chat")
-    lines.push(
-      {
-        en: "I couldn’t answer this message. I didn’t change any assignments.",
-        uz: "Bu xabarga javob bera olmadim. Topshiriqlarni o‘zgartirmadim.",
-        ru: "Не удалось ответить на это сообщение. Задания остались без изменений.",
-      }[language],
-    );
-  if (run.lane === "chat" && code !== "AUTHORITY_CHANGED") {
-    // When the owner explicitly identified an assignment, they can still get
-    // its current state if either the classifier or the writer is offline.
-    const target = step.target as {
-      initiativeId?: string;
-      focusRunId?: string;
-    } | null;
-    const focus = target?.initiativeId
-      ? { initiativeId: target.initiativeId }
-      : target?.focusRunId || message.replyToId
-        ? await tx.employeeRun.findFirst({
-            where: {
-              lane: "work",
-              topic: { employeeId: e.id },
-              ...(target?.focusRunId
-                ? { id: target.focusRunId }
-                : { messageId: message.replyToId! }),
-            },
-            select: { initiativeId: true },
-          })
-        : null;
-    if (focus) {
-      const progress = await workProgress(tx, e, focus);
-      if (progress.items.length)
-        lines.push("\n\n" + progressText(progress, language, message.timezone));
-    }
-  }
-  const receipt = await notice(tx, e, run, key, lines.join(" "));
   await notifyAgentOwner(
     tx,
     e,
@@ -205,16 +134,10 @@ export async function reportFailure(
         ? "agent.reply_failed"
         : "agent.blocked",
     delayed ? { workId: step.id } : { workId: step.id, fence: step.fence },
-    receipt.id,
   );
 }
 
-export async function refreshRun(
-  tx: Tx,
-  e: ProjectEmployee,
-  r: EmployeeRun,
-  deliveredFile = false,
-) {
+export async function refreshRun(tx: Tx, e: ProjectEmployee, r: EmployeeRun) {
   if (stoppedRuns.includes(r.status)) return;
   const steps = await tx.employeeWork.findMany({
     where: { runId: r.id },
@@ -257,27 +180,7 @@ export async function refreshRun(
       (step.state === "denied" && step.decision !== "deny"),
   );
   if (failed.length) {
-    const details = await tx.employeeWork.findMany({
-      where: { runId: r.id, id: { in: failed.map((s) => s.id) } },
-      select: {
-        id: true,
-        kind: true,
-        decision: true,
-        fence: true,
-        result: true,
-        target: true,
-      },
-    });
-    for (const step of details)
-      await reportFailure(
-        tx,
-        e,
-        r,
-        step,
-        step.decision === "auto_denied" ? "AUTO_DENIED" : step.result,
-        false,
-        step.kind === "plan" ? planningFacts(steps) : undefined,
-      );
+    for (const step of failed) await reportFailure(tx, e, r, step);
   } else if (
     status === "blocked" &&
     !steps.some((s) => s.decision === "deny")
@@ -315,95 +218,6 @@ export async function refreshRun(
       );
     }
   }
-  if (
-    !r.pro &&
-    completed &&
-    r.lane === "work" &&
-    !deliveredFile &&
-    steps.some((s) =>
-      ["session", "draft", "task", "design_review"].includes(s.kind),
-    ) &&
-    !steps.some((s) => s.kind === "summary" || s.kind === "analysis")
-  ) {
-    const delivered = steps.filter(
-      (s) => s.kind !== "plan" && s.kind !== "route",
-    );
-    const outputs = delivered.filter(
-      (s) => s.kind === "draft" || s.kind === "task",
-    );
-    if (outputs.length === 1) {
-      const output = await tx.employeeWork.findFirst({
-        where: {
-          runId: r.id,
-          key: outputs[0]!.key,
-          state: "done",
-          artifactId: { not: null },
-        },
-        select: { id: true },
-      });
-      if (output) {
-        await notice(
-          tx,
-          e,
-          r,
-          "delivery",
-          "Result available.",
-          "employee",
-          output.id,
-        );
-        return;
-      }
-    }
-    const { language } = await tx.employeeMessage.findUniqueOrThrow({
-      where: { id: r.messageId },
-      select: { language: true },
-    });
-    await notice(
-      tx,
-      e,
-      r,
-      "delivery",
-      {
-        en: "I’ve finished the planned steps. Open the work details to check the results and their sources.",
-        ru: "Запланированные шаги выполнены. Результаты и источники можно проверить в деталях работы.",
-        uz: "Rejadagi bosqichlarni tugatdim. Natijalar va manbalarni ish tafsilotlarida ko‘rishingiz mumkin.",
-      }[language as Language],
-    );
-  }
-}
-// Both a routed lookup and an explicitly scheduled watch deliver the same
-// source-bound, read-only receipt. Neither can dispatch model or tool work.
-export async function deliverTaskCheck(
-  tx: Tx,
-  e: ProjectEmployee,
-  run: EmployeeRun,
-  filter: TaskFilter,
-  report: TaskReport,
-) {
-  const work = await tx.employeeWork.create({
-    data: {
-      runId: run.id,
-      key: "_tasks",
-      kind: "task_check",
-      title: report.heading,
-      instruction: report.heading,
-      target: { filter },
-      state: "done",
-      result: report.text,
-      digest: report.digest,
-      sourceRefs: refsJson(report.refs),
-    },
-  });
-  await notice(
-    tx,
-    e,
-    run,
-    "result:" + work.id,
-    "Task report available.",
-    "employee",
-    work.id,
-  );
-  await refreshRun(tx, e, run);
 }
 
 export async function admit(
@@ -423,7 +237,6 @@ export async function admit(
   const files = scheduled ? [] : options.files;
   const occurrenceKey = scheduled ? options.occurrenceKey : undefined;
   const checked = scheduled ? options.checked : undefined;
-  const pro = proEnabled(e.projectId);
   const supplied = dto.text?.trim();
   if (!supplied && !files.length)
     throw new BadRequestException("Include a message or file");
@@ -445,7 +258,7 @@ export async function admit(
   };
   const timezone = dto.timezone ?? "UTC";
   validTimezone(timezone);
-  const { mode, language } = messageMode(dto, origin, pro);
+  const { mode, language } = messageMode(dto, origin);
   if (files.length && mode === "status")
     throw new BadRequestException("Status does not take attachments");
   const requestKey =
@@ -497,33 +310,7 @@ export async function admit(
       revision: intake?.acceptedTopicId ? 1 : previous.run.revision,
     };
   }
-  if (e.paused && (pro || mode !== "status"))
-    throw new ConflictException("Employee is paused");
-  const note =
-    !pro &&
-    origin === "owner" &&
-    !files.length &&
-    (mode === "work" || mode === "route") &&
-    !dto.reviseRunId &&
-    !dto.focusRunId
-      ? await memoryIntent(tx, e, text, dto.replyToId)
-      : null;
-  // Retain the receipt and the input digest, never a second searchable copy of
-  // the note. Corrections and forgetting can invalidate the original citation.
-  const commandText =
-    note?.action === "forget"
-      ? {
-          en: "Forget this memory",
-          uz: "Bu eslatmani unutish",
-          ru: "Забыть эту заметку",
-        }[language]
-      : note
-        ? {
-            en: "Save to project memory",
-            uz: "Loyiha xotirasiga saqlash",
-            ru: "Сохранить в памяти проекта",
-          }[language]
-        : text;
+  if (e.paused) throw new ConflictException("Project agent is paused");
   const focus = mode === "work" ? null : await focusForChat(tx, e, dto);
   const prior = dto.reviseRunId
     ? await tx.employeeRun.findFirst({
@@ -556,8 +343,6 @@ export async function admit(
   )
     throw new BadRequestException("A revision target is required");
   let topicId = prior?.topicId ?? focus?.topicId;
-  let direct:
-    { work: EmployeeWork & { run: EmployeeRun }; answer: string } | undefined;
   let quotedRefs: ReturnType<typeof sourceRefs> = [];
   let unavailableQuote = false;
   if (dto.replyToId) {
@@ -578,7 +363,7 @@ export async function admit(
       ...anchor.attachments.map(fileRef),
       ...sourceRefs(anchor.resultWork?.sourceRefs),
     ];
-    if (pro && !prior && quotedRefs.length) {
+    if (!prior && quotedRefs.length) {
       const grants = await employeeAccess(tx, ownerOf(e), e.projectId);
       unavailableQuote =
         (await searchSources(tx, e, grants, { q: "" }, quotedRefs)).length !==
@@ -590,56 +375,20 @@ export async function admit(
         "Reply and revision belong to different topics",
       );
     topicId = anchor.topicId;
-    const q = anchor.resultWork;
-    if (!pro && mode === "route" && q?.kind === "question" && !dto.focusRunId) {
-      const number = supplied && /^([0-9]{1,3})[.)]?$/.exec(supplied);
-      const custom = supplied && /^\/answer\s+([\s\S]+)$/iu.exec(supplied);
-      if ((number && questionOptions(q).length) || custom || !supplied) {
-        if (
-          q.state !== "review" ||
-          q.run.policyRevision !== e.revision ||
-          q.run.topicId !== topicId ||
-          q.run.messageId !== anchor.replyToId ||
-          stoppedRuns.includes(q.run.status)
-        )
-          throw new ConflictException("Question is no longer current");
-        if (quotedRefs.length) {
-          const grants = await employeeAccess(tx, ownerOf(e), e.projectId);
-          if (
-            (await searchSources(tx, e, grants, { q: "" }, quotedRefs))
-              .length !== quotedRefs.length
-          )
-            throw new ConflictException("SOURCE_CHANGED");
-        }
-        const answer = custom
-          ? ownerAnswer(q, custom[1])
-          : number
-            ? ownerAnswer(q, undefined, Number(number[1]))
-            : {
-                en: "I attached the requested files.",
-                uz: "So‘ralgan fayllarni biriktirdim.",
-                ru: "Прикрепляю запрошенные файлы.",
-              }[language];
-        if (answer.length > 3000)
-          throw new BadRequestException("Answer is too long");
-        direct = { work: q, answer };
-      }
-    }
   }
-  const subjectTopic = dto.replyToId ? topicId : undefined;
   if (!topicId)
     topicId = (
       await tx.employeeTopic.create({
-        data: { employeeId: e.id, title: commandText.slice(0, 140) },
+        data: { employeeId: e.id, title: text.slice(0, 140) },
       })
     ).id;
   const message = await tx.employeeMessage.create({
     data: {
       topicId,
-      text: direct?.answer ?? commandText,
+      text,
       language,
       timezone,
-      role: direct ? "decision" : origin,
+      role: origin,
       authorName: origin === "owner" ? "Owner" : e.name,
       replyToId: dto.replyToId ?? prior?.messageId ?? focus?.messageId,
       requestKey,
@@ -649,28 +398,15 @@ export async function admit(
   const run = await tx.employeeRun.create({
     data: {
       messageId: message.id,
-      pro,
-      lane: mode === "work" && !note ? "work" : "chat",
-      ...((!pro && mode === "status") || note || direct
-        ? { status: "completed" }
-        : {}),
+      modelLed: true,
+      lane: mode === "work" ? "work" : "chat",
       topicId,
       initiativeId: prior?.initiativeId ?? randomUUID(),
       revision: (prior?.revision ?? 0) + 1,
       policyRevision: e.revision,
-      calls: pro ? 0 : (prior?.calls ?? 0),
-      limit: pro ? proCallLimit() : 0,
+      limit: 0,
     },
   });
-  if (!pro && origin === "schedule" && checked) {
-    await deliverTaskCheck(tx, e, run, checked.filter, checked.report);
-    return {
-      messageId: message.id,
-      topicId,
-      runId: run.id,
-      revision: run.revision,
-    };
-  }
   if (files.length)
     quotedRefs.unshift(...(await attach(tx, e, message.id, files)));
   quotedRefs = [
@@ -678,211 +414,59 @@ export async function admit(
       quotedRefs.map((ref) => [ref.type + ":" + ref.id, ref]),
     ).values(),
   ];
-  if (pro) {
-    if (prior) {
-      await queueBrief(tx, e, run, text, prior, dto.impactKeys, quotedRefs, {
-        catalog,
-      });
-    } else {
-      if (checked) {
-        await tx.employeeWork.create({
-          data: {
-            runId: run.id,
-            key: "_tasks",
-            kind: "task_check",
-            state: "done",
-            title: checked.report.heading,
-            instruction: checked.report.heading,
-            target: { filter: checked.filter },
-            result: checked.report.text,
-            digest: checked.report.digest,
-            sourceRefs: refsJson(checked.report.refs),
-          },
-        });
-      }
-      const intake = run.lane === "chat";
+  if (prior) {
+    await queueBrief(tx, e, run, text, prior, dto.impactKeys, quotedRefs, {
+      catalog,
+    });
+  } else {
+    if (checked) {
+      const checkId = randomUUID();
       await tx.employeeWork.create({
         data: {
+          id: checkId,
           runId: run.id,
-          key: intake ? "_route" : "_plan",
-          kind: intake ? "route" : "plan",
-          title: "Pro",
-          instruction: "Respond to the current event using verified evidence.",
-          dependencies: checked ? ["_tasks"] : [],
-          sourceRefs: refsJson(quotedRefs),
-          target: {
-            acceptedTopicId: topicId,
-            unavailableQuote,
-            allowReaction:
-              origin === "owner" &&
-              mode !== "status" &&
-              !dto.focusRunId &&
-              !unavailableQuote &&
-              !!supplied,
-            readOnly:
-              unavailableQuote ||
-              !!checked ||
-              mode === "chat" ||
-              mode === "status" ||
-              !!dto.focusRunId,
-            ...(focus ? { focusRunId: focus.id } : {}),
-          },
+          key: "_tasks",
+          kind: "task_check",
+          state: "done",
+          title: checked.report.heading,
+          instruction: checked.report.heading,
+          target: { filter: checked.filter },
+          result: checked.report.text,
+          digest: checked.report.digest,
+          sourceRefs: refsJson(reportEvidence(checkId, checked.report)),
         },
       });
     }
-    return {
-      messageId: message.id,
-      topicId,
-      runId: run.id,
-      revision: run.revision,
-    };
-  }
-  if (direct) {
-    const { work, answer } = direct;
-    const updated = await tx.employeeWork.updateMany({
-      where: {
-        id: work.id,
-        runId: work.runId,
-        state: "review",
-        fence: work.fence,
-      },
-      data: {
-        state: "done",
-        result: answer,
-        decision: "answer",
-        reviewerId: e.ownerId,
-        reviewedAt: new Date(),
-        fence: { increment: 1 },
-        sourceRefs: refsJson(quotedRefs),
-      },
-    });
-    if (!updated.count)
-      throw new ConflictException("Question is no longer current");
-    await refreshRun(tx, e, work.run);
-    return {
-      messageId: message.id,
-      topicId,
-      runId: run.id,
-      revision: run.revision,
-    };
-  }
-  if (mode === "route" && !note) {
+    const intake = run.lane === "chat";
     await tx.employeeWork.create({
       data: {
         runId: run.id,
-        key: "_route",
-        kind: "route",
-        title: "Understand the request",
-        instruction: "Resolve intent and the exact conversation before acting.",
+        key: intake ? "_route" : "_plan",
+        kind: intake ? "route" : "plan",
+        title: intakeTitle,
+        instruction: "Respond to the current event using verified evidence.",
+        dependencies: checked ? ["_tasks"] : [],
         sourceRefs: refsJson(quotedRefs),
         target: {
           acceptedTopicId: topicId,
-          language,
-          ...(focus ? { initiativeId: focus.initiativeId } : {}),
-          ...(dto.focusRunId
-            ? { focusRunId: dto.focusRunId.toLowerCase() }
-            : {}),
+          unavailableQuote,
+          allowReaction:
+            origin === "owner" &&
+            mode !== "status" &&
+            !dto.focusRunId &&
+            !unavailableQuote &&
+            !!supplied,
+          readOnly:
+            unavailableQuote ||
+            !!checked ||
+            mode === "chat" ||
+            mode === "status" ||
+            !!dto.focusRunId,
+          ...(focus ? { focusRunId: focus.id } : {}),
         },
       },
     });
-    return { messageId: message.id, topicId, runId: run.id, revision: 1 };
   }
-  if (note) {
-    const saved = await applyMemoryIntent(tx, e, note, message.id);
-    const result = !saved
-      ? {
-          en: "I removed that private memory.",
-          uz: "Shaxsiy eslatmani o‘chirdim.",
-          ru: "Я удалил эту личную заметку.",
-        }[language]
-      : note.action === "correct"
-        ? {
-            en: "I updated that private memory.",
-            uz: "Shaxsiy eslatmani yangiladim.",
-            ru: "Я обновил эту личную заметку.",
-          }[language]
-        : {
-            en: "I saved this in your private project memory.",
-            uz: "Buni loyihadagi shaxsiy xotirangizga saqladim.",
-            ru: "Я сохранил эту заметку в вашей личной памяти проекта.",
-          }[language];
-    const receipt = await tx.employeeWork.create({
-      data: {
-        runId: run.id,
-        key: "_memory",
-        kind: "memory",
-        title: commandText,
-        instruction: commandText,
-        state: "done",
-        result,
-        sourceRefs: refsJson(
-          saved
-            ? [{ type: "memory", id: saved.id, version: memoryVersion(saved) }]
-            : [],
-        ),
-      },
-    });
-    await notice(tx, e, run, "memory", result, "employee", receipt.id);
-    return {
-      messageId: message.id,
-      topicId,
-      runId: run.id,
-      revision: run.revision,
-    };
-  }
-  if (mode === "status") {
-    const response =
-      text.toLowerCase() === "/schedules"
-        ? await scheduleList(tx, e, language)
-        : progressText(
-            await workProgress(tx, e, focus, subjectTopic),
-            language,
-            timezone,
-          );
-    await notice(tx, e, run, "status", response);
-    return {
-      messageId: message.id,
-      topicId,
-      runId: run.id,
-      revision: run.revision,
-    };
-  }
-  if (mode === "chat") {
-    await tx.employeeWork.create({
-      data: {
-        runId: run.id,
-        key: "_chat",
-        kind: "chat",
-        title: "Chat",
-        instruction:
-          "Answer the question in this conversation. Use current work records for progress. Do not take actions.",
-        sourceRefs: refsJson(quotedRefs),
-        ...(focus ? { target: { initiativeId: focus.initiativeId } } : {}),
-      },
-    });
-    return {
-      messageId: message.id,
-      topicId,
-      runId: run.id,
-      revision: run.revision,
-    };
-  }
-  await notice(
-    tx,
-    e,
-    run,
-    "ack",
-    origin === "owner"
-      ? understood(text, language, !!prior)
-      : {
-          en: "I’ll work through this scheduled request now.",
-          uz: "Rejadagi topshiriqni bajarishga kirishaman.",
-          ru: "Приступаю к заданию по расписанию.",
-        }[language],
-  );
-  await queueBrief(tx, e, run, text, prior, dto.impactKeys, quotedRefs, {
-    catalog,
-  });
   return {
     messageId: message.id,
     topicId,
@@ -929,8 +513,9 @@ export async function queueBrief(
     );
   const steps = replan
     ? []
-    : (prior?.work.filter((s) => s.kind !== "plan" && s.kind !== "route") ??
-      []);
+    : (prior?.work.filter(
+        (s) => !["plan", "route", "progress"].includes(s.kind),
+      ) ?? []);
   if (prior) {
     // A revision may arrive before the first plan, or after the initial
     // upload has fallen outside the transcript. Keep its live inputs.
@@ -1228,7 +813,7 @@ export async function queueBrief(
         sourceRefs: refsJson(quotedRefs),
       },
     });
-  if (run.pro && steps.length)
+  if (run.modelLed && steps.length)
     await tx.employeeWork.create({
       data: {
         runId: run.id,
@@ -1442,7 +1027,7 @@ export async function topicContext(
         const evidence = sourceRefs(w.sourceRefs);
         if (!w.result || evidence.some((v) => !readable.has(key(v)))) continue;
         if (
-          r.pro &&
+          r.modelLed &&
           !employee.capabilities.includes("search") &&
           evidence.some(
             (ref) =>
@@ -1462,7 +1047,10 @@ export async function topicContext(
         const text = w.kind === "question" ? displayQuestion(w) : w.result;
         hydrated.set(
           w.id,
-          text.slice(0, r.pro && w.id === anchor?.resultWorkId ? 14000 : 6000),
+          text.slice(
+            0,
+            r.modelLed && w.id === anchor?.resultWorkId ? 14000 : 6000,
+          ),
         );
       }
       for (const m of messages) {
@@ -1470,7 +1058,11 @@ export async function topicContext(
         const w = recentResults.find((result) => result.id === m.resultWorkId);
         for (const ref of sourceRefs(w?.sourceRefs))
           if (!present.has(key(ref))) {
-            if (r.pro && ref.type === "attachment" && m.id !== anchor?.id) {
+            if (
+              r.modelLed &&
+              ref.type === "attachment" &&
+              m.id !== anchor?.id
+            ) {
               if (employee.capabilities.includes("search"))
                 refs.push({ ...ref, type: "upload_handle" });
             } else refs.push(ref);
@@ -1499,7 +1091,7 @@ export async function topicContext(
       role: m.role,
       text,
       sequence: m.sequence,
-      ...(r.pro && m.reaction ? { employeeReaction: m.reaction } : {}),
+      ...(m.reaction ? { employeeReaction: m.reaction } : {}),
     });
   }
   return [...selected.values()].sort((a, b) => a.sequence - b.sequence);

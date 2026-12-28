@@ -18,6 +18,7 @@ import { replyAnswer } from "./employee-questions";
 import {
   cancelPending,
   notice,
+  reactToMessage,
   queueBrief,
   refreshRun,
   stoppedRuns,
@@ -26,14 +27,14 @@ import { refsJson, sourceRefs, type SourceRef } from "./employee-search";
 import { validateSelection } from "./employee-session-options";
 import { sessionTarget } from "./employee-session-policy";
 import { deliveredImages } from "./employee-revisions";
-import { attachProFiles } from "./employee-pro-files";
+import { attachTurnFiles } from "./employee-turn-files";
 import { confirmResend, type DeliveryChoices } from "./employee-deliveries";
 import {
   mergeEvidence,
   validateEvidence,
-  type ProContext,
-} from "./employee-pro-context";
-import type { ProReply, ProResponse } from "./employee-pro-contract";
+  type TurnContext,
+} from "./employee-turn-context";
+import type { TurnReply, TurnResponse } from "./employee-turn-contract";
 
 function invalid(): never {
   throw new EmployeeModelError("MODEL_PLAN_INVALID", true);
@@ -44,7 +45,7 @@ async function changeMemory(
   e: ProjectEmployee,
   s: InboxItem,
   refs: SourceRef[],
-  m: NonNullable<ProReply["memory"]>,
+  m: NonNullable<TurnReply["memory"]>,
 ) {
   const old = m.id
     ? await tx.employeeMemory.findFirst({
@@ -124,9 +125,9 @@ async function changeGoal(
   e: ProjectEmployee,
   grants: Set<string>,
   s: InboxItem,
-  context: ProContext,
+  context: TurnContext,
   refs: SourceRef[],
-  g: NonNullable<ProReply["goal"]>,
+  g: NonNullable<TurnReply["goal"]>,
   catalog: ModelCatalogService,
 ) {
   const observed = context.goals.find(
@@ -265,7 +266,7 @@ async function changeGoal(
 
 function verifyDelivery(
   deps: EmployeeWork[],
-  answer: ProReply,
+  answer: TurnReply,
   attached: Map<string, string>,
 ) {
   if (answer.blocked) return;
@@ -302,22 +303,22 @@ function verifyDelivery(
   }
 }
 
-export async function commitPro(
+export async function commitTurn(
   tx: Tx,
   e: ProjectEmployee,
   s: InboxItem,
   grants: Set<string>,
   catalog: ModelCatalogService,
-  context: ProContext,
+  context: TurnContext,
   refs: SourceRef[],
   prepared: Map<string, PreparedFile>,
-  response: Exclude<ProResponse, { tool: string }>,
+  response: Exclude<TurnResponse, { tool: string }>,
   trace: string[],
   deliveries: DeliveryChoices = new Map(),
 ) {
   await validateEvidence(tx, e, grants, refs);
   const previous = await tx.employeeWork.findMany({
-    where: { runId: s.runId, id: { not: s.id } },
+    where: { runId: s.runId, id: { not: s.id }, kind: { not: "progress" } },
   });
   const deps = previous.filter((w) => s.dependencies.includes(w.key));
   if (
@@ -339,20 +340,9 @@ export async function commitPro(
       (!("steps" in response) && (s.kind !== "route" || run.lane !== "chat"))
     )
       invalid();
-    const acknowledged = await tx.employeeMessage.updateMany({
-      where: {
-        id: run.messageId,
-        topic: { employeeId: e.id },
-        role: "owner",
-        reaction: null,
-      },
-      data: { reaction: response.reaction },
-    });
-    if (acknowledged.count !== 1)
-      throw new ConflictException("MESSAGE_CHANGED");
+    await reactToMessage(tx, e, run, response.reaction);
   }
   if ("steps" in response) {
-    if (previous.length + response.steps.length > 64) invalid();
     for (const step of response.steps) {
       if (
         context.readOnly &&
@@ -409,6 +399,20 @@ export async function commitPro(
       )
         invalid();
     }
+    // Reissuing a completed investigation under a new key is not progress.
+    // Independent agents in a single batch may corroborate one another.
+    if (
+      response.steps.every(
+        (step) =>
+          ["analysis", "subagent"].includes(step.kind) &&
+          deps.some(
+            (w) =>
+              w.kind === step.kind &&
+              w.instruction.trim() === step.instruction.trim(),
+          ),
+      )
+    )
+      throw new ConflictException("MODEL_NO_PROGRESS");
     const acceptance = context.acceptance ?? response.acceptance;
     const rows = planningRows(s, e, response, refs, previous, {
       acceptance,
@@ -482,7 +486,10 @@ export async function commitPro(
       "employee",
       s.id,
     );
-    mergeEvidence(refs, await attachProFiles(tx, e, grants, receipt.id, files));
+    mergeEvidence(
+      refs,
+      await attachTurnFiles(tx, e, grants, receipt.id, files),
+    );
     const blocked = !!response.blocked;
     await tx.employeeWork.update({
       where: { id: s.id },

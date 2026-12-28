@@ -6,7 +6,7 @@ import {
   digest,
   prepareAttachment,
 } from "../src/employees/employee-attachments";
-import type { ProResponse } from "../src/employees/employee-pro-contract";
+import type { TurnResponse } from "../src/employees/employee-turn-contract";
 import { LibraryStorage } from "../src/library/library-storage";
 import { pdf } from "./employee-pdf";
 const request = require("supertest");
@@ -44,20 +44,20 @@ export async function replayDeliveries(
         m.attachments.length,
     );
   const model = app.get(EmployeeModel);
-  const pro = jest.spyOn(model, "pro");
+  const turn = jest.spyOn(model, "respondToTurn");
   const writer = jest.spyOn(model, "generate");
   const router = jest.spyOn(model, "decide");
   const bytes = pdf();
   const storage = jest
     .spyOn(app.get(LibraryStorage), "verified")
     .mockResolvedValue(bytes);
-  const output = (value: ProResponse) => ({
+  const output = (value: TurnResponse) => ({
     value,
     inputTokens: 20,
     outputTokens: 5,
   });
-  const script = (...values: ProResponse[]) => {
-    for (const value of values) pro.mockResolvedValueOnce(output(value));
+  const script = (...values: TurnResponse[]) => {
+    for (const value of values) turn.mockResolvedValueOnce(output(value));
   };
   const find = { tool: "delivery.search", q: ".pdf", day: "2026-12-21" };
   const deliver = { answer: "Here is Monday's report.", resend: ["D1"] };
@@ -86,10 +86,10 @@ export async function replayDeliveries(
     data: [grant],
     skipDuplicates: true,
   });
-  const old = process.env.PROBOXAI_EMPLOYEE_PRO_PROJECTS;
+  const old = process.env.PROBOXAI_EMPLOYEE_MODEL_LED_PROJECTS;
   const oldRenderer = process.env.PROBOXAI_EMPLOYEE_PDF_PYTHON;
   const renderer = process.env.EMPLOYEE_TEST_PDF_PYTHON;
-  process.env.PROBOXAI_EMPLOYEE_PRO_PROJECTS = projectId;
+  process.env.PROBOXAI_EMPLOYEE_MODEL_LED_PROJECTS = projectId;
   const entryId = uuid();
   const rootEntry = await db.libraryEntry.createMany({
     data: [
@@ -189,7 +189,7 @@ export async function replayDeliveries(
     const unclear = await send("Can you send me the report again?");
     expect(await reply(unclear.messageId)).toBeUndefined();
     expect(
-      (pro.mock.calls.at(-1)![1] as any).observations[0].result.deliveries,
+      (turn.mock.calls.at(-1)![1] as any).observations[0].result.deliveries,
     ).toMatchObject([
       { name, localDate: "2026-12-23", revisionId: revised.id },
       { name, localDate: "2026-12-21", revisionId: first.id },
@@ -218,7 +218,7 @@ export async function replayDeliveries(
       },
     ]);
     expect(resent?.id).not.toBe(original.id);
-    const ctx = pro.mock.calls.at(-1)![1] as any;
+    const ctx = turn.mock.calls.at(-1)![1] as any;
     expect(ctx.observations[0].result.day).toBe("2026-12-21");
     expect(ctx.observations[0].result.deliveries).toMatchObject([
       { label: "D1", name, localDate: "2026-12-21", revisionId: first.id },
@@ -252,7 +252,7 @@ export async function replayDeliveries(
     ).body.topicId;
     await drain();
     expect(
-      (pro.mock.calls.at(-1)![1] as any).observations[0].result.deliveries,
+      (turn.mock.calls.at(-1)![1] as any).observations[0].result.deliveries,
     ).toEqual([]);
 
     // Losing the library grant hides both the metadata and the later message.
@@ -261,7 +261,7 @@ export async function replayDeliveries(
     script(find, { answer: "This file isn't available." });
     const hidden = await send(text);
     expect(
-      (pro.mock.calls.at(-1)![1] as any).observations[0].result.deliveries,
+      (turn.mock.calls.at(-1)![1] as any).observations[0].result.deliveries,
     ).toEqual([]);
     expect(await reply(hidden.messageId)).toBeUndefined();
     await db.rolePermission.create({ data: grant });
@@ -305,7 +305,7 @@ export async function replayDeliveries(
     ).body;
     expect(generated.sha256).toBe(digest(firstDownload));
     if (renderer) {
-      expect(pro.mock.calls.at(-2)![1]).toMatchObject({ pdfReports: true });
+      expect(turn.mock.calls.at(-2)![1]).toMatchObject({ pdfReports: true });
       const parsed = await prepareAttachment(orders, firstDownload);
       expect(parsed.mime).toBe("application/pdf");
       expect(parsed.excerpt).toContain("34 orders");
@@ -318,18 +318,7 @@ export async function replayDeliveries(
     });
     // The renderer and the original engine can both be offline on Friday.
     delete process.env.PROBOXAI_EMPLOYEE_PDF_PYTHON;
-    delete process.env.PROBOXAI_EMPLOYEE_PRO_PROJECTS;
-    router.mockResolvedValueOnce({
-      value: {
-        action: "resend",
-        language: "en",
-        confidence: 0.99,
-        target: "none",
-        deliverables: [],
-      },
-      inputTokens: 3,
-      outputTokens: 4,
-    });
+    delete process.env.PROBOXAI_EMPLOYEE_MODEL_LED_PROJECTS;
     script(
       { tool: "delivery.search", q: orders.toLowerCase(), day: "2026-12-21" },
       { answer: "Here it is.", resend: ["D1"] },
@@ -346,15 +335,18 @@ export async function replayDeliveries(
     expect(secondDownload.equals(firstDownload)).toBe(true);
     await api.get(generated.href).expect(404);
     expect(writer).toHaveBeenCalledTimes(1);
-    expect((pro.mock.calls.at(-1)![1] as any).readTools).toHaveLength(1);
+    expect(router).not.toHaveBeenCalled();
+    expect((turn.mock.calls.at(-1)![1] as any).readTools.join(" ")).toContain(
+      "delivery.search",
+    );
 
-    process.env.PROBOXAI_EMPLOYEE_PRO_PROJECTS = projectId;
+    process.env.PROBOXAI_EMPLOYEE_MODEL_LED_PROJECTS = projectId;
     // Neither a guessed label nor a source deleted during planning is usable.
     script(deliver);
     const forged = await send(text);
     expect(await reply(forged.messageId)).toBeUndefined();
     script({ tool: "delivery.search", q: orders });
-    pro.mockImplementationOnce(async () => {
+    turn.mockImplementationOnce(async () => {
       await peer(api.delete(root + "/attachments/" + generated.id)).expect(200);
       return output({ answer: "Orders attached.", resend: ["D1"] });
     });
@@ -365,11 +357,12 @@ export async function replayDeliveries(
     expect(writer).toHaveBeenCalledTimes(1);
   } finally {
     router.mockRestore();
-    pro.mockRestore();
+    turn.mockRestore();
     writer.mockRestore();
     storage.mockRestore();
-    if (old === undefined) delete process.env.PROBOXAI_EMPLOYEE_PRO_PROJECTS;
-    else process.env.PROBOXAI_EMPLOYEE_PRO_PROJECTS = old;
+    if (old === undefined)
+      delete process.env.PROBOXAI_EMPLOYEE_MODEL_LED_PROJECTS;
+    else process.env.PROBOXAI_EMPLOYEE_MODEL_LED_PROJECTS = old;
     if (oldRenderer === undefined)
       delete process.env.PROBOXAI_EMPLOYEE_PDF_PYTHON;
     else process.env.PROBOXAI_EMPLOYEE_PDF_PYTHON = oldRenderer;

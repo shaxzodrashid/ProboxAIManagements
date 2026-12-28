@@ -1,12 +1,8 @@
 import type { EmployeeWork, ProjectEmployee } from "@prisma/client";
 import type { Tx } from "../src/employees/employee-access";
-import { workProgress, progressText } from "../src/employees/employee-chat";
+import { workProgress } from "../src/employees/employee-chat";
 import type { PlanStep } from "../src/employees/employee-contract";
-import {
-  failureCode,
-  failureText,
-  stepFailure,
-} from "../src/employees/employee-failures";
+import { failureCode, stepFailure } from "../src/employees/employee-failures";
 import {
   contextSources,
   planningRows,
@@ -92,33 +88,15 @@ describe("Agent failure reporting", () => {
         },
       },
     });
-    const text = progressText(progress, "en", "UTC");
-    for (const fact of [
-      "40/41",
-      "repeating earlier steps",
-      "32 searches",
-      "received your clarification",
-      "hadn’t started a specialist Session",
-    ])
-      expect(text).toContain(fact);
-    expect(text).not.toMatch(/retry automatically|REPEATED_PLAN/);
-    for (const language of ["ru", "uz"] as const) {
-      const translated = progressText(progress, language, "UTC");
-      expect(translated).toContain(failureText("REPEATED_PLAN", language));
-      expect(translated).toContain("32");
-      expect(translated).not.toMatch(/REPEATED_PLAN|searches/);
-    }
+    expect(progress.items[0]?.failure).not.toHaveProperty("explanation");
     work.push({
       ...done("session", 0),
       artifactId: "session",
     } as unknown as (typeof work)[number]);
-    expect(
-      progressText(
-        await workProgress(tx, agent, { initiativeId: "i" }),
-        "en",
-        "UTC",
-      ),
-    ).not.toContain("hadn’t started");
+    const updated = await workProgress(tx, agent, { initiativeId: "i" });
+    expect(updated.items[0]?.failure).toMatchObject({
+      facts: { sessionsCreated: 1 },
+    });
   });
 
   it("distinguishes an unconfirmed Session stop from a successful cancellation", async () => {
@@ -140,9 +118,7 @@ describe("Agent failure reporting", () => {
       retryAt: null,
       failure: { stage: "session", reason: "SESSION_STOP_UNCONFIRMED" },
     });
-    const text = progressText(progress, "en", "UTC");
-    expect(text).toContain("couldn’t confirm");
-    expect(text).not.toMatch(/retry automatically|Cancelled/);
+    expect(progress.items[0]?.failure).not.toHaveProperty("explanation");
   });
 
   it("keeps private error content and review proposals out of permanent messages", () => {
@@ -153,10 +129,6 @@ describe("Agent failure reporting", () => {
       "MODEL_CUSTOMER_SPECIFIC",
     ]) {
       expect(failureCode(value)).toBeNull();
-      expect(failureText(value, "en")).toContain(
-        "don’t have a confirmed cause",
-      );
-      expect(failureText(value, "en")).not.toContain(value);
     }
     const result = "Confidential proposal text";
     expect(stepFailure({ decision: "deny", result })).toBe("OWNER_DECLINED");
@@ -197,7 +169,7 @@ describe("Agent failure reporting", () => {
       step: "analysis",
       failure: { stage: "search", reason: "SOURCE_CHANGED" },
     });
-    expect(progressText(progress, "en", "UTC")).toContain("A source changed");
+    expect(progress.items[0]?.failure).not.toHaveProperty("explanation");
   });
 });
 

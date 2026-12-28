@@ -438,7 +438,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
           "-c",
           'model_provider="employee_gateway"',
           "-c",
-          'model_providers.employee_gateway.name="Project Employee"',
+          'model_providers.employee_gateway.name="Project agent"',
           "-c",
           "model_providers.employee_gateway.base_url=" +
             JSON.stringify(employee.endpoint),

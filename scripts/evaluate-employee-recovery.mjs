@@ -13,7 +13,6 @@ const { checkedDecision } = require("../src/employees/employee-routing.ts");
 const {
   nativeModelPattern,
 } = require("../src/employees/employee-model-catalog.ts");
-const { failureText } = require("../src/employees/employee-failures.ts");
 const args = process.argv.slice(2);
 const [mode, key, flag, host] = args;
 if (
@@ -102,12 +101,10 @@ const route = {
 const engine = new EmployeeModel();
 const brief =
   "Recreate the same video I shared using GPT-6.3 Astra with high reasoning effort.";
-const explanation = failureText("REPEATED_PLAN", "en");
 const failure = {
   stage: "plan",
   attempts: 2,
   reason: "REPEATED_PLAN",
-  explanation,
   facts: {
     searchesCompleted: 32,
     questionsAnswered: 1,
@@ -119,7 +116,7 @@ const work = {
   target: "A1",
   brief,
   status: "blocked",
-  failure: { stage: "plan", reason: explanation },
+  failure: { stage: "plan", reason: "REPEATED_PLAN" },
   steps: [{ key: "plan", kind: "plan", state: "blocked" }],
 };
 const base = {

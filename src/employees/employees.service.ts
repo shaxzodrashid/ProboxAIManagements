@@ -1,3 +1,4 @@
+import { priorityPair } from "./employee-priorities";
 import {
   BadRequestException,
   ConflictException,
@@ -41,13 +42,8 @@ import {
   reportFailure,
   stoppedRuns,
 } from "./employee-runs";
-import { fingerprint, resolvedRuns } from "./employee-contract";
-import {
-  scheduleRule,
-  scheduleHash,
-  saveSchedule,
-  scheduleConfirmation,
-} from "./employee-calendar";
+import { fingerprint, resolvedRuns, workTitle } from "./employee-contract";
+import { scheduleRule, scheduleHash, saveSchedule } from "./employee-calendar";
 import {
   searchSources,
   searchProject,
@@ -82,12 +78,7 @@ import { mediaReceipts } from "./employee-revisions";
 import { resentFiles } from "./employee-deliveries";
 import { sessionTarget } from "./employee-session-policy";
 import { designTarget } from "./employee-design-review";
-import {
-  activeState,
-  nextRetry,
-  cancellationText,
-  type Language,
-} from "./employee-chat";
+import { activeState, nextRetry } from "./employee-chat";
 import { prepareAvatar } from "./employee-avatar";
 import { browserConfig, browserTarget } from "./employee-browser";
 import { listMemories, saveMemory, forgetMemory } from "./employee-memory";
@@ -134,11 +125,13 @@ const messageView = (m: EmployeeMessage, runId: string | null) => ({
       ? "attention"
       : m.requestKey.endsWith(":ack")
         ? "acknowledgement"
-        : m.requestKey.endsWith(":status")
-          ? "status"
-          : m.requestKey.includes(":question")
-            ? "question"
-            : "message",
+        : m.requestKey.includes(":progress:")
+          ? "progress"
+          : m.requestKey.endsWith(":status")
+            ? "status"
+            : m.requestKey.includes(":question")
+              ? "question"
+              : "message",
   authorName: m.authorName,
   text: m.text,
   ...(m.reaction ? { reaction: m.reaction } : {}),
@@ -185,7 +178,11 @@ export class EmployeesService {
         const deadlines: number[] = [];
         const items = await Promise.all(
           r.work
-            .filter((w) => w.kind !== "route" || w.state !== "done")
+            .filter(
+              (w) =>
+                w.kind !== "progress" &&
+                (w.kind !== "route" || w.state !== "done"),
+            )
             .map(async (w) => {
               const refs = sourceRefs(w.sourceRefs),
                 sources = resolve(refs);
@@ -247,7 +244,9 @@ export class EmployeesService {
                 id: w.id,
                 key: w.key,
                 kind: w.kind,
-                title: readable ? w.title : "Source unavailable",
+                title: readable
+                  ? workTitle(w, r.modelLed)
+                  : "Source unavailable",
                 state: readable ? state : "stale",
                 fence: w.fence,
                 ...(readable &&
@@ -402,6 +401,7 @@ export class EmployeesService {
             sessionTools.includes("image-editor") &&
             !!imageExecutor(catalog.resolve(e).worker),
           alwaysOn: true,
+          subAgents: true,
           browser: !!browserConfig(),
           separateChat: true,
           semanticRouting: true,
@@ -758,19 +758,14 @@ export class EmployeesService {
           where: { projectId_ownerId: key },
         });
       if (dto.expectedRevision !== (old?.revision ?? 0))
-        throw new ConflictException("Employee settings changed");
+        throw new ConflictException("Project agent settings changed");
       const catalog = await EmployeeModelCatalog.load(tx);
       const defaults = catalog.defaults();
       const plannerModel =
         dto.plannerModel ?? old?.plannerModel ?? defaults.plannerModel;
-      const workerModel =
-        dto.workerModel !== undefined
-          ? dto.workerModel
-          : old?.plannerModel
-            ? old.workerModel
-            : dto.plannerModel
-              ? null
-              : defaults.workerModel;
+      // Already accepted jobs and managed image Sessions retain their original
+      // execution route. New agent settings only select the primary model.
+      const workerModel = old?.workerModel ?? null;
       const selected = catalog.resolve({ plannerModel, workerModel });
       if (
         dto.decisionProvider &&
@@ -779,17 +774,15 @@ export class EmployeesService {
         !catalog.decisionProviders().includes(dto.decisionProvider)
       )
         throw new ConflictException(
-          "Employee decision provider is unavailable",
+          "Project agent decision provider is unavailable",
         );
       // Still allow pausing or removing a broken selection after catalog retirement.
       if (
-        (plannerModel &&
-          plannerModel !== old?.plannerModel &&
-          !selected.planner) ||
-        (workerModel && workerModel !== old?.workerModel && !selected.worker) ||
-        (workerModel && !plannerModel)
+        plannerModel &&
+        plannerModel !== old?.plannerModel &&
+        !selected.planner
       )
-        throw new ConflictException("Employee model is unavailable");
+        throw new ConflictException("Project agent model is unavailable");
       const {
         expectedRevision: _expectedRevision,
         avatar: _avatar,
@@ -804,6 +797,7 @@ export class EmployeesService {
         autoReview:
           dto.autoReview ??
           (dto.autonomous ? false : (old?.autoReview ?? false)),
+        priorities: priorityPair(dto.priorities ?? old?.priorities),
         maxCalls: 0,
         dailyCalls: 0,
         plannerModel,
@@ -861,6 +855,7 @@ export class EmployeesService {
           !changed &&
           old.plannerModel === e.plannerModel &&
           old.workerModel === e.workerModel &&
+          old.priorities.join() === e.priorities.join() &&
           old.autonomous === e.autonomous &&
           old.autoReview === e.autoReview &&
           old.paused === e.paused
@@ -998,7 +993,7 @@ export class EmployeesService {
             },
           });
           for (const run of affected)
-            await reportFailure(tx, e, run, run.work[0]!, "MANDATE_CHANGED");
+            await reportFailure(tx, e, run, run.work[0]!);
           // Future occurrences are new briefs. They resolve the mandate and
           // all current grants again at intake and before every effect.
         }
@@ -1232,14 +1227,6 @@ export class EmployeesService {
         )
           throw new ConflictException("Schedule proposal changed");
         await saveSchedule(tx, e, s.id, normalized, first);
-        if (!s.run.pro)
-          await notice(
-            tx,
-            e,
-            s.run,
-            "scheduled",
-            scheduleConfirmation(normalized, first),
-          );
       }
       if (
         dto.decision === "approve" &&
@@ -1410,17 +1397,9 @@ export class EmployeesService {
         throw new ConflictException("Initiative is closed");
       if (dto.action === "cancel") {
         const status = await cancelPending(tx, id);
-        if (!run.pro)
-          await notice(
-            tx,
-            e,
-            run,
-            "cancel",
-            cancellationText(status, run.message.language as Language),
-          );
         return { id, status };
       }
-      if (e.paused) throw new ConflictException("Employee is paused");
+      if (e.paused) throw new ConflictException("Project agent is paused");
       const changed = await tx.employeeWork.updateMany({
         where: {
           runId: id,
@@ -1440,6 +1419,9 @@ export class EmployeesService {
               "MODEL_REQUEST_REJECTED",
               "DEPENDENCY_UNAVAILABLE",
               "CALL_BUDGET_EXHAUSTED",
+              "CONTEXT_BUDGET_EXHAUSTED",
+              "MODEL_CONTEXT_TOO_LONG",
+              "MODEL_NO_PROGRESS",
               "EMPLOYEE_EXECUTOR_UNAVAILABLE",
               "TASK_BOARD_UNAVAILABLE",
               "BROWSER_UNAVAILABLE",

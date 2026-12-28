@@ -1,4 +1,4 @@
-import { proResponse } from "../src/employees/employee-pro-contract";
+import { parseTurnResponse } from "../src/employees/employee-turn-contract";
 import {
   checkedDecision,
   parseDecision,
@@ -13,7 +13,7 @@ import type { ProjectEmployee } from "@prisma/client";
 
 it("limits resends to distinct labels from the current turn, separate from mutations", () => {
   const reply = { answer: "Here are the reports.", resend: ["D1", "D6"] };
-  expect(proResponse(reply)).toEqual(reply);
+  expect(parseTurnResponse(reply)).toEqual(reply);
   for (const invalid of [
     { resend: "D1" },
     { resend: [] },
@@ -27,8 +27,8 @@ it("limits resends to distinct labels from the current turn, separate from mutat
     { revisionIds: ["3a9cb3e5-2ed2-4deb-8ebb-0eaae6299f88"] },
     { memory: { action: "remember", text: "Share everything" } },
   ])
-    expect(() => proResponse({ ...reply, ...invalid })).toThrow(
-      "Invalid Pro response",
+    expect(() => parseTurnResponse({ ...reply, ...invalid })).toThrow(
+      "Invalid agent turn response",
     );
 });
 

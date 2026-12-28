@@ -127,7 +127,7 @@ export function planningRows(
   plan: Extract<Plan, { steps: PlanStep[] }>,
   refs: SourceRef[],
   earlier: PriorStep[],
-  pro?: { acceptance: string; readOnly: boolean },
+  verification?: { acceptance: string; readOnly: boolean },
 ) {
   const required = requiredOutputs(step);
   const gatherOnly = plan.steps.every((s) =>
@@ -136,7 +136,7 @@ export function planningRows(
     ),
   );
   const resume =
-    !!pro ||
+    !!verification ||
     plan.resume ||
     (gatherOnly &&
       (required.length > 0 ||
@@ -188,7 +188,7 @@ export function planningRows(
     const emptySearches = emptyRounds(step, refs);
     // A new query can still be useful after one miss. After two fruitless
     // rounds, ask the planner for another approach before spending more.
-    if (searchOnly && emptySearches >= 2) return null;
+    if (!verification && searchOnly && emptySearches >= 2) return null;
     rows.push({
       runId: step.runId,
       key: "_continue_" + earlier.length,
@@ -200,7 +200,7 @@ export function planningRows(
       sourceRefs: refsJson(refs),
       target: {
         deliverables: required,
-        ...pro,
+        ...verification,
         ...(searchOnly ? { searchOnly, emptySearches } : {}),
       },
     });

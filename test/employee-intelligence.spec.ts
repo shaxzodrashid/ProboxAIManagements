@@ -5,16 +5,7 @@ import {
   admittedBrowserPage,
 } from "../src/employees/employee-browser";
 import { validatePlan } from "../src/employees/employee-contract";
-import {
-  chatGreeting,
-  understood,
-} from "../src/employees/employee-conversation";
-import {
-  activityText,
-  messageMode,
-  nextRetry,
-  progressText,
-} from "../src/employees/employee-chat";
+import { messageMode, nextRetry } from "../src/employees/employee-chat";
 import { validEmbedding, searchMode } from "../src/employees/employee-encoder";
 import {
   lexicalKey,
@@ -31,6 +22,30 @@ import {
 import { lookup } from "../src/employees/employee-search";
 
 describe("Employee chat, retrieval and tool contracts", () => {
+  it("accepts one reaction on the current chat message and rejects extra actions or targets", () => {
+    const chat = {
+      action: "chat",
+      target: "none",
+      language: "en",
+      confidence: 0.98,
+      deliverables: [],
+      reaction: "👩🏽‍💻",
+    };
+    expect(parseDecision(chat)).toEqual(chat);
+    for (const change of [
+      { reaction: "👍👍" },
+      { reaction: "ok" },
+      { reaction: 1 },
+      { action: "assign" },
+      { action: "status" },
+      { target: "A1" },
+      { messageId: randomUUID() },
+      { reply: "Done" },
+      { upload: "U1" },
+    ])
+      expect(() => parseDecision({ ...chat, ...change })).toThrow();
+  });
+
   it("supports exact read-only task questions without commands or arbitrary query fields", () => {
     const lookup = {
       action: "lookup",
@@ -82,77 +97,6 @@ describe("Employee chat, retrieval and tool contracts", () => {
     ])
       expect(nextRetry({ result, dueAt }, now)).toBeNull();
   });
-  it("describes the actual outcome and never calls a pending export a failure", () => {
-    const status = (reason: string) =>
-      progressText(
-        {
-          total: 1,
-          items: [
-            {
-              id: "run",
-              revision: 1,
-              updatedAt: new Date(0),
-              status: reason === "SAVING_SESSION_OUTPUT" ? "queued" : "blocked",
-              brief: "Export the latest draft",
-              completed: 1,
-              steps: 2,
-              review: 0,
-              question: false,
-              step: "session",
-              retryAt: null,
-              reason,
-            },
-          ],
-        },
-        "en",
-        "UTC",
-      );
-    expect(status("SAVING_SESSION_OUTPUT")).toContain("file is being saved");
-    expect(status("SAVING_SESSION_OUTPUT")).not.toMatch(/blocked|retry/i);
-    expect(status("MODEL_REFUSED")).toContain("model declined");
-    expect(status("MODEL_JSON_INVALID")).toContain("usable result");
-    expect(status("OTHER_INTERNAL_CODE")).not.toContain("OTHER_INTERNAL_CODE");
-  });
-  it("respects the owner's language, avoids echoing the brief, and distinguishes private downloads", () => {
-    const text = "Mening vazifalarimni tekshiring";
-    expect(understood(text, "uz", false, text)).not.toContain(text);
-    expect(understood(text, "uz", false, "Vazifalaringizni tekshiraman.")).toBe(
-      "Vazifalaringizni tekshiraman.",
-    );
-    expect(
-      understood(text, "uz", false, "Read https://external.example"),
-    ).not.toContain("https");
-    const recap = activityText(
-      { total: 0, items: [], paused: true },
-      [
-        {
-          kind: "download",
-          at: new Date("2026-12-21T00:00:00Z"),
-          brief: "Plan",
-        },
-      ],
-      "en",
-      "UTC",
-      true,
-    );
-    expect(recap).toContain("private download");
-    expect(recap).toContain("paused");
-    expect(recap).not.toMatch(/Project Files|free for/);
-  });
-  it.each([
-    ["Hi Dotcom! 👋", "Hi! 👋"],
-    ["Привет, **Dotcom**! Чем помочь?", "Привет! Чем помочь?"],
-    ["Salom, DOTCOM!", "Salom!"],
-    ["Hi! I’m Dotcom.", "Hi! I’m Dotcom."],
-    ["Hello Dotcomers!", "Hello Dotcomers!"],
-    ["Hi Dotcom team!", "Hi Dotcom team!"],
-    ["Hello Alice! Dotcom here.", "Hello Alice! Dotcom here."],
-  ])(
-    "avoids misaddressing a greeting without changing other uses of an employee name in %s",
-    (raw, expected) => {
-      expect(chatGreeting(raw, "Dotcom")).toBe(expected);
-    },
-  );
   it.each([
     "What if I cancel the launch?",
     "Bu nimani anglatadi?",
@@ -176,9 +120,9 @@ describe("Employee chat, retrieval and tool contracts", () => {
       );
     },
   );
-  it("keeps explicit commands, work, chat, schedules and revisions deterministic", () => {
+  it("sends slash commands to the primary model while respecting explicit API modes", () => {
     const q = { requestId: randomUUID(), text: "/status" };
-    expect(messageMode(q, "owner").mode).toBe("status");
+    expect(messageMode(q, "owner").mode).toBe("route");
     expect(messageMode({ ...q, reviseRunId: randomUUID() }, "owner").mode).toBe(
       "work",
     );
@@ -191,42 +135,6 @@ describe("Employee chat, retrieval and tool contracts", () => {
       messageMode({ ...q, mode: "work", focusRunId: randomUUID() }, "owner"),
     ).toThrow();
   });
-  it.each([
-    [
-      "en",
-      "Dec 14",
-      "I saved a file in Project Files",
-      "free for a new assignment",
-    ],
-    ["ru", "14 дек", "сохранил файл в проекте", "готов к новому заданию"],
-    [
-      "uz",
-      "14",
-      "loyiha fayllariga fayl saqladim",
-      "yangi topshiriq olishga tayyorman",
-    ],
-  ] as const)(
-    "reports local dates and availability for a %s recap",
-    (language, date, delivery, availability) => {
-      const recap = activityText(
-        { total: 0, items: [] },
-        [
-          {
-            kind: "file",
-            at: new Date("2026-12-13T20:05Z"),
-            brief: "Poster [test](hidden)",
-          },
-        ],
-        language,
-        "Asia/Tashkent",
-        true,
-      );
-      expect(recap).toContain(date);
-      expect(recap).toContain(delivery);
-      expect(recap).toContain(availability);
-      expect(recap).toContain("Poster \\[test\\]");
-    },
-  );
   const input: RoutingInput = {
     step: "route",
     employeeName: "Orbit",

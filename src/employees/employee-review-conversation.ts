@@ -62,7 +62,7 @@ export async function reviewConversation(
           select,
         })
       : null;
-  // Pro can carry up to 16 messages from other topics. Only use those
+  // Model-led turns can carry up to 16 messages from other topics. Only use those
   // selected by the planner, reserving room for the current conversation.
   const recent = await tx.employeeMessage.findMany({
     where: {

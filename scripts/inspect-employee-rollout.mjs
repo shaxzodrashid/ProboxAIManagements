@@ -8,6 +8,8 @@ const migrations = [
   "20261213000000_employee_chat_memory_search",
   "20261213010000_employee_and_library_identity",
   "20261214000000_employee_action_review",
+  "20261228020000_employee_priorities",
+  "20261228030000_employee_progress",
 ];
 const mode = process.argv[2] ?? "inspect";
 try {

@@ -97,7 +97,7 @@ const cases = [
   ["Check for new results.", "lookup", "", "outage"],
 ] as const;
 
-export async function replayPro(
+export async function replayTurns(
   db: PrismaService,
   app: INestApplication,
   worker: EmployeeWorker,
@@ -128,7 +128,7 @@ export async function replayPro(
     .spyOn(app.get(LibraryStorage), "verified")
     .mockResolvedValue(bytes);
   const provider = jest.spyOn(globalThis, "fetch");
-  const flag = process.env.PROBOXAI_EMPLOYEE_PRO_PROJECTS;
+  const flag = process.env.PROBOXAI_EMPLOYEE_MODEL_LED_PROJECTS;
   const privateNote = await db.employeeMemory.create({
     data: {
       id: randomUUID(),
@@ -143,9 +143,11 @@ export async function replayPro(
     },
   });
   try {
-    for (const pro of [false, true]) {
+    for (const pilotFlag of [false, true]) {
       const projectId = randomUUID();
-      process.env.PROBOXAI_EMPLOYEE_PRO_PROJECTS = pro ? projectId : "";
+      process.env.PROBOXAI_EMPLOYEE_MODEL_LED_PROJECTS = pilotFlag
+        ? projectId
+        : "";
       const root = "/projects/" + projectId + "/employee";
       await db.project.create({
         data: {
@@ -250,22 +252,7 @@ export async function replayPro(
             contexts.push(context);
             if (scenario === "outage")
               return new Response(null, { status: 503 });
-            const response = pro
-              ? script.shift()
-              : context.step === "route"
-                ? {
-                    action,
-                    language: "en",
-                    target: "none",
-                    confidence: 0.99,
-                    deliverables: [],
-                  }
-                : {
-                    text:
-                      scenario === "deliver"
-                        ? "I can only describe the file."
-                        : answer,
-                  };
+            const response = script.shift();
             return Response.json({
               choices: [
                 {
@@ -300,7 +287,7 @@ export async function replayPro(
           expect(JSON.stringify(contexts)).not.toContain(privateNote.text);
           if (scenario === "outage") {
             expect(contexts).toHaveLength(1);
-            if (pro) expect(replies).toHaveLength(0);
+            expect(replies).toHaveLength(0);
             continue;
           }
           expect({ text, replies: replies.length }).toEqual({
@@ -311,8 +298,7 @@ export async function replayPro(
           if (reply.text === answer) counts.matchedReplies++;
           if (reply.text.includes("?")) counts.questions++;
           counts.attachments += reply.attachments.length;
-          if (!pro) continue;
-          expect(contexts[0]).toMatchObject({ step: "pro", message: text });
+          expect(contexts[0]).toMatchObject({ step: "turn", message: text });
           expect(script).toHaveLength(0);
           expect(reply.text).toEqual(answer);
           if (scenario === "remember" || scenario === "deliver")
@@ -359,9 +345,8 @@ export async function replayPro(
             await archive(false);
           }
         }
-        expect(counts.attachments).toEqual(pro ? 1 : 0);
-        if (pro) expect(counts.matchedReplies).toBe(cases.length - 1);
-        else expect(counts.matchedReplies).toBeLessThan(cases.length - 1);
+        expect(counts.attachments).toEqual(1);
+        expect(counts.matchedReplies).toBe(cases.length - 1);
         expect(
           await db.employeeWork.count({
             where: {
@@ -375,7 +360,7 @@ export async function replayPro(
           const percentile = (fraction: number) =>
             Math.round(times[Math.ceil(times.length * fraction) - 1]!);
           console.log("Scripted gateway replay, local fixture only", {
-            pro,
+            pilotFlag,
             cases: cases.length,
             ...counts,
             p50ms: percentile(0.5),
@@ -389,8 +374,9 @@ export async function replayPro(
   } finally {
     provider.mockRestore();
     storage.mockRestore();
-    if (flag === undefined) delete process.env.PROBOXAI_EMPLOYEE_PRO_PROJECTS;
-    else process.env.PROBOXAI_EMPLOYEE_PRO_PROJECTS = flag;
+    if (flag === undefined)
+      delete process.env.PROBOXAI_EMPLOYEE_MODEL_LED_PROJECTS;
+    else process.env.PROBOXAI_EMPLOYEE_MODEL_LED_PROJECTS = flag;
     await db.employeeMemory.delete({ where: { id: privateNote.id } });
     if (added.count) await db.rolePermission.deleteMany({ where: grant });
   }

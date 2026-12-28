@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { proResponse } from "../src/employees/employee-pro-contract";
+import { parseTurnResponse } from "../src/employees/employee-turn-contract";
 import { parseDecision } from "../src/employees/employee-routing";
 import { sessionRevision } from "../src/employees/employee-session-change";
 import type { ModelCatalogService } from "../src/sessions/model-catalog.service";
@@ -203,7 +203,10 @@ describe("owner revisions of delegated Session settings", () => {
     };
     const sessionChange = { model: astra.model, reasoningEffort: "high" };
     expect(
-      proResponse({ answer: "Updating.", goal: { ...goal, sessionChange } }),
+      parseTurnResponse({
+        answer: "Updating.",
+        goal: { ...goal, sessionChange },
+      }),
     ).toMatchObject({ goal: { sessionChange } });
     expect(parseDecision({ ...route, sessionChange })).toMatchObject({
       sessionChange,
@@ -216,7 +219,7 @@ describe("owner revisions of delegated Session settings", () => {
       { sandbox: "danger-full-access" },
     ]) {
       expect(() =>
-        proResponse({
+        parseTurnResponse({
           answer: "OK",
           goal: { ...goal, sessionChange: invalid },
         }),
@@ -226,7 +229,7 @@ describe("owner revisions of delegated Session settings", () => {
       ).toThrow();
     }
     expect(() =>
-      proResponse({
+      parseTurnResponse({
         answer: "OK",
         goal: { ...goal, action: "answer", sessionChange },
       }),

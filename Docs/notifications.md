@@ -13,12 +13,12 @@ Project agents link to the private message at `/projects/:projectId/employee?mes
 
 ### Agent failures
 
-The server writes a private explanation and an alert in the same transaction. This also works when the model that normally writes replies is unavailable. The alert contains the agent and project names, a localized title and a link. Only the private conversation contains the detailed explanation.
+The worker records the failure on the affected work and sends a private alert when attention is needed. The alert links to the original request or schedule. The inbox presents the reason and retry information as status. Only the model can write an agent reply.
 
-- A blocked step or automatic denial alerts the owner even if another step can still run. A failed attempt to answer a message has its own alert. A human's own decline remains in the activity history.
-- Short transient errors appear in Work and evidence. A retry scheduled at least 30 seconds away, a repeated failure, or an unavailable configuration, executor, dependency or daily budget generates one delay message per step. Ordinary Session polls and export checkpoints stay quiet.
-- An unconfirmed stop calls for checking the linked Session. A schedule that fails to start generates one delay message for the occurrence and preserves its previous comparison.
-- The inbox and Telegram dispatcher recheck the source before delivery. Alerts for resolved failures, replaced revisions and completed retries disappear from the active feed. The original private messages remain in the conversation as history.
+- Blocked steps, automatic denials and failed replies can alert the owner. A human decline remains in the activity history.
+- Short transient errors stay in work details. Longer delays, repeated failures and unavailable configuration or executors produce a deduplicated alert. Ordinary Session polls and export checkpoints stay quiet.
+- Check the linked Session if a stop cannot be confirmed. A schedule that fails to start retains its previous comparison and pending occurrence.
+- The inbox and Telegram dispatcher recheck the source before delivery. Resolved failures, replaced revisions and completed retries disappear from the active feed.
 
 ## Adding a producer
 

@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.20.0",
+      "gitRef": "refs/tags/v0.20.0",
+      "channel": "production",
+      "deployment": "deployment-unverified"
+    },
+    {
       "version": "0.19.0",
       "gitRef": "refs/tags/v0.19.0",
       "channel": "production",
@@ -434,6 +440,20 @@
   ],
   "features": [
     {
+      "id": "project-agent-primary",
+      "title": "One primary model with private delegation, relevant memory and two work priorities",
+      "since": "0.20.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "project-agent-progress",
+      "title": "On-demand status and model-selected updates for long assignments",
+      "since": "0.20.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
       "id": "project-task-views",
       "title": "Compact task cards, counts and column pagination with optional Redis caching",
       "since": "0.19.0",
@@ -463,17 +483,17 @@
     },
     {
       "id": "employee-decision-providers",
-      "title": "Optional OpenAI and Google DeepMind decision providers with per-employee fallback controls",
+      "title": "Optional OpenAI and Google DeepMind decision providers with per-agent fallback controls",
       "since": "0.18.0",
       "state": "supported",
       "contract": "Docs/employee-decisions.md"
     },
     {
       "id": "employee-decision-comparison",
-      "title": "Pro follow-up suggestions and comparisons with automatic task reviews",
+      "title": "Model-led follow-up suggestions and comparisons with automatic task reviews",
       "since": "0.18.0",
       "state": "foundation",
-      "contract": "Docs/employee-pro-decisions-pilot.md"
+      "contract": "Docs/employee-followup-pilot.md"
     },
     {
       "id": "employee-delivery-search",
@@ -498,21 +518,21 @@
     },
     {
       "id": "employee-pro-turns",
-      "title": "Opt-in model-led employee turns with durable work, scoped evidence and expiring memory",
+      "title": "Model-led turns with durable work and scoped evidence, enabled for all agents in 0.20.0",
       "since": "0.17.0",
       "state": "foundation",
       "contract": "Docs/project-employee.md"
     },
     {
       "id": "employee-message-reactions",
-      "title": "Employee emoji acknowledgments on owner messages in inbox snapshots and updates",
+      "title": "Agent emoji acknowledgments on owner messages in inbox snapshots and updates",
       "since": "0.17.0",
       "state": "supported",
       "contract": "Docs/project-employee.md"
     },
     {
       "id": "employee-message-work-links",
-      "title": "Link employee messages and explicit answers to the exact readable work step",
+      "title": "Link agent messages and explicit answers to the exact readable work step",
       "since": "0.16.0",
       "state": "supported",
       "contract": "Docs/project-employee.md"
@@ -666,7 +686,7 @@
     },
     {
       "id": "employee-attachments",
-      "title": "Private employee uploads, linked library revisions, document analysis and report downloads",
+      "title": "Private agent uploads, linked library revisions, document analysis and report downloads",
       "since": "0.7.0",
       "state": "supported",
       "contract": "Docs/project-employee.md"
@@ -680,7 +700,7 @@
     },
     {
       "id": "employee-question-options",
-      "title": "Numbered answers and file replies to pending employee questions",
+      "title": "Numbered answers and file replies to pending agent questions",
       "since": "0.7.0",
       "state": "supported",
       "contract": "Docs/project-employee.md"
@@ -1324,28 +1344,28 @@
     },
     {
       "id": "project-employee",
-      "title": "Personal project employee, delegated work, reviews and schedules",
+      "title": "Personal project agent, delegated work, reviews and schedules",
       "since": "0.4.16",
       "state": "supported",
       "contract": "Docs/project-employee.md"
     },
     {
       "id": "project-employee-shared-models",
-      "title": "Project employee planning and writing with shared provider credentials",
+      "title": "Shared provider credentials for project agents",
       "since": "0.4.17",
       "state": "supported",
       "contract": "Docs/project-employee.md"
     },
     {
       "id": "project-employee-continuity",
-      "title": "Continuous employee dispatch, automatic recovery and optional unattended execution",
+      "title": "Continuous agent dispatch, automatic recovery and optional unattended execution",
       "since": "0.4.18",
       "state": "supported",
       "contract": "Docs/project-employee.md"
     },
     {
       "id": "project-employee-media",
-      "title": "Scoped employee media Sessions and verified Project Files delivery",
+      "title": "Scoped agent media Sessions and verified Project Files delivery",
       "since": "0.4.18",
       "state": "foundation",
       "contract": "Docs/project-employee.md"

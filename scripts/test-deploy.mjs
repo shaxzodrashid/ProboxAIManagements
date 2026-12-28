@@ -280,6 +280,10 @@ else printf '%s' '{"status":"ok","service":"proboxai","dependencies":{"postgres"
         cwd: repo,
         encoding: "utf8",
         timeout: 30000,
+        input:
+          name === "window-denied"
+            ? "SCHEMA_READY wrong\n"
+            : `SCHEMA_READY ${"b".repeat(40)}\n`,
         env: {
           ...process.env,
           PROBOX_DEPLOY_REPO: unix(source),
@@ -443,6 +447,54 @@ scenario(
   },
   { PROBOX_DEPLOY_EXPECTED_COMMIT: "b".repeat(40) },
 );
+const operatorWindow = {
+  ...employeeChecks,
+  PROBOX_DEPLOY_EXPECTED_COMMIT: "b".repeat(40),
+  PROBOX_DEPLOY_SCHEMA_WINDOW: "1",
+};
+scenario(
+  "window",
+  "restart",
+  0,
+  ({ calls, result, current, old }) => {
+    assert(result.stdout.includes(`SCHEMA_WINDOW ${"b".repeat(40)}`));
+    assert.notEqual(realpathSync(current), realpathSync(old));
+    const stop = calls.indexOf("systemctl:stop");
+    assert(
+      calls.indexOf("pnpm:build") < stop &&
+        calls.indexOf("employee-idle-check") < stop,
+    );
+    assert(calls.indexOf("candidate-migration-scope:") > stop);
+    assert.equal(calls.match(/systemctl:stop/g)?.length, 1);
+    assert(!calls.includes("migrate deploy"));
+  },
+  operatorWindow,
+);
+scenario("window", "restart", 2, unchanged, {
+  PROBOX_DEPLOY_SCHEMA_WINDOW: "1",
+});
+scenario("employee-busy", "restart", 1, unchanged, operatorWindow);
+scenario("build-fail", "restart", 1, unchanged, operatorWindow);
+for (const name of [
+  "window-denied",
+  "migration-pending",
+  "employee-race",
+  "health-fail",
+])
+  scenario(
+    name,
+    "restart",
+    1,
+    ({ root, current, old, calls }) => {
+      assert.equal(realpathSync(current), realpathSync(old));
+      assert.equal(readFileSync(join(root, "active"), "utf8").trim(), "1");
+      assert(
+        calls.includes("systemctl:stop") && calls.includes("systemctl:start"),
+      );
+      assert(!calls.includes("migrate deploy"));
+    },
+    operatorWindow,
+  );
 scenario("initial", "deploy", 0, ({ current }) =>
   assert.equal(
     JSON.parse(readFileSync(join(current, "package.json"))).version,

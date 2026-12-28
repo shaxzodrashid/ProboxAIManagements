@@ -1198,7 +1198,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         if (!session) throw new NotFoundException("Session not found");
         if (session.employeeWorkId)
           throw new ConflictException(
-            "Continue through the project employee to preserve its mandate",
+            "Continue through the project agent to preserve its mandate",
           );
         if (actorId) {
           const actor = await tx.user.findUnique({
@@ -2156,7 +2156,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         );
         if (session.employeeWorkId && !readOnly)
           throw new ConflictException(
-            "Use the project employee inbox for this specialist's instructions and decisions",
+            "Use the project agent inbox for this specialist's instructions and decisions",
           );
         if (
           chatId !== undefined &&

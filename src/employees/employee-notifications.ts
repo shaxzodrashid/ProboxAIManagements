@@ -1,6 +1,4 @@
 import { Prisma, type ProjectEmployee } from "@prisma/client";
-import type { Language } from "./employee-chat";
-import { proEnabled } from "./employee-pro-policy";
 import { publishNotification } from "../notifications/publish-notification";
 
 export const agentTitles = {
@@ -86,56 +84,12 @@ export async function notifyScheduleDelay(
   schedule: { id: string; nextAt: Date; language: string },
 ) {
   const occurrence = schedule.nextAt.toISOString();
-  if (proEnabled(agent.projectId))
-    return publishNotification(tx, {
-      workspaceId: agent.workspaceId,
-      userId: agent.ownerId,
-      eventType: "agent.schedule_delayed",
-      dedupeKey: schedule.id + ":" + occurrence,
-      payload: { scheduleId: schedule.id, occurrence },
-    });
-  const language = schedule.language as Language;
-  // Use UTC even if a bad schedule timezone caused the failure.
-  const time =
-    schedule.nextAt.toLocaleString(language, { timeZone: "UTC" }) + " UTC";
-  const text = {
-    en:
-      "I couldn’t start the work scheduled for " +
-      time +
-      ". I’ll retry automatically. You can see the next attempt in Schedules.",
-    uz:
-      time +
-      " uchun belgilangan ishni boshlay olmadim. Avtomatik qayta urinaman. Keyingi urinish vaqtini jadvallarda ko‘rishingiz mumkin.",
-    ru:
-      "Не удалось начать работу по расписанию на " +
-      time +
-      ". Повторю попытку автоматически. Время следующей попытки указано в расписании.",
-  }[language];
-  const requestKey =
-    agent.id + ":attention:schedule:" + schedule.id + ":" + occurrence;
-  const note = await tx.employeeMessage.upsert({
-    where: { requestKey },
-    update: {},
-    create: {
-      requestKey,
-      authorName: agent.name,
-      role: "employee",
-      language,
-      text,
-      topic: {
-        create: {
-          employeeId: agent.id,
-          title: agentTitles["agent.schedule_delayed"][language],
-        },
-      },
-    },
-  });
   return publishNotification(tx, {
     workspaceId: agent.workspaceId,
     userId: agent.ownerId,
     eventType: "agent.schedule_delayed",
     dedupeKey: schedule.id + ":" + occurrence,
-    payload: { scheduleId: schedule.id, occurrence, messageId: note.id },
+    payload: { scheduleId: schedule.id, occurrence },
   });
 }
 

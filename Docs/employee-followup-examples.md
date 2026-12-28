@@ -1,6 +1,6 @@
-# Employee Pro pilot examples
+# Project agent follow-up and approval examples
 
-These synthetic cases specify the intended behavior of the [Decisions pilot](employee-pro-decisions-pilot.md). They are examples for design and calibration. Reserve different scenarios for the scored evaluation. The examples contain no Telegram conversations or project records.
+These synthetic cases specify the intended behavior of the [Decisions pilot](employee-followup-pilot.md). They are examples for design and calibration. Reserve different scenarios for the scored evaluation. The examples contain no Telegram conversations or project records.
 
 ## Linking a reply to an open question
 

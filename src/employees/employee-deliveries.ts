@@ -8,9 +8,9 @@ import {
   type AttachmentMeta,
   digest,
 } from "./employee-attachments";
-import { fingerprint, plain } from "./employee-contract";
+import { fingerprint, plain, workTitle } from "./employee-contract";
 import type { InboxItem } from "./employee-conversation";
-import type { ProRead } from "./employee-pro-contract";
+import type { TurnRead } from "./employee-turn-contract";
 import { mediaReceipts } from "./employee-revisions";
 import {
   refsJson,
@@ -74,11 +74,14 @@ async function originals(
       resultWork: {
         select: {
           id: true,
+          key: true,
           kind: true,
           artifactId: true,
           title: true,
           sourceRefs: true,
-          run: { select: { initiativeId: true, revision: true } },
+          run: {
+            select: { initiativeId: true, revision: true, modelLed: true },
+          },
         },
       },
     },
@@ -164,7 +167,7 @@ async function originals(
         file,
         refs,
         at: m.createdAt,
-        title: historyText(w.title),
+        title: historyText(workTitle(w, w.run.modelLed)),
         request: historyText(source.message.text).slice(0, 180),
         version: fingerprint([
           w.id,
@@ -251,7 +254,7 @@ export async function readDeliveries(
   e: ProjectEmployee,
   grants: Set<string>,
   s: InboxItem,
-  input: ProRead,
+  input: TurnRead,
   choices: DeliveryChoices,
 ) {
   const m = s.run.message;
@@ -307,7 +310,7 @@ export async function readDeliveries(
   const day = deliveryDay(input.day, m.createdAt, zone);
   // Page the entire scoped history, independent of the recent goals, chat
   // window and embeddings. Compare calendar dates in the requester's zone.
-  // Pro stores the revision ID in result. Legacy Sessions store the filename.
+  // Model-led turns store the revision ID in result. Routed Sessions store the filename.
   const rows = await tx.$queryRaw<
     { messageId: string; fileId: string | null }[]
   >(Prisma.sql`

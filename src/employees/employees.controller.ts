@@ -108,7 +108,7 @@ async function conditionalInbox(
     ? { version, unchanged: true }
     : { ...inbox, version, ...clock };
 }
-@ApiTags("Project employee")
+@ApiTags("Project agent")
 @ApiAccessToken()
 @ApiAuthenticationErrors()
 @ApiResourceErrors()
@@ -273,7 +273,7 @@ export class EmployeesController {
   @Header("Cache-Control", "private, no-store")
   @Header("X-Content-Type-Options", "nosniff")
   @ApiOkResponse({
-    description: "The authorized employee's current PNG thumbnail",
+    description: "The authorized agent's current PNG thumbnail",
     content: { "image/png": { schema: { type: "string", format: "binary" } } },
   })
   async avatar(

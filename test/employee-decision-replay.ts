@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { PrismaService } from "../src/prisma/prisma.service";
 import { EmployeeModel } from "../src/employees/employee-model";
-import type { ProResponse } from "../src/employees/employee-pro-contract";
+import type { TurnResponse } from "../src/employees/employee-turn-contract";
 import { askOwner } from "../src/employees/employee-review";
 const request = require("supertest");
 
@@ -46,7 +46,7 @@ export async function replayDecisions(
     ...old,
     OPENAI_API_KEY: "decision-test-openai",
     GEMINI_API_KEY: "decision-test-google",
-    PROBOXAI_EMPLOYEE_PRO_PROJECTS: projectId,
+    PROBOXAI_EMPLOYEE_MODEL_LED_PROJECTS: projectId,
   };
   delete process.env.PROBOXAI_EMPLOYEE_MODEL_URL;
   delete process.env.PROBOXAI_EMPLOYEE_PLANNER_MODEL;
@@ -54,10 +54,10 @@ export async function replayDecisions(
   const provider = jest
     .spyOn(globalThis, "fetch")
     .mockRejectedValue(new Error("Unscripted request"));
-  const pro = jest.spyOn(model, "pro");
+  const turn = jest.spyOn(model, "respondToTurn");
   const specialist = jest.spyOn(model, "generate");
   const reviewer = jest.spyOn(model, "review");
-  const output = (value: ProResponse) => ({
+  const output = (value: TurnResponse) => ({
     value,
     inputTokens: 12,
     outputTokens: 5,
@@ -68,7 +68,7 @@ export async function replayDecisions(
     kind: "question" | "task" = "question",
   ) => ({ key, kind, instruction, title: key, dependencies: [] });
   const start = async (key: string, text: string) => {
-    pro.mockResolvedValueOnce(
+    turn.mockResolvedValueOnce(
       output({
         acceptance: "Resolve the missing detail",
         steps: [step(key, text)],
@@ -126,7 +126,7 @@ export async function replayDecisions(
     const quote = await db.employeeMessage.findFirstOrThrow({
       where: { resultWorkId: city.id },
     });
-    pro.mockResolvedValueOnce(output({ answer: "Still waiting." }));
+    turn.mockResolvedValueOnce(output({ answer: "Still waiting." }));
     await send("Status?", { replyToId: quote.id });
     await drain();
     expect(provider).not.toHaveBeenCalled();
@@ -138,10 +138,10 @@ export async function replayDecisions(
       const question = await start(key, "Which " + key + "?");
       extraIds.push(question.runId);
     }
-    pro.mockResolvedValueOnce(output({ answer: "Which request?" }));
+    turn.mockResolvedValueOnce(output({ answer: "Which request?" }));
     await send("Tell me about it");
     await drain();
-    expect(pro.mock.calls.at(-1)![1]).not.toHaveProperty("openQuestions");
+    expect(turn.mock.calls.at(-1)![1]).not.toHaveProperty("openQuestions");
     expect(provider).not.toHaveBeenCalled();
     await db.employeeTopic.deleteMany({
       where: { employeeId, runs: { some: { id: { in: extraIds } } } },
@@ -150,7 +150,7 @@ export async function replayDecisions(
 
     // The planner cannot write the first plausible answer on a conflict.
     provider.mockResolvedValueOnce(accepted());
-    pro
+    turn
       .mockResolvedValueOnce(propose(city))
       .mockResolvedValueOnce(output({ answer: "Poster or report?" }));
     const ambiguous = await send("That one");
@@ -168,7 +168,7 @@ export async function replayDecisions(
     expect(await reviewQuestions()).toBe(2);
 
     // A measured route must neither change the input nor consume a planner call.
-    process.env.PROBOXAI_EMPLOYEE_PRO_DECISIONS_MODE = "shadow";
+    process.env.PROBOXAI_EMPLOYEE_MODEL_LED_DECISIONS_MODE = "shadow";
     let finish!: (r: Response) => void;
     provider.mockImplementationOnce(
       () =>
@@ -176,7 +176,7 @@ export async function replayDecisions(
           finish = resolve;
         }),
     );
-    pro.mockResolvedValueOnce(output({ answer: "Please tell me which one." }));
+    turn.mockResolvedValueOnce(output({ answer: "Please tell me which one." }));
     const measured = await send("Which one?");
     await drain();
     const baseline = await run(measured.runId);
@@ -191,7 +191,7 @@ export async function replayDecisions(
         },
       ],
     });
-    expect(pro.mock.calls.at(-1)![1]).not.toHaveProperty("openQuestions");
+    expect(turn.mock.calls.at(-1)![1]).not.toHaveProperty("openQuestions");
     finish(accepted());
     for (let i = 0; i < 100; i++) {
       if ((await run(measured.runId)).work[0]?.observations[0]?.metrics) break;
@@ -202,26 +202,30 @@ export async function replayDecisions(
       outcome: "other",
     });
     process.env.PROBOXAI_EMPLOYEE_DECISIONS_SHADOW_LIMIT = "1";
-    pro.mockResolvedValueOnce(output({ answer: "Waiting." }));
+    turn.mockResolvedValueOnce(output({ answer: "Waiting." }));
+    provider.mockResolvedValueOnce(accepted());
     const exhausted = await send("Still waiting?");
     await drain();
-    expect((await run(exhausted.runId)).work[0]?.observations).toEqual([]);
-    expect(provider).toHaveBeenCalledTimes(2);
+    expect((await run(exhausted.runId)).work[0]?.observations).toMatchObject([
+      { variant: "shadow" },
+    ]);
+    expect(provider).toHaveBeenCalledTimes(3);
     delete process.env.PROBOXAI_EMPLOYEE_DECISIONS_SHADOW_LIMIT;
-    delete process.env.PROBOXAI_EMPLOYEE_PRO_DECISIONS_MODE;
+    delete process.env.PROBOXAI_EMPLOYEE_MODEL_LED_DECISIONS_MODE;
 
-    process.env.PROBOXAI_EMPLOYEE_PRO_CALLS = "1";
-    pro.mockResolvedValueOnce(output({ answer: "Waiting." }));
+    process.env.PROBOXAI_EMPLOYEE_MODEL_LED_CALLS = "1";
+    turn.mockResolvedValueOnce(output({ answer: "Waiting." }));
+    provider.mockResolvedValueOnce(accepted());
     const last = await send("What is open?");
     await drain();
-    expect((await run(last.runId)).calls).toBe(1);
-    expect(provider).toHaveBeenCalledTimes(2);
-    delete process.env.PROBOXAI_EMPLOYEE_PRO_CALLS;
+    expect((await run(last.runId)).calls).toBe(2);
+    expect(provider).toHaveBeenCalledTimes(4);
+    delete process.env.PROBOXAI_EMPLOYEE_MODEL_LED_CALLS;
 
     // A current audio attachment reaches Gemini in full. A failure cannot
     // turn it into an OpenAI text-only classification.
     provider.mockResolvedValueOnce(new Response(null, { status: 503 }));
-    pro.mockResolvedValueOnce(
+    turn.mockResolvedValueOnce(
       output({ answer: "Could you provide a transcript?" }),
     );
     const wav = Buffer.from("RIFFabcdWAVEabcdef");
@@ -239,7 +243,7 @@ export async function replayDecisions(
     ).body;
     await drain();
     expect((await run(audio.runId)).calls).toBe(2);
-    expect(provider).toHaveBeenCalledTimes(3);
+    expect(provider).toHaveBeenCalledTimes(5);
     expect(
       JSON.parse(String(provider.mock.calls.at(-1)![1]?.body)).input[1],
     ).toEqual({
@@ -274,13 +278,13 @@ export async function replayDecisions(
           usage: { input_tokens: 47, output_tokens: 0 },
         });
       });
-    pro
+    turn
       .mockResolvedValueOnce(propose(city))
       .mockResolvedValueOnce(
         output({ answer: "Poster updated", verifiedKeys: ["poster"] }),
       );
     const requestId = randomUUID();
-    process.env.PROBOXAI_EMPLOYEE_PRO_CALLS = "3";
+    process.env.PROBOXAI_EMPLOYEE_MODEL_LED_CALLS = "3";
     const reply = await send("Tashkent", { requestId });
     expect(await send("Tashkent", { requestId })).toEqual(reply);
     await drain();
@@ -288,8 +292,8 @@ export async function replayDecisions(
       "https://generativelanguage.googleapis.com/v1beta/decisions",
       "https://api.openai.com/v1/decisions",
     ]);
-    const turn = await run(reply.runId);
-    expect(turn).toMatchObject({
+    const replyRun = await run(reply.runId);
+    expect(replyRun).toMatchObject({
       status: "completed",
       calls: 3,
       work: [
@@ -308,14 +312,14 @@ export async function replayDecisions(
         },
       ],
     });
-    const observation = turn.work[0]!.observations[0]!;
-    const ctx = pro.mock.calls.find(
+    const observation = replyRun.work[0]!.observations[0]!;
+    const ctx = turn.mock.calls.find(
       ([, c]) => (c as any).message === "Tashkent",
     )![1];
     expect(ctx).toMatchObject({
       suggestedAnswerTarget: observation.outcome,
-      remainingCalls: 0,
     });
+    expect(ctx).not.toHaveProperty("remainingCalls");
     expect(observation.outcome).toMatch(/^Q[12]$/);
     expect(JSON.stringify(observation)).not.toMatch(
       /Tashkent|poster|report|decision-test/,
@@ -331,8 +335,8 @@ export async function replayDecisions(
     });
     expect(await send("Tashkent", { requestId })).toEqual(reply);
     await drain();
-    expect(provider).toHaveBeenCalledTimes(5);
-    delete process.env.PROBOXAI_EMPLOYEE_PRO_CALLS;
+    expect(provider).toHaveBeenCalledTimes(7);
+    delete process.env.PROBOXAI_EMPLOYEE_MODEL_LED_CALLS;
 
     // Discard a late decision when an owner has already changed the question.
     const extra = await start("language", "Which language?");
@@ -352,7 +356,7 @@ export async function replayDecisions(
     provider
       .mockRejectedValueOnce(new Error("Google unavailable"))
       .mockResolvedValueOnce(new Response(null, { status: 429 }));
-    pro.mockResolvedValueOnce(
+    turn.mockResolvedValueOnce(
       output({ answer: "Which detail are you providing?" }),
     );
     const outages = await send("That one please");
@@ -364,8 +368,8 @@ export async function replayDecisions(
         { observations: [{ attempts: 2, metrics: { label: "unavailable" } }] },
       ],
     });
-    expect(pro.mock.calls.at(-1)![1]).toHaveProperty("openQuestions");
-    expect(pro.mock.calls.at(-1)![1]).not.toHaveProperty(
+    expect(turn.mock.calls.at(-1)![1]).toHaveProperty("openQuestions");
+    expect(turn.mock.calls.at(-1)![1]).not.toHaveProperty(
       "suggestedAnswerTarget",
     );
 
@@ -379,7 +383,7 @@ export async function replayDecisions(
       }).expect(200);
       return new Response(null, { status: 503 });
     });
-    pro.mockResolvedValueOnce(output({ answer: "Do you mean the report?" }));
+    turn.mockResolvedValueOnce(output({ answer: "Do you mean the report?" }));
     const revoked = await send("Could it be February?");
     await drain();
     expect(provider).toHaveBeenCalledTimes(beforeChange + 1);
@@ -415,7 +419,7 @@ export async function replayDecisions(
       inputTokens: 2,
       outputTokens: 3,
     });
-    pro.mockResolvedValueOnce(
+    turn.mockResolvedValueOnce(
       output({
         acceptance: "Proofread before launch",
         steps: [step("proofread", "Proofread the launch page", "task")],
@@ -449,7 +453,7 @@ export async function replayDecisions(
     const prior = provider.mock.calls.length;
     await start("name", "Which product?");
     await start("month", "Which month?");
-    pro.mockResolvedValueOnce(
+    turn.mockResolvedValueOnce(
       output({ answer: "The task still needs your review." }),
     );
     await send("yes");
@@ -460,41 +464,21 @@ export async function replayDecisions(
     ).toBe("review");
     await db.employeeTopic.deleteMany({ where: { employeeId } });
 
-    // The same selection and fallback apply on the non-Pro router.
-    delete process.env.PROBOXAI_EMPLOYEE_PRO_PROJECTS;
-    provider
-      .mockResolvedValueOnce(new Response(null, { status: 429 }))
-      .mockImplementationOnce(async (_url, init) => {
-        const { questions } = JSON.parse(String(init?.body));
-        return Response.json({
-          answers: questions.map((q: { type: string; name: string }) =>
-            q.type === "predicate"
-              ? { type: q.type, name: q.name, probability: 0.01 }
-              : {
-                  type: q.type,
-                  name: q.name,
-                  choice:
-                    q.name === "action"
-                      ? "status"
-                      : q.name === "language"
-                        ? "en"
-                        : "none",
-                  confidence: 0.99,
-                },
-          ),
-        });
-      });
+    delete process.env.PROBOXAI_EMPLOYEE_MODEL_LED_PROJECTS;
+    turn.mockResolvedValueOnce(output({ answer: "No outstanding work." }));
     const status = await send("How is my project going?");
     await drain();
     expect(
       (await run(status.runId)).work.find((w) => w.key === "_route"),
     ).toMatchObject({
       state: "done",
-      model: "openai:gpt-6-luna",
-      observations: [{ phase: "legacy", attempts: 2, outcome: "status" }],
+      model: settings.plannerModel,
+      observations: [],
+      result: "No outstanding work.",
     });
+    expect(provider).toHaveBeenCalledTimes(prior);
   } finally {
-    pro.mockRestore();
+    turn.mockRestore();
     specialist.mockRestore();
     reviewer.mockRestore();
     provider.mockRestore();

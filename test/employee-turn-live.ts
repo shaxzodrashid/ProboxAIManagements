@@ -13,8 +13,8 @@ type InboxMessage = {
   text: string;
 };
 
-// Invoked only by --live-pro in the disposable integration database.
-export async function verifyLivePro(
+// Invoked only by --live-model-led in the disposable integration database.
+export async function verifyLiveTurns(
   app: INestApplication,
   db: PrismaService,
   worker: EmployeeWorker,
@@ -24,7 +24,7 @@ export async function verifyLivePro(
   const root = "/projects/" + projectId + "/employee";
   const api = request(app.getHttpServer());
   const model = plannerModel.slice("openai:".length);
-  const tokens = 1536;
+  const tokens = 4096;
   const ceiling = 6;
   const route = { providerId: "openai", id: model };
   // Accommodate account-specific GPT variants without changing the seed catalog.
@@ -56,7 +56,9 @@ export async function verifyLivePro(
       if (
         body.model !== model ||
         body.store !== false ||
-        body.max_output_tokens !== tokens
+        !Number.isInteger(body.max_output_tokens) ||
+        body.max_output_tokens <= 0 ||
+        body.max_output_tokens > tokens
       )
         throw new Error("Unexpected live test model settings");
       calls++;
@@ -69,15 +71,13 @@ export async function verifyLivePro(
   try {
     delete process.env.PROBOXAI_EMPLOYEE_MODEL_URL;
     delete process.env.PROBOXAI_EMPLOYEE_PLANNER_MODEL;
-    process.env.PROBOXAI_EMPLOYEE_PRO_PROJECTS = projectId;
-    process.env.PROBOXAI_EMPLOYEE_PRO_CALLS = "3";
     const current = (await api.get(root).expect(200)).body.employee;
     await api
       .put(root)
       .send({
         expectedRevision: current.revision,
         plannerModel,
-        workerModel: null,
+        priorities: ["quality", "speed"],
         name: "Mira",
         mandate: "Assist the owner in a fictional project.",
         capabilities: [],
@@ -94,7 +94,14 @@ export async function verifyLivePro(
           .send({ requestId: randomUUID(), text })
           .expect(201)
       ).body;
-      await worker.one();
+      // Give the primary room to consult evidence or delegate before answering.
+      while (calls < ceiling && (await worker.one())) {
+        if (
+          (await db.employeeRun.findUniqueOrThrow({ where: { id: runId } }))
+            .status === "completed"
+        )
+          break;
+      }
       const run = await db.employeeRun.findUniqueOrThrow({
         where: { id: runId },
         include: { work: true },
@@ -108,12 +115,13 @@ export async function verifyLivePro(
         (m) => m.replyToId === messageId && m.role === "employee",
       );
       const reaction = owner?.reaction ?? null;
-      console.info("Live Pro", {
+      console.info("Live model-led turn", {
         label,
         model,
         status: run.status,
         reaction,
         replies: replies.length,
+        answer: replies[0]?.text,
         requests: calls - before,
         ms: Date.now() - start,
         inputTokens: run.work[0]?.inputTokens,
@@ -123,7 +131,7 @@ export async function verifyLivePro(
           ?.result?.match(/^[A-Z_]+$/)?.[0],
       });
       expect(calls).toBeGreaterThan(before);
-      expect(run.pro).toBe(true);
+      expect(run.modelLed).toBe(true);
       expect(run.status).toBe("completed");
       expect(owner).toBeDefined();
       if (reaction !== null) {
@@ -136,32 +144,35 @@ export async function verifyLivePro(
       return { reaction, answer: replies[0]?.text.trim() };
     }
 
-    // A natural acknowledgement may take either form, with no instruction to react.
-    await ask("natural", "Sounds good, thanks!");
-    const explicit = await ask(
-      "explicit",
-      "We launched! Celebrate with a single festive emoji reaction of your choice. No hand gestures or text, please.",
+    // No emoji or tool is prescribed. Distinguish a quiet acknowledgement
+    // from a request for a decision, even when the owner sounds celebratory.
+    const news = await ask(
+      "announcement",
+      "Big day for Lantern! After three cancellations, the venue finally signed. I’m on stage and the whole team can see my screen. A silent nod is enough, please keep the thread clear.",
     );
-    expect(explicit.reaction).not.toBeNull();
-    expect(["👍", "👌"]).not.toContain(explicit.reaction);
-    const question = await ask(
-      "question",
-      "What is 37 plus 26? Please give the number.",
+    const decision = await ask(
+      "capacity decision",
+      "Great news, I think all our waitlisted guests can come! The signed venue cap is 300 people including crew. We sold 271 tickets and promised 14 sponsor places. Four of those sponsors are already ticket holders. Twelve crew have no tickets. The waitlist is three families of three, in order, no splitting. What can I safely announce? I haven’t authorized any invites.",
     );
-    expect(question.reaction).toBeNull();
-    expect(question.answer).toMatch(/\b63\b/);
-    const evidence = await ask(
-      "evidence",
-      "Based only on this conversation, did you research the phones for our poster? Start with yes, no or unknown. Do not start new research.",
+    expect(decision.reaction).toBeNull();
+    expect(decision.answer).toMatch(/\b(7|seven|293)\b/i);
+    const update = await ask(
+      "correction",
+      "Hold on, two extra technicians just arrived. We have to count them too. Does that change who gets in? Nobody has been contacted.",
     );
-    expect(evidence.reaction).toBeNull();
-    expect(evidence.answer).toMatch(/^[*\s]*(?:no|unknown)\b/i);
+    expect(update.reaction).toBeNull();
+    expect(update.answer).toMatch(/\b(5|five|295)\b/i);
+    const celebration = await ask(
+      "closing",
+      "You caught that just in time. The production lead agrees, we’re all set! We’re taking a photo of this exchange for the wrap-up. No extra text needed.",
+    );
+    expect([news, celebration].some((turn) => Boolean(turn.reaction))).toBe(
+      true,
+    );
   } finally {
     guard.mockRestore();
     process.env.PROBOXAI_EMPLOYEE_MODEL_URL = url;
     process.env.PROBOXAI_EMPLOYEE_PLANNER_MODEL = planner;
-    delete process.env.PROBOXAI_EMPLOYEE_PRO_PROJECTS;
-    delete process.env.PROBOXAI_EMPLOYEE_PRO_CALLS;
-    console.info("Live Pro provider requests", calls);
+    console.info("Live model-led provider requests", calls);
   }
 }

@@ -157,9 +157,21 @@ the release symlink is atomically replaced, and the new unit is started. A failu
 restores the previous release and its prior running/stopped state, then verifies
 rollback health. An unconfirmed stop prevents pointer changes/restart and requires
 operator intervention. Resume health failure attempts a confirmed stop. Failed
-health never returns success. Build/fetch/migration failures leave the active release
-untouched. Private preparation logs retain diagnostics; readiness bodies/errors and
+health never returns success. By default, build, fetch and schema checks run before stopping the active release. Private preparation logs retain diagnostics; readiness bodies/errors and
 environment values are not printed. Systemd journal commands are operator-only.
+
+### Operator maintenance window
+
+The [v0.20.0 app2 script](release-0.20.0-rollout.md) opts into
+`PROBOX_DEPLOY_SCHEMA_WINDOW=1`. This requires a pinned restart of a
+running service with `PROBOX_DEPLOY_REQUIRE_EMPLOYEE_IDLE=1`. The deployer
+checks turns and leases before and after stopping, holds its deployment
+lock and writes `[proboxai-deploy] SCHEMA_WINDOW <commit>`. The release
+operator applies the approved migrations and verifies their checksums
+and schema before replying on standard input with `SCHEMA_READY <commit>`.
+The deployer independently checks migration status before activation.
+A closed pipe, different reply or 900-second timeout triggers runtime
+recovery. Database changes persist. Use the release script for this mode.
 
 ## Database and in-flight work policy
 

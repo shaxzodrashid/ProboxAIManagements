@@ -3,13 +3,12 @@ import { PrismaService } from "../prisma/prisma.service";
 import { lockWorkspace } from "../prisma/workspace-lock";
 import { employeeAccess, ownerOf } from "./employee-access";
 import { EmployeeWakeup } from "./employee-wakeup";
-import { admit, notice } from "./employee-runs";
+import { admit } from "./employee-runs";
 import {
   notifyAgentOwner,
   notifyScheduleDelay,
 } from "./employee-notifications";
 import { sourceRefs } from "./employee-search";
-import { failureText } from "./employee-failures";
 import { nextOccurrence } from "./employee-calendar";
 import { checkTasks, taskFilter } from "./employee-task-check";
 import type { Language } from "./employee-chat";
@@ -52,10 +51,12 @@ export class EmployeeQueue {
   })();
   private waking = false;
   private closing = false;
+  private reviewing?: Promise<void>;
 
   constructor(
     private readonly db: PrismaService,
     private readonly execute: (claim: Claim) => Promise<boolean>,
+    private readonly reviewProgress?: () => Promise<boolean>,
   ) {}
   start() {
     if (
@@ -76,6 +77,7 @@ export class EmployeeQueue {
     this.closing = true;
     clearInterval(this.timer);
     await this.notifications.close();
+    await this.reviewing;
   }
   private sweep() {
     void this.tick().catch(() =>
@@ -101,6 +103,23 @@ export class EmployeeQueue {
       } finally {
         this.waking = false;
       }
+    }
+    // Progress checks have their own slot. A long Session must never occupy
+    // the only worker that can ask whether the owner needs an update.
+    if (
+      this.lane !== "chat" &&
+      !this.reviewing &&
+      this.reviewProgress &&
+      !this.closing
+    ) {
+      this.reviewing = this.reviewProgress()
+        .then(() => undefined)
+        .catch(() =>
+          logger.warn("Skipping an optional project agent progress review"),
+        )
+        .finally(() => {
+          this.reviewing = undefined;
+        });
     }
     await this.dispatch();
   }
@@ -355,33 +374,11 @@ export class EmployeeQueue {
           data: { status: confirmed ? "cancelled" : "needs_verification" },
         });
         if (confirmed || !changed.count) return;
-        if (r.pro) {
-          await notifyAgentOwner(
-            tx,
-            r.topic.employee,
-            r.id,
-            "agent.verification",
-          );
-          return;
-        }
-        const text = failureText(
-          "SESSION_STOP_UNCONFIRMED",
-          r.message.language as Language,
-        );
-        const note = await notice(
-          tx,
-          r.topic.employee,
-          r,
-          "attention:verification",
-          text,
-        );
         await notifyAgentOwner(
           tx,
           r.topic.employee,
           r.id,
           "agent.verification",
-          undefined,
-          note.id,
         );
       });
     }

@@ -23,6 +23,7 @@ export async function currentSessions(
   e: ProjectEmployee,
   grants: Set<string>,
   ids: string[],
+  scopeType: "session_history" | "session_status" = "session_history",
 ) {
   const current = new Map<string, SourceRef>();
   if (
@@ -31,12 +32,7 @@ export async function currentSessions(
     !grants.has("sessions.read")
   )
     return current;
-  const scope = await allowedSources(
-    tx,
-    e,
-    grants,
-    new Set(["session_history"]),
-  );
+  const scope = await allowedSources(tx, e, grants, new Set([scopeType]));
   const rows = await tx.$queryRaw<
     SourceRow[]
   >`SELECT * FROM (${scope}) s WHERE s.id=ANY(${[...new Set(ids)]}::text[])`;
@@ -58,6 +54,7 @@ export async function readableWork(
   e: ProjectEmployee,
   grants: Set<string>,
   work: ReferencedWork[],
+  scopeType: "session_history" | "session_status" = "session_history",
 ) {
   const search = e.capabilities.includes("search");
   const candidates = work.filter(
@@ -80,6 +77,7 @@ export async function readableWork(
         r.type === "session" ? [r.id] : [],
       ),
     ]),
+    scopeType,
   );
   return (w: ReferencedWork) => {
     if (!eligible.has(w)) return;

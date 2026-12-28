@@ -17,8 +17,9 @@ import type {
   EmployeeModelCatalog,
   ModelRoute,
 } from "./employee-model-catalog";
-import type { ProContext } from "./employee-pro-context";
-import type { ProResponse } from "./employee-pro-contract";
+import type { TurnContext } from "./employee-turn-context";
+import type { TurnResponse } from "./employee-turn-contract";
+import { followupMode } from "./employee-turn-policy";
 import { displayQuestion } from "./employee-questions";
 import type { ReviewEvidence } from "./employee-review";
 import type { SourceRef } from "./employee-search";
@@ -38,21 +39,13 @@ export type Followup = {
   match?: string;
 };
 
-export function followupMode() {
-  const mode =
-    process.env.PROBOXAI_EMPLOYEE_PRO_DECISIONS_MODE?.trim() || "advice";
-  return mode === "context" || mode === "shadow" || mode === "advice"
-    ? mode
-    : "off";
-}
-
 // Query independently of the bounded planner view. A fifth, unshown or
 // inaccessible question cannot silently turn an ambiguous answer into a match.
 export async function pendingQuestions(
   tx: Tx,
   e: ProjectEmployee,
   s: InboxItem,
-  view: ProContext,
+  view: TurnContext,
 ) {
   const rows = await tx.employeeWork.findMany({
     where: {
@@ -197,7 +190,7 @@ export async function prepareFollowup(
   tx: Tx,
   e: ProjectEmployee,
   s: InboxItem,
-  view: ProContext,
+  view: TurnContext,
   catalog: EmployeeModelCatalog,
   model: ModelRoute,
 ): Promise<Followup | undefined> {
@@ -218,8 +211,7 @@ export async function prepareFollowup(
   const questions = await pendingQuestions(tx, e, s, view);
   // Leave room for the planner's existing input and the advisory envelope.
   if (!questions || JSON.stringify(questions).length > 34000) return;
-  if (mode === "context" || (mode === "advice" && view.remainingCalls < 1))
-    return { mode: "context", questions };
+  if (mode === "context") return { mode: "context", questions };
   const batch = await decisionInput(
     tx,
     e,
@@ -259,7 +251,7 @@ export function followupContext(f: Followup) {
   };
 }
 
-export function proposedTarget(questions: Question[], value: ProResponse) {
+export function proposedTarget(questions: Question[], value: TurnResponse) {
   if ("tool" in value || !("goal" in value) || value.goal?.action !== "answer")
     return;
   const g = value.goal;
@@ -273,7 +265,7 @@ export function proposedTarget(questions: Question[], value: ProResponse) {
   );
 }
 
-export function conflictingFollowup(f: Followup, value: ProResponse) {
+export function conflictingFollowup(f: Followup, value: TurnResponse) {
   if (!f.match || "tool" in value) return false;
   const proposed = proposedTarget(f.questions, value);
   if (proposed) return proposed !== f.match;

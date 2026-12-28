@@ -39,6 +39,7 @@ export function isNewImage(step: EmployeeWork) {
         "upload_handle",
         "revision",
         "session_history",
+        "session_status",
         "draft",
       ].includes(r.type),
     )

@@ -181,12 +181,12 @@ export class EmployeeModelCatalog {
   // Persist native defaults once. Removing a key or disabling a model must never
   // silently transfer previously delegated work to another provider.
   defaults(): ModelSettings {
-    const { planner, worker } = this.resolve();
-    if (!planner || !worker || planner.providerId === "gateway")
+    const { planner } = this.resolve();
+    if (!planner || planner.providerId === "gateway")
       return { plannerModel: null, workerModel: null };
     return {
       plannerModel: planner.key,
-      workerModel: worker.key === planner.key ? null : worker.key,
+      workerModel: null,
     };
   }
 
@@ -206,9 +206,9 @@ export class EmployeeModelCatalog {
   }
 
   runtime(settings: ModelSettings | null) {
-    const { planner, worker } = this.resolve(settings);
+    const { planner } = this.resolve(settings);
     return {
-      planner: Boolean(planner && worker),
+      planner: Boolean(planner),
       decisionProviders: this.decisionProviders(),
       defaultDecisionProvider:
         planner?.providerId === "gateway" ? "off" : defaultDecisionProvider(),

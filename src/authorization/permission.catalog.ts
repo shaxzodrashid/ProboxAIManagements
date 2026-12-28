@@ -51,8 +51,8 @@ export const PermissionDefinitions: ReadonlyArray<{
 }> = [
   permission(
     Permissions.EMPLOYEES_MANAGE_OWN,
-    "Manage personal project employees",
-    "Delegate eligible work in a joined project and manage only your own employee.",
+    "Manage personal project agents",
+    "Delegate eligible work in a joined project and manage only your own agent.",
     "Agents",
   ),
   permission(

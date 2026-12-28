@@ -21,7 +21,7 @@ import {
   validatedRows,
 } from "./employee-sources";
 
-export const PRO_SESSION_TOOLS = `
+export const TURN_SESSION_TOOLS = `
 {"tool":"session.search","query"?:string} lists visible project Sessions including user-created work. Search by title, session/task ID, prompt or completed assistant text.
 {"tool":"session.inspect","sessionId":string,"turnId"?:string,"eventId"?:string} reads the visible transcript and tool timeline, newest first. Use either optional ID to focus.
 {"tool":"session.read_artifacts","sessionId":string} lists retained Project Files outputs and pinned inputs by exact revision, subject to file access. Use file.inspect before delivery.
@@ -269,7 +269,7 @@ async function inspect(
 
 // The caller supplies employeeAccess grants from this transaction and
 // rehydrates every returned reference before another model call or delivery.
-export async function proSessions(
+export async function readTurnSessions(
   tx: Tx,
   e: ProjectEmployee,
   grants: Set<string>,

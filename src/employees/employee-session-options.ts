@@ -111,7 +111,7 @@ export async function sessionOptions(
   ownerId: string,
   catalog: ModelCatalogService,
   canCreateTask: boolean,
-  pro = false,
+  modelLed = false,
 ) {
   const providers = sessionProviders(catalog);
   if (!providers.length)
@@ -172,7 +172,7 @@ export async function sessionOptions(
         ? "Use taskId new when no task is specified. "
         : "Ask for a missing task. ") +
       "For managed media add plugin from sessionTools (image-editor for a PNG or video for an MP4), jobId and inputRevisionIds ([] if none). Each Image Editor Session delivers one verified PNG to chat. Use one Session per requested image. Use workspace-write and ask-for-approval or approve-for-me. " +
-      (pro
+      (modelLed
         ? "Use only attached library revision IDs or revisions verified by file.inspect in this turn. Project file inputs go to owner review. "
         : "Use only owner-supplied IDs. ") +
       (canCreateTask

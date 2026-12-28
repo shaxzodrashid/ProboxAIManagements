@@ -20,9 +20,11 @@ const comparison =
     : undefined;
 const conversation = process.argv[2] === "--live-conversation";
 const followups = process.argv[2] === "--live-followups";
-const pro = process.argv[2] === "--live-pro";
+const primary = process.argv[2] === "--live-primary";
+const modelLed =
+  primary || ["--live-model-led", "--live-pro"].includes(process.argv[2]);
 const live =
-  process.argv[2] === "--live" || conversation || followups || pro
+  process.argv[2] === "--live" || conversation || followups || modelLed
     ? process.argv[3]
     : undefined;
 const providers = {
@@ -34,19 +36,19 @@ if (
   process.argv.length > 2 &&
   !comparison &&
   (!live ||
-    (pro && !live.startsWith("openai:gpt-")) ||
+    (modelLed && !live.startsWith("openai:gpt-")) ||
     !/^(openai|anthropic|deepmind):[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(
       live,
     ))
 )
   throw new Error(
-    "Usage: pnpm test:employee [--live|--live-conversation|--live-followups provider:model | --live-pro openai:gpt-... | --compare path-to-v0.4.19]",
+    "Usage: pnpm test:employee [--live|--live-conversation|--live-followups provider:model | --live-primary openai:gpt-... | --live-model-led openai:gpt-... | --compare path-to-v0.4.19]",
   );
 const credential = live && providers[live.split(":")[0]];
 let apiKey = credential && process.env[credential]?.trim();
-// Only the explicit live Pro test may read a local key. Never import other
+// Only the explicit live model-led test may read a local key. Never import other
 // .env settings into the disposable database or route synthetic tests live.
-if (pro && !apiKey) {
+if (modelLed && !apiKey) {
   try {
     apiKey = parseEnv(
       readFileSync(new URL("../.env", import.meta.url), "utf8"),
@@ -102,15 +104,20 @@ for (const key of Object.keys(env))
     ) ||
     Object.values(providers).includes(key) ||
     key === "EMPLOYEE_LIVE_MODEL" ||
+    key === "EMPLOYEE_LIVE_MODEL_LED" ||
     key === "EMPLOYEE_LIVE_PRO"
   )
     delete env[key];
+// An absent variable can be repopulated from .env by Prisma or a child
+// process. Explicit empty values keep every non-live fixture isolated.
+for (const key of Object.values(providers)) env[key] = "";
 function run(bin, args, stdio = "inherit") {
   const r = spawnSync(bin, args, {
     env,
     stdio,
     windowsHide: true,
-    timeout: env.EMPLOYEE_SEARCH_SCALE === "1" ? 1000000 : 300000,
+    timeout:
+      env.EMPLOYEE_SEARCH_SCALE === "1" ? 1000000 : primary ? 660000 : 300000,
   });
   if (r.error || r.status !== 0)
     throw new Error(bin + " failed (" + (r.error?.code ?? r.status) + ")");
@@ -194,7 +201,7 @@ try {
     );
     env.EMPLOYEE_TEST_DATABASE_URL = env.DATABASE_URL;
     if (live) {
-      env[pro ? "EMPLOYEE_LIVE_PRO" : "EMPLOYEE_LIVE_MODEL"] = live;
+      env[modelLed ? "EMPLOYEE_LIVE_MODEL_LED" : "EMPLOYEE_LIVE_MODEL"] = live;
       env[credential] = apiKey;
     }
     run(process.execPath, [
@@ -204,8 +211,10 @@ try {
       ...(live
         ? [
             "--testNamePattern",
-            pro
-              ? "live Pro acknowledgements"
+            modelLed
+              ? primary
+                ? "live primary delegation"
+                : "live model-led acknowledgements"
               : followups
                 ? "live synthetic employee follow-ups"
                 : conversation

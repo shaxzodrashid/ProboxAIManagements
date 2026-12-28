@@ -10,14 +10,21 @@ import {
   readableWork,
   sessionSummary,
 } from "./employee-context-summary";
-import { searchSources, type SourceRef } from "./employee-search";
+import {
+  readProjectText,
+  searchSourcePage,
+  searchSources,
+  type SourceRef,
+} from "./employee-search";
 import { displayQuestion } from "./employee-questions";
 import { keywordsOf } from "./employee-terms";
 import { memoryVersion } from "./employee-memory";
-import { PRO_SESSION_TOOLS, proSessions } from "./employee-pro-sessions";
-import { PRO_FILE_TOOLS, searchProFiles } from "./employee-pro-files";
-import type { ProRead } from "./employee-pro-contract";
-import { plain } from "./employee-contract";
+import { relatedMessages } from "./employee-recall";
+import { TURN_SESSION_TOOLS, readTurnSessions } from "./employee-turn-sessions";
+import { TURN_FILE_TOOLS, searchTurnFiles } from "./employee-turn-files";
+import type { TurnRead } from "./employee-turn-contract";
+import { liveStages } from "./employee-stage";
+import { fingerprint, plain, workTitle } from "./employee-contract";
 import { attachmentFields, fileRef } from "./employee-attachments";
 import {
   DELIVERY_TOOLS,
@@ -54,7 +61,7 @@ function fit<T>(items: T[], room: number) {
   return selected;
 }
 
-export async function proContext(
+export async function turnContext(
   tx: Tx,
   e: ProjectEmployee,
   s: InboxItem,
@@ -68,7 +75,8 @@ export async function proContext(
     unavailableQuote?: boolean;
     acceptance?: string;
   } | null;
-  const readOnly = !!meta?.readOnly;
+  const child = s.kind === "subagent";
+  const readOnly = child || !!meta?.readOnly;
   const allowChanges =
     message.role === "owner" &&
     !readOnly &&
@@ -88,7 +96,7 @@ export async function proContext(
     topicId: true,
     message: { select: { text: true } },
     work: {
-      where: { kind: { notIn: ["route", "plan", "summary"] } },
+      where: { kind: { notIn: ["route", "plan", "summary", "progress"] } },
       select: {
         key: true,
         kind: true,
@@ -102,56 +110,68 @@ export async function proContext(
       take: 12,
     },
   };
-  const [previous, active, finished, focus] = await Promise.all([
-    tx.employeeMessage.findMany({
-      where: {
-        topic: { employeeId: e.id },
-        sequence: { lt: message.sequence },
-        topicId: { not: s.run.topicId },
-        NOT: [
-          { requestKey: { contains: ":attention:" } },
-          { requestKey: { endsWith: ":ack" } },
-        ],
-      },
-      orderBy: { sequence: "desc" },
-      take: 16,
-      select: {
-        id: true,
-        role: true,
-        reaction: true,
-        text: true,
-        replyToId: true,
-        sequence: true,
-        resultWork: {
-          select: {
-            kind: true,
-            result: true,
-            sourceRefs: true,
-            instruction: true,
-            target: true,
-            artifactId: true,
+  const [previous, active, finished, focus, related] = await Promise.all([
+    child
+      ? []
+      : tx.employeeMessage.findMany({
+          where: {
+            topic: { employeeId: e.id },
+            sequence: { lt: message.sequence },
+            topicId: { not: s.run.topicId },
+            NOT: [
+              { requestKey: { contains: ":attention:" } },
+              { requestKey: { endsWith: ":ack" } },
+            ],
           },
-        },
-      },
-    }),
-    tx.employeeRun.findMany({
-      where: {
-        ...scope,
-        status: {
-          in: ["queued", "running", "waiting", "blocked", "needs_verification"],
-        },
-      },
-      select,
-      orderBy: { updatedAt: "desc" },
-      take: 32,
-    }),
-    tx.employeeRun.findMany({
-      where: { ...scope, status: "completed" },
-      select,
-      orderBy: { updatedAt: "desc" },
-      take: 12,
-    }),
-    meta?.focusRunId || message.replyToId
+          orderBy: { sequence: "desc" },
+          take: 16,
+          select: {
+            id: true,
+            role: true,
+            reaction: true,
+            text: true,
+            replyToId: true,
+            sequence: true,
+            resultWork: {
+              select: {
+                kind: true,
+                result: true,
+                sourceRefs: true,
+                instruction: true,
+                target: true,
+                artifactId: true,
+              },
+            },
+          },
+        }),
+    child
+      ? []
+      : tx.employeeRun.findMany({
+          where: {
+            ...scope,
+            status: {
+              in: [
+                "queued",
+                "running",
+                "waiting",
+                "blocked",
+                "needs_verification",
+              ],
+            },
+          },
+          select,
+          orderBy: { updatedAt: "desc" },
+          take: 32,
+        }),
+    child
+      ? []
+      : tx.employeeRun.findMany({
+          where: { ...scope, status: "completed" },
+          select,
+          orderBy: { updatedAt: "desc" },
+          take: 12,
+        }),
+    !child && (meta?.focusRunId || message.replyToId)
       ? tx.employeeRun.findFirst({
           where: {
             ...scope,
@@ -164,6 +184,7 @@ export async function proContext(
           orderBy: { createdAt: "desc" },
         })
       : null,
+    child ? { items: [] } : relatedMessages(tx, e.id, s, message.text, 0, true),
   ]);
   const terms = keywordsOf(message.text).slice(0, 12);
   const score = (r: (typeof active)[number]) =>
@@ -196,7 +217,15 @@ export async function proContext(
     })),
     12000,
   );
-  const history = [];
+  const history: {
+    id: string;
+    role: string;
+    sequence: number;
+    replyToId: string | null;
+    requiresRead?: true;
+    employeeReaction?: string;
+    text?: string;
+  }[] = [];
   let room = 6000;
   for (const m of previous) {
     const w = m.resultWork;
@@ -231,20 +260,33 @@ export async function proContext(
     if (room <= 0) break;
   }
   const readTools = [
-    '{"tool":"message.read","messageId":"exact previous message ID","offset"?:number} reads the original authorized message, including replies marked requiresRead. Follow nextOffset for long quotes.',
-    '{"tool":"goal.inspect","runId":"exact run id"} for current checkpoints and receipts. Verify findings before citing.',
-    '{"tool":"schedule.list"} for current schedules.',
-    '{"tool":"memory.search","q":"phrase or id"} for current private notes.',
+    ...(child
+      ? []
+      : [
+          '{"tool":"message.search","q":"terms","offset"?:number} finds relevant earlier conversations in your private inbox across topics. Use message.read for full text.',
+          '{"tool":"message.read","messageId":"exact previous message ID","offset"?:number} reads the original authorized message, including replies marked requiresRead. Follow nextOffset for long quotes.',
+          '{"tool":"goal.list","q"?:string,"offset"?:number} finds older assignments in this private inbox. Use goal.inspect to check a result or act on a previously unseen assignment.',
+          '{"tool":"goal.inspect","runId":"exact run id","offset"?:number} for live stages, checkpoints, owner decisions, receipts and retries. Use for progress questions.',
+          '{"tool":"schedule.list","offset"?:number} for current schedules.',
+        ]),
+    ...(s.dependencies.length
+      ? [
+          '{"tool":"work.read","key":"exact dependency key","offset"?:number} reads the full result in pages. Use for partial or omitted findings.',
+          '{"tool":"work.list","offset"?:number} lists completed dependencies and their exact keys in pages.',
+        ]
+      : []),
+    '{"tool":"memory.search","q"?:string,"offset"?:number} finds current private notes by phrase or id. Omit q to browse.',
     ...(search
       ? [
-          '{"tool":"project.search","q":"phrase or typed id"} for project evidence.',
+          '{"tool":"project.search","q":"phrase or typed id","offset"?:number} for project evidence. When complete is true, the excerpt contains the entire authorized record body. Reuse it. Use project.read for incomplete records. Follow nextOffset or narrow the phrase.',
+          '{"tool":"project.read","type":"task"|"article"|"draft","id":"exact search result id","offset"?:number} reads the full record beyond a search excerpt.',
           '{"tool":"attachment.search","q"?:string,"messageId"?:string,"offset"?:number} lists prior owner upload handles by filename or message, without sending their contents.',
           '{"tool":"attachment.inspect","attachmentId":string,"offset"?:number} selects one private upload and reads available text. Use the exact ID for a reviewed Session input. Follow nextOffset for further pages.',
         ]
       : []),
-    ...(search && grants.has("sessions.read") ? [PRO_SESSION_TOOLS] : []),
-    ...(search && grants.has("projects.files.read") ? [PRO_FILE_TOOLS] : []),
-    ...(search && message.role === "owner" && !s.dependencies.length
+    ...(search && grants.has("sessions.read") ? [TURN_SESSION_TOOLS] : []),
+    ...(search && grants.has("projects.files.read") ? [TURN_FILE_TOOLS] : []),
+    ...(!child && search && message.role === "owner" && !s.dependencies.length
       ? [DELIVERY_TOOLS]
       : []),
   ];
@@ -270,27 +312,98 @@ export async function proContext(
     allowChanges,
     readTools,
     goals,
+    relatedMessages: related.items.filter(
+      (m) => !history.some((h) => h.id === m.id && h.text),
+    ),
     history: history.reverse(),
     acceptance: meta?.acceptance,
-    callsLimit: s.run.limit,
-    remainingCalls: s.run.limit - s.run.calls - 1,
     ...(s.result ? { previousFailure: excerpt(s.result, 240) } : {}),
   };
 }
-export type ProContext = Awaited<ReturnType<typeof proContext>>;
+export type TurnContext = Awaited<ReturnType<typeof turnContext>>;
 
+export type TurnObservation = {
+  result: unknown;
+  refs: SourceRef[];
+  checkpoint?: { runId: string; version: string };
+};
 // A failed lookup is an observation, never a source of inferred access.
-export async function readProContext(
+export async function readTurnContext(
   tx: Tx,
   e: ProjectEmployee,
   grants: Set<string>,
   s: InboxItem,
-  input: ProRead,
+  input: TurnRead,
   deliveries: DeliveryChoices = new Map(),
-): Promise<{ result: unknown; refs: SourceRef[] }> {
+  observed?: Map<string, TurnContext["goals"][number]>,
+): Promise<TurnObservation> {
   const { tool, q } = input;
   const unavailable = { result: { unavailable: true }, refs: [] };
   try {
+    const page = input.offset ?? 0;
+    if (
+      typeof page !== "number" ||
+      !Number.isSafeInteger(page) ||
+      page < 0 ||
+      page > 2147483647
+    )
+      return unavailable;
+    if (
+      s.kind === "subagent" &&
+      ["message", "schedule", "goal", "delivery"].includes(tool.split(".")[0]!)
+    )
+      return unavailable;
+    if (tool === "message.search" && plain(q, 180) && !q.includes("\0"))
+      return { result: await relatedMessages(tx, e.id, s, q, page), refs: [] };
+    if (tool === "work.list") {
+      const keys = s.dependencies.slice(page, page + 40);
+      return {
+        result: {
+          keys,
+          nextOffset:
+            page + keys.length < s.dependencies.length
+              ? page + keys.length
+              : null,
+        },
+        refs: [],
+      };
+    }
+    if (
+      tool === "work.read" &&
+      typeof input.key === "string" &&
+      s.dependencies.includes(input.key)
+    ) {
+      const step = await tx.employeeWork.findFirst({
+        where: { runId: s.runId, key: input.key, state: "done" },
+        select: {
+          key: true,
+          kind: true,
+          result: true,
+          title: true,
+          sourceRefs: true,
+          artifactId: true,
+        },
+      });
+      if (!step) return unavailable;
+      // Every dependency was reauthorized at prepare and is rechecked before
+      // and after this read, including the complete set of its source refs.
+      const content = historyText(step.result ?? "");
+      const text = content
+        .slice(page, page + 6000)
+        .replace(/[\uD800-\uDBFF]$/u, "");
+      const next = page + text.length;
+      return {
+        result: {
+          key: step.key,
+          kind: step.kind,
+          title: step.title,
+          artifactId: step.artifactId,
+          text,
+          nextOffset: next < content.length ? next : null,
+        },
+        refs: [],
+      };
+    }
     if (tool === "message.read" && isUUID(input.messageId, "4")) {
       const offset = input.offset ?? 0;
       if (
@@ -348,6 +461,44 @@ export async function readProContext(
         },
       };
     }
+    if (tool === "goal.list") {
+      if (q !== undefined && (!plain(q, 180) || q.includes("\0")))
+        return unavailable;
+      const goals = await tx.employeeRun.findMany({
+        where: {
+          topic: { employeeId: e.id },
+          lane: "work",
+          status: { not: "superseded" },
+          message: {
+            sequence: { lt: s.run.message.sequence },
+            ...(q
+              ? { text: { contains: q, mode: "insensitive" as const } }
+              : {}),
+          },
+        },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        skip: page,
+        take: 13,
+        select: {
+          id: true,
+          revision: true,
+          status: true,
+          updatedAt: true,
+          message: { select: { text: true } },
+        },
+      });
+      return {
+        refs: [],
+        result: {
+          items: goals.slice(0, 12).map(({ id, message, ...info }) => ({
+            runId: id,
+            brief: excerpt(message.text, 520),
+            ...info,
+          })),
+          nextOffset: goals.length > 12 ? page + 12 : null,
+        },
+      };
+    }
     if (tool === "goal.inspect" && isUUID(input.runId, "4")) {
       const goal = await tx.employeeRun.findFirst({
         where: {
@@ -357,26 +508,62 @@ export async function readProContext(
           message: { sequence: { lt: s.run.message.sequence } },
         },
         include: {
-          work: { orderBy: { createdAt: "asc" }, take: 64 },
+          work: {
+            where: {
+              OR: [
+                { kind: { notIn: ["route", "plan", "progress"] } },
+                { kind: "plan", state: { in: ["leased", "blocked"] } },
+              ],
+            },
+            orderBy: [{ createdAt: "desc" }, { id: "asc" }],
+            skip: page,
+            take: 13,
+          },
           message: { select: { text: true } },
         },
       });
       if (!goal) return unavailable;
-      const readable = await readableWork(tx, e, grants, goal.work);
+      const readable = await readableWork(
+        tx,
+        e,
+        grants,
+        goal.work,
+        "session_status",
+      );
       const refs: SourceRef[] = [];
       const steps = [];
       let room = 11000;
-      const visible = goal.work.filter(
-        (w) => !["route", "plan"].includes(w.kind) && readable(w),
-      );
+      const visible = goal.work.slice(0, 12).filter((w) => readable(w));
+      let nextOffset: number | null = goal.work.length > 12 ? page + 12 : null;
       const keys = new Set(visible.map((w) => w.key));
-      for (const w of visible.reverse()) {
+      const stage = await liveStages(tx, e, grants, visible);
+      const failures = await tx.employeeRunEvent.findMany({
+        where: {
+          runId: goal.id,
+          workId: { in: visible.map((w) => w.id) },
+          event: { in: ["retry", "blocked", "denied"] },
+        },
+        orderBy: { id: "desc" },
+        take: 12,
+        select: { workId: true, at: true, reason: true, event: true },
+      });
+      for (const w of visible) {
         const { sources, refs: evidence } = readable(w)!;
         const item = {
           key: w.key,
           kind: w.kind,
-          title: excerpt(w.title, 160),
+          title: excerpt(workTitle(w, goal.modelLed), 160),
+          ...stage(w),
           state: w.state,
+          fence: w.fence,
+          recentFailures: failures
+            .filter((f) => f.workId === w.id)
+            .map(({ event, reason, at }) => ({
+              event,
+              reason,
+              at,
+              recovered: w.state === "done",
+            })),
           decision: w.decision,
           ...sessionSummary(w, e, grants),
           question:
@@ -396,20 +583,79 @@ export async function readProContext(
           })),
         };
         const size = JSON.stringify(item).length;
-        if (size > room) continue;
+        if (size > room && steps.length) {
+          nextOffset = page + goal.work.indexOf(w);
+          break;
+        }
         steps.push(item);
         room -= size;
         mergeEvidence(refs, evidence);
       }
+      // Only an inspected page can extend the primary's observed assignments.
+      // Commit rechecks the exact revision, state, fence, owner and quote.
+      if (observed) {
+        const earlier = observed.get(goal.id);
+        const seen = new Map(
+          (earlier?.revision === goal.revision ? earlier.steps : []).map(
+            (w) => [w.key, w],
+          ),
+        );
+        for (const { key, kind, state, fence, session } of steps)
+          if (kind !== "plan")
+            seen.set(key, {
+              key,
+              kind,
+              state,
+              fence,
+              ...(session ? { session } : {}),
+            });
+        observed.set(goal.id, {
+          runId: goal.id,
+          status: goal.status,
+          revision: goal.revision,
+          updatedAt: goal.updatedAt,
+          brief: excerpt(goal.message.text, 520),
+          steps: [...seen.values()],
+        });
+      }
       return {
         refs,
+        // Compare meaningful evidence if the job advances during a status
+        // answer. Polls and lease renewals must not cause endless rewrites.
+        checkpoint: {
+          runId: goal.id,
+          version: fingerprint([
+            goal.revision,
+            goal.status === "running" ? "queued" : goal.status,
+            steps.map((w) => [
+              w.key,
+              w.kind,
+              w.title,
+              w.stage,
+              w.sessionStatus,
+              w.needsOwner,
+              w.issue,
+              w.retryAt,
+              w.pendingInputs,
+              w.decision,
+              w.digest,
+              w.result,
+              w.artifactId,
+              w.question,
+            ]),
+            nextOffset,
+          ]),
+        },
         result: {
           runId: goal.id,
           status: goal.status,
           revision: goal.revision,
           brief: excerpt(goal.message.text, 1600),
+          startedAt: goal.createdAt,
+          lastChangeAt: goal.updatedAt,
           steps,
-          partial: steps.length !== visible.length || goal.work.length === 64,
+          partial: nextOffset !== null,
+          nextOffset,
         },
       };
     }
@@ -419,8 +665,9 @@ export async function readProContext(
         result: await tx.employeeSchedule
           .findMany({
             where: { employeeId: e.id, enabled: true },
-            orderBy: { nextAt: "asc" },
-            take: 24,
+            orderBy: [{ nextAt: "asc" }, { id: "asc" }],
+            skip: page,
+            take: 25,
             select: {
               id: true,
               brief: true,
@@ -428,57 +675,75 @@ export async function readProContext(
               timezone: true,
               remaining: true,
               intervalMinutes: true,
+              watch: true,
+              matchCount: true,
+              quietChecks: true,
+              checkedAt: true,
               weekdays: true,
               localTime: true,
               until: true,
               retryAt: true,
             },
           })
-          .then((rows) =>
-            rows.map((r) => ({ ...r, brief: excerpt(r.brief, 320) })),
-          ),
+          .then((rows) => ({
+            items: rows
+              .slice(0, 24)
+              .map((r) => ({ ...r, brief: excerpt(r.brief, 320) })),
+            nextOffset: rows.length > 24 ? page + 24 : null,
+          })),
       };
-    if (tool === "memory.search" && plain(q, 180) && !q.includes("\0")) {
+    if (
+      tool === "memory.search" &&
+      (q === undefined || (plain(q, 180) && !q.includes("\0")))
+    ) {
       const items = await tx.employeeMemory.findMany({
         where: {
           employeeId: e.id,
           AND: [
             { OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
           ],
-          OR: [
-            { id: q },
-            { title: { contains: q, mode: "insensitive" } },
-            { text: { contains: q, mode: "insensitive" } },
-          ],
+          OR: q
+            ? [
+                { id: q },
+                { title: { contains: q, mode: "insensitive" } },
+                { text: { contains: q, mode: "insensitive" } },
+              ]
+            : undefined,
         },
-        take: 6,
-        orderBy: { updatedAt: "desc" },
+        take: 7,
+        skip: page,
+        orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
       });
       return {
-        result: items.map(
-          ({
-            id,
-            revision,
-            title,
-            text,
-            category,
-            pinned,
-            updatedAt,
-            expiresAt,
-            sourceMessageId,
-          }) => ({
-            id,
-            revision,
-            title: historyText(title),
-            text: historyText(text),
-            category,
-            pinned,
-            updatedAt,
-            expiresAt,
-            sourceMessageId,
-          }),
-        ),
-        refs: items.map((m) => ({
+        result: {
+          nextOffset: items.length > 6 ? page + 6 : null,
+          items: items
+            .slice(0, 6)
+            .map(
+              ({
+                id,
+                revision,
+                title,
+                text,
+                category,
+                pinned,
+                updatedAt,
+                expiresAt,
+                sourceMessageId,
+              }) => ({
+                id,
+                revision,
+                title: historyText(title),
+                text: historyText(text),
+                category,
+                pinned,
+                updatedAt,
+                expiresAt,
+                sourceMessageId,
+              }),
+            ),
+        },
+        refs: items.slice(0, 6).map((m) => ({
           type: "memory",
           id: m.id,
           version: memoryVersion(m),
@@ -488,13 +753,30 @@ export async function readProContext(
     if (!e.capabilities.includes("search")) return unavailable;
     if (tool === "delivery.search" || tool === "delivery.read")
       return await readDeliveries(tx, e, grants, s, input, deliveries);
+    if (
+      tool === "project.read" &&
+      typeof input.type === "string" &&
+      plain(input.id, 160) &&
+      !input.id.includes("\0")
+    )
+      return (
+        (await readProjectText(tx, e, grants, input.type, input.id, page)) ??
+        unavailable
+      );
     if (tool === "project.search" && plain(q, 180) && !q.includes("\0")) {
-      const hits = await searchSources(tx, e, grants, {
-        q,
-        limit: 8,
-        timezone: s.run.message.timezone,
-        excludeMessageId: s.run.messageId,
-      });
+      const { items: hits, nextOffset } = await searchSourcePage(
+        tx,
+        e,
+        grants,
+        {
+          q,
+          limit: 8,
+          timezone: s.run.message.timezone,
+          excludeMessageId: s.run.messageId,
+        },
+        page,
+        true,
+      );
       const sessions = await currentSessions(
         tx,
         e,
@@ -511,7 +793,10 @@ export async function readProContext(
           : !["turn", "response"].includes(r.type) ||
             (r.location && sessions.has(r.location)),
       );
-      return { result: items, refs: [...items, ...sessions.values()] };
+      return {
+        result: { items, nextOffset },
+        refs: [...items, ...sessions.values()],
+      };
     }
     if (tool === "attachment.search" || tool === "attachment.inspect") {
       const offset = input.offset ?? 0;
@@ -594,13 +879,13 @@ export async function readProContext(
       };
     }
     if (tool.startsWith("session."))
-      return await proSessions(tx, e, grants, input);
+      return await readTurnSessions(tx, e, grants, input);
     if (tool === "file.search")
-      return await searchProFiles(
+      return await searchTurnFiles(
         tx,
         e,
         grants,
-        input as Parameters<typeof searchProFiles>[3],
+        input as Parameters<typeof searchTurnFiles>[3],
       );
   } catch (err) {
     if (!(err instanceof HttpException) || err instanceof ConflictException)

@@ -192,6 +192,39 @@ it("requests JSON in the OpenAI routing input and preserves plain chat input", a
     JSON.stringify(context),
   ]);
 });
+it("accepts a standalone reaction envelope in eligible chat and keeps ordinary text replies intact", async () => {
+  const planner = await route("openai");
+  const chat = { ...context, allowReaction: true };
+  const respond = (text: string) =>
+    jest.mocked(fetch).mockResolvedValueOnce(
+      Response.json({
+        status: "completed",
+        output: [{ type: "message", content: [{ type: "output_text", text }] }],
+      }),
+    );
+  respond('{"reaction":"🇺🇿"}');
+  await expect(
+    model.generate("chat", planner, chat, signal),
+  ).resolves.toMatchObject({
+    value: { reaction: "🇺🇿" },
+  });
+  respond("👍");
+  await expect(
+    model.generate("chat", planner, chat, signal),
+  ).resolves.toMatchObject({ value: "👍" });
+  for (const invalid of [
+    '{"reaction":"two"}',
+    '{"reaction":"🎉","text":"Done!"}',
+  ]) {
+    respond(invalid);
+    await expect(
+      model.generate("chat", planner, chat, signal),
+    ).rejects.toMatchObject({
+      code: "MODEL_RESPONSE_INVALID",
+    });
+  }
+});
+
 it("uses the selected provider for routing and never treats an answer or actions as a decision", async () => {
   jest.mocked(fetch).mockResolvedValueOnce(Response.json(response.anthropic));
   await expect(

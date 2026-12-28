@@ -31,6 +31,14 @@ export function taskCheckTarget(value: unknown) {
   return { filter: taskFilter(value.filter) };
 }
 
+// Even an empty list is private board evidence. Downstream answers must
+// retain the same search grant as the observation they summarize.
+export function reportEvidence(id: string, report: TaskReport) {
+  return report.refs.length
+    ? report.refs
+    : [{ type: "board_report", id, version: report.digest }];
+}
+
 const copy = {
   en: {
     open: "Open project tasks",
@@ -42,8 +50,7 @@ const copy = {
     change: "The list changed.",
     previous: "Previously",
     sample: "Showing the first 10.",
-    scope:
-      "I checked original tasks on this board without a confirmed completion.",
+    scope: "Original tasks on this board without a confirmed completion.",
     criteria:
       "Only tasks created on this board without a confirmed completion.",
     mine: "Assigned to you",
@@ -52,7 +59,7 @@ const copy = {
     visible: "Now in the first 10",
     outside: "The change is outside the first 10.",
     watch:
-      "Read-only. I’ll send the first check and updates when the list, titles, deadlines or your assignments change. Other checks stay quiet.",
+      "Read-only. Reports the first check and changes to the list, titles, deadlines or your assignments.",
   },
   ru: {
     open: "Открытые задачи проекта",
@@ -63,7 +70,7 @@ const copy = {
     my_overdue: "Ваши просроченные задачи",
     change: "Список изменился.",
     previous: "Раньше",
-    sample: "Показываю первые 10.",
+    sample: "Первые 10 задач.",
     scope:
       "Проверены задачи, созданные на этой доске, без отметки о выполнении.",
     criteria:
@@ -74,7 +81,7 @@ const copy = {
     visible: "Теперь в первых 10",
     outside: "Изменения затронули задачи за пределами первой десятки.",
     watch:
-      "Только чтение. Пришлю первый отчёт и сообщу, если изменятся список, названия, сроки или ваши назначения. При отсутствии изменений писать не буду.",
+      "Только чтение. Отчёт при первой проверке и при изменении списка, названий, сроков или ваших назначений.",
   },
   uz: {
     open: "Loyihadagi ochiq vazifalar",
@@ -85,9 +92,8 @@ const copy = {
     my_overdue: "Muddati o‘tgan vazifalaringiz",
     change: "Ro‘yxat o‘zgardi.",
     previous: "Avval",
-    sample: "Birinchi 10 tasini ko‘rsatyapman.",
-    scope:
-      "Shu doskada yaratilgan va bajarilgani tasdiqlanmagan vazifalarni tekshirdim.",
+    sample: "Birinchi 10 ta vazifa.",
+    scope: "Shu doskada yaratilgan va bajarilgani tasdiqlanmagan vazifalar.",
     criteria:
       "Faqat shu doskada yaratilgan va bajarilgani tasdiqlanmagan vazifalar.",
     mine: "Sizga biriktirilgan",
@@ -96,7 +102,7 @@ const copy = {
     visible: "Endi birinchi 10 talikda",
     outside: "O‘zgarish birinchi 10 talikdan tashqarida.",
     watch:
-      "Faqat o‘qiyman. Birinchi hisobotni yuboraman. Keyin faqat ro‘yxat, nomlar, muddatlar yoki sizga biriktirilgan vazifalar o‘zgarsa xabar beraman.",
+      "Faqat o‘qish. Dastlabki tekshiruv va ro‘yxat, nomlar, muddatlar yoki sizga biriktirilgan vazifalar o‘zgarganda hisobot.",
   },
 };
 // The displayed scope must come from the rule, even when the planner gave

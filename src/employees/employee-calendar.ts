@@ -242,7 +242,7 @@ export async function saveSchedule(
       throw new ConflictException("Schedule key has different input");
     return { id };
   }
-  if (e.paused) throw new ConflictException("Employee is paused");
+  if (e.paused) throw new ConflictException("Project agent is paused");
   if (r.watch && !e.capabilities.includes("search"))
     throw new ConflictException("CAPABILITY_NOT_DELEGATED");
   const nextAt = firstOccurrence(r, new Date());

@@ -21,6 +21,7 @@ Optional: PROBOX_DEPLOY_REPO (this script's checkout),
           PROBOX_DEPLOY_CODEX_BUNDLE (verified static package for host and worker Sessions),
           PROBOX_DEPLOY_EXPECTED_COMMIT (full commit required for this update),
           PROBOX_DEPLOY_REQUIRE_EMPLOYEE_IDLE=1 (check turns and employee leases before and after stop),
+          PROBOX_DEPLOY_SCHEMA_WINDOW=1 (pinned operator restart, see Docs/deployment-cli.md),
           PROBOX_DEPLOY_NODE=/usr/bin/node, PROBOX_DEPLOY_USE_SUDO=0,
           PROBOX_DEPLOY_HEALTH_URL=http://127.0.0.1:3000/api/v1/health/ready,
           PROBOX_DEPLOY_HEALTH_TIMEOUT=120 (seconds; maximum 600).
@@ -180,6 +181,15 @@ case "$command_name" in
     if systemctl is-active --quiet "$service"; then was_running=1; fi
     previous=$(selected || true)
     (( was_running == 0 )) || [[ -n "$previous" ]] || die 'Running service has no known-good selected release; establish baseline first' 2
+    window=${PROBOX_DEPLOY_SCHEMA_WINDOW:-0}
+    if [[ $window == 1 ]]; then
+      [[ $command_name == restart && $was_running == 1 && ${PROBOX_DEPLOY_EXPECTED_COMMIT:-} =~ ^[0-9a-f]{40}$ &&
+         ${PROBOX_DEPLOY_REQUIRE_EMPLOYEE_IDLE:-0} == 1 ]] || die 'Schema window needs a pinned, running restart and both idle checks' 2
+      # Reserve operator input. No build or check should consume the acknowledgement.
+      exec 6<&0 </dev/null
+    elif [[ $window != 0 ]]; then
+      die 'Invalid schema window' 2
+    fi
     operation_log="$state/logs/prepare-$(date -u +%Y%m%dT%H%M%SZ)-$$.log"
     log 'Fetching main; the current service remains available during preparation'
     git -C "$repo" fetch --quiet "$remote" "refs/heads/main:refs/remotes/$remote/main" >>"$operation_log" 2>&1 || die "Fetch failed; inspect private log $operation_log"
@@ -232,6 +242,22 @@ case "$command_name" in
       ln -s -- "$bundle" "$candidate/.codex-runtime"
       log "Selected Session CLI from $bundle"
     fi
+    if [[ $window == 1 ]]; then
+      # The external operator owns migration and backup. Hold the deploy lock,
+      # runtime rollback trap and service stop across its maintenance window.
+      check_employee_idle
+      [[ $(selected) == "$previous" && $(git -C "$repo" rev-parse HEAD) == "$base" &&
+         -z $(git -C "$repo" status --porcelain --untracked-files=all) ]] || die 'Release changed during preparation'
+      switched=1
+      manage stop "$service"
+      if systemctl is-active --quiet "$service"; then die 'Backend stop could not be confirmed'; fi
+      check_employee_idle
+      log "SCHEMA_WINDOW $revision"
+      IFS= read -r -t 900 approval <&6 && [[ $approval == "SCHEMA_READY $revision" ]] ||
+        die 'Schema verification not confirmed by operator'
+      exec 6<&-
+      if systemctl is-active --quiet "$service"; then die 'Backend restarted during maintenance'; fi
+    fi
     # Read-only schema readiness. Never applies migrations, resets or bootstrap seeds.
     [[ -f "$candidate/prisma/schema.prisma" && -d "$candidate/prisma/migrations" && -f "$candidate/node_modules/prisma/build/index.js" ]] || die 'Candidate schema, migrations or Prisma CLI is missing'
     (
@@ -249,14 +275,16 @@ case "$command_name" in
             .catch(() => { console.error("Could not check for active turns"); process.exitCode = 2; })
             .finally(() => db.$disconnect());
         '
-      ) >>"$operation_log" 2>&1 || die "Active turns or an unavailable turn check. Existing service untouched. Inspect private log $operation_log"
+      ) >>"$operation_log" 2>&1 || die "Active turns or an unavailable turn check. Inspect private log $operation_log"
     fi
     check_employee_idle
-    [[ "$(git -C "$repo" rev-parse HEAD)" = "$base" && -z "$(git -C "$repo" status --porcelain --untracked-files=all)" ]] || die 'Source checkout changed during preparation; service untouched' 2
-    git -C "$repo" merge --ff-only "$revision" >>"$operation_log" 2>&1 || die "Fast-forward update failed; service untouched. Inspect private log $operation_log"
+    [[ "$(git -C "$repo" rev-parse HEAD)" = "$base" && -z "$(git -C "$repo" status --porcelain --untracked-files=all)" ]] || die 'Source checkout changed during preparation' 2
+    git -C "$repo" merge --ff-only "$revision" >>"$operation_log" 2>&1 || die "Fast-forward update failed. Inspect private log $operation_log"
     log "Prepared stable release $release_version at $revision; switching backend"
-    switched=1
-    manage stop "$service"
+    if [[ $window == 0 ]]; then
+      switched=1
+      manage stop "$service"
+    fi
     if systemctl is-active --quiet "$service"; then die 'Backend stop could not be confirmed before release activation'; fi
     check_employee_idle
     activate "$candidate"

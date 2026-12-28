@@ -30,11 +30,11 @@ export async function mediaReceipts(
     plugin: string;
     entryId: string;
     sessionId: string;
-    pro: boolean;
+    modelLed: boolean;
   };
   const rows = await tx.$queryRaw<Output[]>(Prisma.sql`
     SELECT m.id AS "messageId", w.id AS "workId", w.target->>'plugin' AS plugin,
-      b.pro, r.id, r."requestedName" AS name, r.size, r.sha256, r."entryId", r."sessionId"
+      b.pro AS "modelLed", r.id, r."requestedName" AS name, r.size, r.sha256, r."entryId", r."sessionId"
     FROM "EmployeeWork" w
     JOIN "EmployeeRun" c ON c.id=w."runId"
     JOIN "EmployeeTopic" t ON t.id=c."topicId" AND t."employeeId"=${e.id}
@@ -48,14 +48,21 @@ export async function mediaReceipts(
       AND r.sha256=i.sha256 AND r.size=i.size
     WHERE w.id=ANY(${[...work.keys()]}::text[]) AND w.kind='session' AND w.state='done'
       AND w.result=CASE WHEN b.pro THEN r.id ELSE r."requestedName" END`);
-  for (const { workId, plugin, entryId, sessionId, pro, ...file } of rows) {
+  for (const {
+    workId,
+    plugin,
+    entryId,
+    sessionId,
+    modelLed,
+    ...file
+  } of rows) {
     const refs = sourceRefs(work.get(workId)?.sourceRefs);
     if (
       (plugin !== "image-editor" && plugin !== "video") ||
       file.name !== mediaFile(plugin, workId) ||
       !refs.some((r) => r.type === "file" && r.id === entryId) ||
       !refs.some((r) => r.type === "session" && r.id === sessionId) ||
-      (pro &&
+      (modelLed &&
         !refs.some(
           (r) =>
             r.type === "revision" &&

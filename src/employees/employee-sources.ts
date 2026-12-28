@@ -56,6 +56,7 @@ function sessionHistory(
     id?: string;
   },
   grants: Set<string>,
+  type: "session_history" | "session_status",
 ) {
   const managed =
     grants.has("projects.files.read") && grants.has("projects.files.write")
@@ -71,10 +72,17 @@ function sessionHistory(
             AND NOT EXISTS (SELECT 1 FROM (${liveRevisions(e.projectId)}) r WHERE r.id=i."revisionId"))
       ))`
       : Prisma.empty;
+  // A dated stage observation depends on continued access to the exact
+  // assignment. Later log entries must not erase that observation. Full
+  // Session reads keep their stronger sequence and stop-confirmation check.
+  const statusOnly = type === "session_status";
+  const version = statusOnly
+    ? Prisma.sql`jsonb_build_array(s."employeeWorkId",s."managedWorkspaceId",s."creatorId",s."selectedProjectId")`
+    : Prisma.sql`jsonb_build_array(s."lastSequence",s."stopConfirmation",s."employeeWorkId",s."managedWorkspaceId")`;
   return Prisma.sql`
-    SELECT 'session_history'::text AS type,s.id,t.title,s.status::text AS body,
+    SELECT ${type}::text AS type,s.id,t.title,${statusOnly ? Prisma.sql`''::text` : Prisma.sql`s.status::text`} AS body,
       s."createdAt" AT TIME ZONE 'UTC' AS at,
-      jsonb_build_array(s."lastSequence",s."stopConfirmation",s."employeeWorkId",s."managedWorkspaceId")::text AS revision,
+      ${version}::text AS revision,
       t.id AS parent,NULL::text AS role
     FROM "ProboxAiSession" s JOIN "Task" t ON t.id=s."taskId"
     JOIN "TaskBoardEntry" a ON a."taskId"=t.id JOIN "TaskBoard" board ON board.id=a."boardId"
@@ -84,6 +92,7 @@ function sessionHistory(
     WHERE p.id=${e.projectId} AND p."workspaceId"=${e.workspaceId} AND p.status='READY' AND p."archivedAt" IS NULL
       AND s."workspaceId"=p."workspaceId" AND t."workspaceId"=p."workspaceId" AND t."managerId"=${e.ownerId}
       AND (s."selectedProjectId" IS NULL OR s."selectedProjectId"=p.id)
+      ${statusOnly ? Prisma.sql`AND s."employeeWorkId" IS NOT NULL AND s."creatorId"=${e.ownerId} AND s."selectedProjectId"=${e.projectId}` : Prisma.empty}
       AND (s."employeeWorkId" IS NULL OR EXISTS (
         SELECT 1 FROM "EmployeeWork" w JOIN "EmployeeRun" r ON r.id=w."runId"
         JOIN "EmployeeTopic" topic ON topic.id=r."topicId"
@@ -108,6 +117,13 @@ export async function allowedSources(
   const queries: Prisma.Sql[] = [];
   if (e.id && types?.has("experience") && e.capabilities?.includes("search"))
     queries.push(priorAnswers(e.id, e.ownerId));
+  if (e.id && types?.has("board_report") && e.capabilities?.includes("search"))
+    queries.push(Prisma.sql`
+      SELECT 'board_report'::text AS type,w.id,w.title,''::text AS body,w."updatedAt" AS at,
+             w.digest AS revision,r."messageId" AS parent,'task_check'::text AS role
+      FROM "EmployeeWork" w JOIN "EmployeeRun" r ON r.id=w."runId"
+      JOIN "EmployeeTopic" t ON t.id=r."topicId"
+      WHERE t."employeeId"=${e.id} AND w.kind='task_check' AND w.state='done' AND w.digest IS NOT NULL`);
   // Private message files are resolved by their exact references only.
   // Do not index file contents or include them in unrelated project searches.
   // A historical upload handle tracks revocation but is never sent to
@@ -184,12 +200,9 @@ export async function allowedSources(
     }
   }
   // Exact receipts stay out of unfiltered search and background indexing.
-  if (
-    types?.has("session_history") &&
-    e.capabilities?.includes("search") &&
-    grants.has("sessions.read")
-  )
-    queries.push(sessionHistory(e, grants));
+  if (e.capabilities?.includes("search") && grants.has("sessions.read"))
+    for (const type of ["session_history", "session_status"] as const)
+      if (types?.has(type)) queries.push(sessionHistory(e, grants, type));
   const revisions =
     types?.has("revision") && e.capabilities?.includes("search");
   if (
@@ -291,6 +304,7 @@ export async function validatedRows(
 
 function sourceVersion(r: SourceRow) {
   switch (r.type) {
+    case "session_status":
     case "session_history":
       return fingerprint([r.parent, r.title, r.body, r.revision]);
     case "task":
@@ -326,6 +340,7 @@ export const sourcePaths: Record<string, string> = {
   job: "library?entry=",
   session: "sessions?sessionId=",
   session_history: "sessions?sessionId=",
+  session_status: "sessions?sessionId=",
 };
 export function sourceHref(project: string, r: SourceRow) {
   const root = "/projects/" + project + "/";
@@ -334,6 +349,7 @@ export function sourceHref(project: string, r: SourceRow) {
   if (
     r.type === "attachment" ||
     r.type === "upload_handle" ||
+    r.type === "board_report" ||
     r.type === "experience"
   )
     return root + "employee?message=" + r.parent;

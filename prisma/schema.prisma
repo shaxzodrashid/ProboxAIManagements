@@ -2093,6 +2093,7 @@ model ProjectEmployee {
   mandate      String
   plannerModel String?
   workerModel  String?
+  priorities   String[]              @default(["quality", "speed"])
   capabilities String[]              @default([])
   maxCalls     Int                   @default(0)
   dailyCalls   Int                   @default(0)
@@ -2238,7 +2239,8 @@ model EmployeeAttachment {
 }
 
 model EmployeeRun {
-  pro            Boolean            @default(false)
+  progressDueAt  DateTime?          @db.Timestamptz(3)
+  modelLed       Boolean            @default(true) @map("pro")
   events         EmployeeRunEvent[]
   lane           String             @default("work")
   id             String             @id @default(uuid())
@@ -2249,7 +2251,7 @@ model EmployeeRun {
   policyRevision Int
   status         String             @default("queued")
   calls          Int                @default(0)
-  limit          Int
+  limit          Int                @default(0)
   createdAt      DateTime           @default(now()) @db.Timestamptz(3)
   updatedAt      DateTime           @updatedAt @db.Timestamptz(3)
   topic          EmployeeTopic      @relation(fields: [topicId], references: [id], onDelete: Cascade)
@@ -2258,6 +2260,7 @@ model EmployeeRun {
 
   @@unique([initiativeId, revision])
   @@index([topicId, createdAt])
+  @@index([lane, status, progressDueAt, createdAt])
 }
 
 // Only structured milestones. Resolve labels and evidence through the current

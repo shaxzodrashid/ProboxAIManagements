@@ -23,9 +23,25 @@ export const capabilities = [
   "browser",
 ] as const;
 export type Capability = (typeof capabilities)[number];
+export const intakeTitle = "Respond to the request";
+
+// Older workers stored a rollout label on the two internal intake steps.
+// Leave owner content and model-authored titles intact.
+export function workTitle(
+  work: { key: string; title: string },
+  modelLed: boolean,
+) {
+  return modelLed &&
+    (work.key === "_route" || work.key === "_plan") &&
+    work.title === "Pro"
+    ? intakeTitle
+    : work.title;
+}
+
 export type StepKind =
   | Capability
   | "question"
+  | "subagent"
   | "document"
   | "read_file"
   | "schedule"
@@ -42,7 +58,7 @@ export function delegatedStep(kind: string, grants: string[]) {
       "schedule",
     ].includes(kind) ||
     grants.includes(
-      kind === "document"
+      kind === "document" || kind === "subagent"
         ? "analysis"
         : kind === "task_check"
           ? "search"
@@ -124,6 +140,7 @@ export function validatePlan(value: unknown): Plan {
       (s.kind === "schedule" && p.steps.length !== 1) ||
       ![
         ...capabilities,
+        "subagent",
         "question",
         "document",
         "read_file",
@@ -177,10 +194,6 @@ export function validatePlan(value: unknown): Plan {
 // A stop in progress or an uncertain result still needs attention.
 export const resolvedRuns = ["completed", "cancelled", "superseded"];
 
-export function topicWindowMs() {
-  const n = Number(process.env.PROBOXAI_EMPLOYEE_TOPIC_MINUTES ?? 60);
-  return (Number.isInteger(n) && n >= 1 && n <= 1440 ? n : 60) * 60000;
-}
 export function validTimezone(zone: string) {
   try {
     new Intl.DateTimeFormat("en", { timeZone: zone }).format(0);

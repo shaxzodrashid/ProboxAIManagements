@@ -2,6 +2,7 @@ import {
   PERMISSION_MODES,
   SANDBOX_MODES,
 } from "../sessions/session-permissions";
+import { priorities } from "./employee-priorities";
 import { taskFilters } from "./employee-task-check";
 import { decisionProviders } from "./employee-model-catalog";
 import type { SchemaObject } from "@nestjs/swagger/dist/interfaces/open-api-spec.interface";
@@ -65,7 +66,7 @@ const message = object(
       type: "string",
       maxLength: 32,
       description:
-        "One Unicode emoji chosen by Pro to acknowledge this owner message. A reaction neither approves work nor confirms completion.",
+        "One Unicode emoji chosen by the project agent to acknowledge this owner message. A reaction neither approves work nor confirms completion.",
     },
     workId: {
       ...nullable(id),
@@ -83,6 +84,12 @@ export const settingsResponse = object({
   mandate: string,
   plannerModel: nullable(string),
   workerModel: nullable(string),
+  priorities: {
+    ...array({ type: "string", enum: [...priorities] }),
+    minItems: 2,
+    maxItems: 2,
+    uniqueItems: true,
+  },
   decisionProvider: nullable({
     type: "string",
     enum: ["off", ...decisionProviders],
@@ -90,8 +97,18 @@ export const settingsResponse = object({
   decisionFallback: bool,
   decisionReview: bool,
   capabilities: array(string),
-  maxCalls: integer,
-  dailyCalls: integer,
+  maxCalls: {
+    ...integer,
+    deprecated: true,
+    description:
+      "Retained for older clients. This value does not set a run quota.",
+  },
+  dailyCalls: {
+    ...integer,
+    deprecated: true,
+    description:
+      "Retained for older clients. This value does not set a daily quota.",
+  },
   autonomous: bool,
   autoReview: bool,
   paused: bool,
@@ -246,8 +263,16 @@ const run = object({
   initiativeId: id,
   revision: integer,
   status: string,
-  calls: integer,
-  limit: integer,
+  calls: {
+    ...integer,
+    description:
+      "Call reservations, including retries. Routed runs carry the count across revisions. Model-led runs count each revision separately.",
+  },
+  limit: {
+    ...integer,
+    description:
+      "Zero for uncapped work. Historical runs may show their old limit.",
+  },
   work: array(work),
 });
 const schedule = object({
@@ -278,6 +303,7 @@ const runtime = object({
   sessions: bool,
   imageSessions: bool,
   alwaysOn: bool,
+  subAgents: bool,
   taskWatches: bool,
   runIndex: bool,
   browser: bool,

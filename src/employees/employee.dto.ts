@@ -18,6 +18,7 @@ import {
   ValidateIf,
   ValidateNested,
 } from "class-validator";
+import { priorities, type Priority } from "./employee-priorities";
 import { capabilities, Capability } from "./employee-contract";
 import { taskFilters, type TaskFilter } from "./employee-task-check";
 import {
@@ -60,7 +61,7 @@ export class EmployeeSettingsDto {
   @Matches(nativeModelPattern)
   @ApiPropertyOptional({
     pattern: nativeModelPattern.source,
-    description: "Qualified catalog key from runtime.models",
+    description: "Primary model key from runtime.models",
   })
   plannerModel?: string;
   @ValidateIf((_o, v) => v !== undefined && v !== null)
@@ -69,9 +70,28 @@ export class EmployeeSettingsDto {
     type: String,
     nullable: true,
     pattern: nativeModelPattern.source,
-    description: "Null uses the planning model",
+    deprecated: true,
+    description:
+      "Ignored on write. Pre-upgrade execution routes remain pinned for existing jobs.",
   })
   workerModel?: string | null;
+
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsArray()
+  @ArrayMinSize(2)
+  @ArrayMaxSize(2)
+  @ArrayUnique()
+  @IsIn(priorities, { each: true })
+  @ApiPropertyOptional({
+    type: "array",
+    items: { type: "string", enum: [...priorities] },
+    minItems: 2,
+    maxItems: 2,
+    uniqueItems: true,
+    description: "Two work priorities. Defaults to quality and speed.",
+  })
+  priorities?: Priority[];
+
   @ValidateIf((_o, v) => v !== undefined && v !== null)
   @IsIn(["off", ...decisionProviders])
   @ApiPropertyOptional({
@@ -114,7 +134,7 @@ export class EmployeeSettingsDto {
   @ApiPropertyOptional({
     minimum: 0,
     deprecated: true,
-    description: "Ignored. Always-on agents have no call quota.",
+    description: "Ignored. Model calls are counted without a per-run cap.",
   })
   maxCalls?: number;
   @IsOptional()
@@ -123,7 +143,7 @@ export class EmployeeSettingsDto {
   @ApiPropertyOptional({
     minimum: 0,
     deprecated: true,
-    description: "Ignored. Always-on agents have no daily quota.",
+    description: "Ignored. There is no daily call quota.",
   })
   dailyCalls?: number;
   @ValidateIf((_o, v) => v !== undefined)
@@ -162,7 +182,7 @@ export class EmployeeMessageDto {
   @ApiPropertyOptional({
     enum: ["work", "chat", "status"],
     description:
-      "Omit for a durable, context-aware turn. Chat and status are read-only. Pro uses the model for every conversational reply. Legacy status reads progress without a provider.",
+      "Omit for a durable, context-aware turn. Chat and status are read-only. The primary model writes each reply.",
   })
   mode?: "work" | "chat" | "status";
   @ValidateIf((_o, v) => v !== undefined)
