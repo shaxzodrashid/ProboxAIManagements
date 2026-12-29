@@ -82,10 +82,12 @@ const image = process.env.PROBOXAI_PLUGIN_TEST_IMAGE;
           ...args,
         );
       python(service, fixture, "setup");
+      python(service, helper, "/tmp/Read-only inputs", "1000", "read");
       python(service, helper, project, "1000", "read");
       python(worker, fixture, "read");
       python(service, helper, project, "1000", "write");
       python(service, helper, project, "1000", "write");
+      python(service, helper, "/tmp/Read-only inputs", "1000", "read");
       python(service, fixture, "future");
       python(worker, fixture, "write");
       python(service, fixture, "verify");

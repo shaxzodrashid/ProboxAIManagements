@@ -77,6 +77,12 @@ export PROBOX_DEPLOY_USE_SUDO=1
 ./deploy.sh restart
 ```
 
+Set `PROBOX_DEPLOY_VERIFY_MEDIA_INPUTS=1` on a host with a local, pinned
+combined Video and Image Editor worker to run the
+[offline media check](release-0.21.1-rollout.md#verification-and-recovery).
+It runs after the build and before the service stops. If input access or
+export validation fails, the active version keeps serving requests.
+
 Environment file must be readable by the service user and not accessible to other
 users (typically0640 with the existing service group or0600). The CLI parses it
 with Node's `--env-file` support, never sources it as shell code or prints secrets.

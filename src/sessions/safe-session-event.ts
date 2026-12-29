@@ -161,6 +161,7 @@ export function runnerErrorPayload(payload: Record<string, unknown>) {
     return stage ? { code, stage } : { code };
   }
   if (
+    code === "INPUT_PERMISSION_DENIED" ||
     code === "CODEX_ASTRA_RUNTIME_UNAVAILABLE" ||
     code === "CODEX_GEMINI_MEDIA_UNAVAILABLE" ||
     code === "CODEX_PROJECT_LOGIN_REQUIRED"

@@ -32,7 +32,7 @@ export type SessionFollowUp = {
 // without loading a transcript. Startup can fail before any assistant reply.
 export const sessionIssueSql = Prisma.sql`
   CASE WHEN s.status='FAILED' THEN
-    CASE WHEN s."recoveryReason"='SESSION_OUTPUT_MISSING' THEN 'SESSION_OUTPUT_MISSING'
+    CASE WHEN s."recoveryReason" IN ('SESSION_OUTPUT_MISSING', 'INPUT_PERMISSION_DENIED') THEN s."recoveryReason"
     ELSE (
       SELECT ev."rawPayload"->>'code' FROM "SessionEvent" ev
       WHERE ev."sessionId"=s.id AND ev."turnId"=s."creationInitialTurnId"
@@ -41,7 +41,9 @@ export const sessionIssueSql = Prisma.sql`
   END AS "issueCode"`;
 
 export function sessionIssue(code: unknown) {
-  return isImageEditorFailure(code) || code === "SESSION_OUTPUT_MISSING"
+  return isImageEditorFailure(code) ||
+    code === "SESSION_OUTPUT_MISSING" ||
+    code === "INPUT_PERMISSION_DENIED"
     ? code
     : undefined;
 }

@@ -215,6 +215,12 @@ if [[ "$1" = build ]]; then mkdir -p dist node_modules/prisma/build; echo '// fi
       "node",
       `env_args=()
 while [[ "\${1:-}" = --env-file=* ]]; do env_args+=("$1"); shift; done
+if [[ "\${1:-}" = scripts/verify-media-inputs.mjs ]]; then
+  [[ "$PWD" = "$root/state/releases/"* && -f dist/main.js && \${#env_args[@]} -gt 0 ]] || exit 93
+  echo media-input-check >> "$root/calls"
+  [[ "$scenario" != media-denied ]] || exit 1
+  exit 0
+fi
 if [[ "\${1:-}" = scripts/inspect-employee-rollout.mjs ]]; then
   [[ "$PWD" = "$root/state/releases/"* && "$2" = idle && \${#env_args[@]} -gt 0 ]] || exit 93
   echo employee-idle-check >> "$root/calls"
@@ -324,6 +330,31 @@ const unchanged = ({ current, old, calls }) => {
 scenario("healthy", "help", 0, ({ calls }) => assert.equal(calls, ""));
 scenario("healthy", "unknown", 2, ({ calls }) => assert.equal(calls, ""));
 scenario("lock-busy", "restart", 75, unchanged);
+const mediaChecks = { PROBOX_DEPLOY_VERIFY_MEDIA_INPUTS: "1" };
+scenario(
+  "media-denied",
+  "restart",
+  1,
+  (fixture) => {
+    unchanged(fixture);
+    assert(fixture.calls.includes("media-input-check"));
+    assert(!fixture.calls.includes("git:merge"));
+  },
+  mediaChecks,
+);
+scenario(
+  "media-ready",
+  "restart",
+  0,
+  ({ calls }) => {
+    const probe = calls.indexOf("media-input-check");
+    assert(
+      calls.indexOf("pnpm:build") < probe &&
+        probe < calls.indexOf("systemctl:stop"),
+    );
+  },
+  mediaChecks,
+);
 const employeeChecks = { PROBOX_DEPLOY_REQUIRE_EMPLOYEE_IDLE: "1" };
 scenario(
   "employee-busy",

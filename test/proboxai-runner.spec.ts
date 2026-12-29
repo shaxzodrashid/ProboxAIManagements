@@ -12,7 +12,9 @@ import {
   contextSelector,
 } from "../src/plugins/plugin-types";
 import { version as contextVersion } from "../src/plugins/context/contract";
-import { videoSelector } from "../src/plugins/video-broker";
+import { randomUUID } from "node:crypto";
+import { workspacePaths } from "../src/library/library-workspace";
+import { startVideoBroker, videoSelector } from "../src/plugins/video-broker";
 import {
   type LaunchOptions,
   workerInputPath,
@@ -220,6 +222,130 @@ describe("ProboxAiRunner start", () => {
     );
   });
 
+  it.each([videoSelector, imageEditorSelector])(
+    "checks pinned inputs before launching a managed %s turn",
+    async (selector) => {
+      const home = process.env.PROBOXAI_ARCHIVE_DIR!;
+      jest.spyOn(os, "homedir").mockReturnValue(home);
+      const catalog = join(home, "models.json");
+      await writeFile(catalog, '{"models":[]}');
+      jest.replaceProperty(process, "env", {
+        ...process.env,
+        CODEX_PROVIDER_CATALOG: catalog,
+        PROBOXAI_MANAGED_WORKSPACE_ROOT: join(home, "managed"),
+        PROBOXAI_ALLOWED_WORKSPACE_ROOTS: join(home, "engineering"),
+      });
+      const key = randomUUID();
+      const { work, inputs } = workspacePaths(key);
+      const actor = { projectId: randomUUID(), userId: randomUUID() };
+      const worker = { command: jest.fn() };
+      const plugins = {
+        worker,
+        session: async () => ({
+          installs: [{ selector }],
+          settings: { env: {}, config: [] },
+        }),
+      };
+      const runner = new ProboxAiRunner({} as never, plugins as never);
+      const sessionId = randomUUID();
+      jest
+        .mocked(prepareEditorWorkspace)
+        .mockRejectedValueOnce(new Error("INPUT_PERMISSION_DENIED"));
+      await expect(
+        runner.start(
+          {
+            sessionId,
+            turnId: "turn",
+            cwd: work,
+            managedWorkspaceId: key,
+            archiveToDatabase: true,
+            pluginActor: actor,
+            providerId: "openai",
+            sandbox: "workspace-write",
+            prompt: "Use the attached file",
+          },
+          jest.fn(),
+        ),
+      ).rejects.toThrow("INPUT_PERMISSION_DENIED");
+      expect(prepareEditorWorkspace).toHaveBeenCalledWith(
+        worker,
+        actor,
+        work,
+        true,
+        expect.any(String),
+        { managedInputs: inputs },
+      );
+      expect(startVideoBroker).not.toHaveBeenCalled();
+      expect(worker.command).not.toHaveBeenCalled();
+      expect(runner.stopObservation(sessionId, "turn")).toBe("NOT_STARTED");
+    },
+  );
+
+  it("checks a separate legacy Video broker identity before starting a gateway turn", async () => {
+    const image = "fixture/gateway@sha256:" + "1".repeat(64);
+    const network = "employee-fixture";
+    const home = process.env.PROBOXAI_ARCHIVE_DIR!;
+    jest.replaceProperty(process, "env", {
+      ...process.env,
+      PROBOXAI_EMPLOYEE_SESSION_IMAGE: image,
+      PROBOXAI_EMPLOYEE_SESSION_NETWORK: network,
+      PROBOXAI_EMPLOYEE_SESSION_GATEWAY: "https://gateway.invalid/v1",
+      PROBOXAI_EMPLOYEE_SESSION_MODEL: "model",
+      PROBOXAI_PLUGIN_IMAGE: "sha256:" + "2".repeat(64),
+      PROBOXAI_MANAGED_WORKSPACE_ROOT: join(home, "managed"),
+      PROBOXAI_ALLOWED_WORKSPACE_ROOTS: join(home, "engineering"),
+    });
+    const key = randomUUID(),
+      sessionId = randomUUID();
+    const { work, inputs } = workspacePaths(key);
+    const worker = { command: jest.fn() };
+    const runner = new ProboxAiRunner({} as never, { worker } as never);
+    const install = {
+      selector: videoSelector,
+      approvals: [],
+    } as unknown as Install;
+    jest
+      .mocked(prepareEditorWorkspace)
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("INPUT_PERMISSION_DENIED"));
+    await expect(
+      runner.start(
+        {
+          sessionId,
+          turnId: "turn",
+          cwd: work,
+          managedWorkspaceId: key,
+          archiveToDatabase: true,
+          beforeSpawn: async () => true,
+          employeeExecution: true,
+          employeeTool: {
+            tool: "video",
+            actor: { projectId: randomUUID(), userId: randomUUID() },
+            install,
+            disabled: [],
+          },
+          providerId: "openai",
+          model: "model",
+          permissionMode: "ask-for-approval",
+          sandbox: "workspace-write",
+          prompt: "Use the attached file",
+        },
+        jest.fn(),
+      ),
+    ).rejects.toThrow("INPUT_PERMISSION_DENIED");
+    expect(
+      jest.mocked(prepareEditorWorkspace).mock.calls.map((call) => call[5]),
+    ).toEqual([
+      {
+        employee: expect.objectContaining({ image, network }),
+        managedInputs: inputs,
+      },
+      { managedInputs: inputs },
+    ]);
+    expect(startVideoBroker).not.toHaveBeenCalled();
+    expect(worker.command).not.toHaveBeenCalled();
+  });
+
   it("keeps the Video broker available for the entire configured run", async () => {
     jest.replaceProperty(process, "env", {
       PROBOXAI_PLUGIN_IMAGE: "fixture",
@@ -235,11 +361,15 @@ describe("ProboxAiRunner start", () => {
       { approvals: [] } as unknown as Install,
       "/workspace",
       true,
+      "/managed/inputs",
     );
     const launch = execFileMock.mock.calls.find(
       ([, args]) => Array.isArray(args) && args[0] === "run",
     );
     expect(launch?.[1]).toContain("365m");
+    expect(launch?.[1]).toContain(
+      "type=bind,source=/managed/inputs,target=/workspace/inputs,readonly",
+    );
     await broker.stop();
   });
 
@@ -508,6 +638,7 @@ describe("ProboxAiRunner start", () => {
         cwd,
         writable,
         staged,
+        undefined,
       );
       if (preparationFails && selected) {
         expect(command).not.toHaveBeenCalled();

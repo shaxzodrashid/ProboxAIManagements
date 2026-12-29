@@ -214,14 +214,10 @@ export async function startImageEditor(
     throw new Error("IMAGE_EDITOR_UNAVAILABLE");
   const actor = { projectId: options.sessionId, userId: options.sessionId };
   const employee = { image, network: "none" };
-  await prepareEditorWorkspace(
-    worker,
-    actor,
-    options.cwd,
-    true,
-    options.cwd,
+  await prepareEditorWorkspace(worker, actor, options.cwd, true, options.cwd, {
     employee,
-  );
+    managedInputs: options.inputs,
+  });
   if (!(await options.authorize()))
     throw new Error("IMAGE_EDITOR_ACCESS_CHANGED");
   signal.throwIfAborted();

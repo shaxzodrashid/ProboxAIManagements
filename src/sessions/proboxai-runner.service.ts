@@ -331,6 +331,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
               options.cwd,
               sandbox !== "read-only",
               catalog.path,
+              managed ? { managedInputs: managed.inputs } : undefined,
             );
           } catch (error) {
             if (managed || video || requestsImageEditor(options.prompt))
@@ -428,7 +429,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
           managed.work,
           true,
           managed.work,
-          employee,
+          { employee, managedInputs: managed.inputs },
         );
         if (!(await options.beforeSpawn())) return -1;
         // Fresh profile, no connector volume, user credentials or host fallback. The dedicated
@@ -456,7 +457,20 @@ export class ProboxAiRunner implements OnModuleDestroy {
         ];
         if (delegation) {
           gatedArgs.push(...configArgs(employeeToolConfig(delegation)));
-          if (delegation.tool === "video")
+          if (delegation.tool === "video") {
+            // Legacy gateway assignments may run a different image and UID
+            // from the Video broker. Check both before starting the turn.
+            if (employee.image !== process.env.PROBOXAI_PLUGIN_IMAGE) {
+              await prepareEditorWorkspace(
+                this.plugins!.worker,
+                workerActor,
+                managed.work,
+                true,
+                managed.work,
+                { managedInputs: managed.inputs },
+              );
+              if (!(await options.beforeSpawn())) return -1;
+            }
             videoBroker = await startVideoBroker(
               delegation.actor,
               options.sessionId,
@@ -465,6 +479,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
               true,
               managed.inputs,
             );
+          }
           if (!(await options.beforeSpawn())) return -1;
         }
         command = this.plugins!.worker.command(workerActor, gatedArgs, {

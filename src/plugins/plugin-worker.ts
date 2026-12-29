@@ -43,6 +43,7 @@ export interface LaunchOptions {
   cwd?: string;
   writable?: boolean;
   managedInputs?: string;
+  workspaceProbe?: boolean;
   imageEditorWorkspace?: boolean;
   imageEditorFonts?: boolean;
   videoSocket?: string;
@@ -135,7 +136,9 @@ export class PluginWorker {
               ? "/profile:rw,nosuid,nodev,size=128m,uid=1000,gid=1000,mode=0700"
               : "/profile:rw,nosuid,nodev,size=128m",
           ]
-        : ["--mount", "type=volume,source=" + profile + ",target=/profile"]),
+        : options.workspaceProbe
+          ? ["--network", "none"]
+          : ["--mount", "type=volume,source=" + profile + ",target=/profile"]),
       "--env",
       "HOME=/profile",
       "--env",

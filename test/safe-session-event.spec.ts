@@ -181,6 +181,7 @@ describe("bounded persisted session projection", () => {
     "IMAGE_EDITOR_STARTUP_FAILED",
     "CODEX_ASTRA_RUNTIME_UNAVAILABLE",
     "CODEX_GEMINI_MEDIA_UNAVAILABLE",
+    "INPUT_PERMISSION_DENIED",
   ])("retains %s and leaves out process diagnostics", (code) => {
     expect(
       projectAppServerEvent({

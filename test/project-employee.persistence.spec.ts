@@ -19,6 +19,7 @@ import {
 } from "../src/sessions/proboxai-runner.service";
 import { mkdir, writeFile, readFile, readdir } from "node:fs/promises";
 import { workspacePaths } from "../src/library/library-workspace";
+import { ManagedInputPermissionError } from "../src/plugins/worker-workspace";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
@@ -8129,6 +8130,66 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       },
     };
   }
+  it("persists an input access failure before a turn and blocks the linked work without retrying", async () => {
+    const { steps, cleanup } = await posterBatch();
+    const before = starts.length;
+    const originalReview = reviewResponse;
+    const observation = jest
+      .spyOn(runner, "stopObservation")
+      .mockReturnValue("NOT_STARTED");
+    try {
+      plan = { steps: steps.slice(0, 1) };
+      reviewResponse = {
+        outcome: "allow",
+        reason: "authorized",
+        authorization: "explicit",
+        risk: "low",
+      };
+      simulateChild = async () => {
+        throw new ManagedInputPermissionError();
+      };
+      const job = await workBrief("Export one synthetic poster PNG");
+      const read = () =>
+        db.employeeWork.findFirst({
+          where: { runId: job.runId, kind: "session" },
+        });
+      for (let i = 0; i < 60; i++) {
+        await drain();
+        if ((await read())?.state === "blocked") break;
+        await delay(100);
+      }
+      const step = await read();
+      expect(step).toMatchObject({
+        state: "blocked",
+        result: "INPUT_PERMISSION_DENIED",
+        artifactId: expect.any(String),
+      });
+      const session = await db.proboxAiSession.findUniqueOrThrow({
+        where: { id: step!.artifactId! },
+      });
+      expect(session).toMatchObject({
+        status: "FAILED",
+        stopConfirmation: "NOT_STARTED",
+        recoveryReason: "INPUT_PERMISSION_DENIED",
+        codexThreadId: null,
+      });
+      const errors = await db.sessionEvent.findMany({
+        where: { sessionId: session.id, type: "runner.error" },
+        select: { rawPayload: true },
+      });
+      expect(errors).toEqual([
+        {
+          rawPayload: { projectionVersion: 1, code: "INPUT_PERMISSION_DENIED" },
+        },
+      ]);
+      await drain();
+      expect(starts).toHaveLength(before + 1);
+    } finally {
+      observation.mockRestore();
+      reviewResponse = originalReview;
+      await cleanup();
+    }
+  }, 30000);
   it.each(["Session", "inbox"])(
     "restarts and verifies only poster one via %s while two other exports remain blocked",
     async (source) => {

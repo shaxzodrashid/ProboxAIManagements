@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.21.1",
+      "gitRef": "refs/tags/v0.21.1",
+      "channel": "production",
+      "deployment": "deployment-unverified"
+    },
+    {
       "version": "0.21.0",
       "gitRef": "refs/tags/v0.21.0",
       "channel": "production",
@@ -445,6 +451,13 @@
     }
   ],
   "features": [
+    {
+      "id": "managed-media-input-access",
+      "title": "Read-only pinned inputs and preflight diagnostics for Video and Image Editor Sessions",
+      "since": "0.21.1",
+      "state": "supported",
+      "contract": "Docs/managed-project-library.md"
+    },
     {
       "id": "project-agent-telegram",
       "title": "Opt-in private Telegram conversations with project agents, files, questions and approvals",

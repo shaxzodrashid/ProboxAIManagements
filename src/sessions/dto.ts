@@ -552,7 +552,7 @@ export class PersistedSessionEventDto {
       code: {
         type: "string",
         description:
-          "Optional public runner.error code. SESSION_RUN_TIME_LIMIT and SESSION_RUN_IDLE_TIMEOUT identify the total and inactivity limits on the failed turn.",
+          "Optional public runner.error code. INPUT_PERMISSION_DENIED means the media worker could not read pinned inputs before the turn started. SESSION_RUN_TIME_LIMIT and SESSION_RUN_IDLE_TIMEOUT identify the total and inactivity limits on the failed turn.",
       },
       limitMinutes: {
         type: "integer",

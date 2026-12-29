@@ -231,6 +231,13 @@ it("shows the allowlisted startup stage in session.inspect without process detai
   expect(JSON.stringify(result)).not.toContain("private");
 });
 
+it("surfaces input access problems without authorizing an automatic restart", async () => {
+  const { session, step, check } = failedImage();
+  session.recoveryReason = step.result = "INPUT_PERMISSION_DENIED";
+  expect(sessionIssue(step.result)).toBe("INPUT_PERMISSION_DENIED");
+  expect(await check()).toBeNull();
+});
+
 it("does not restart a missing export if a save is pending or the stop is uncertain", async () => {
   const { session, step, check, intent } = failedImage();
   session.recoveryReason = step.result = "SESSION_OUTPUT_MISSING";

@@ -1,5 +1,16 @@
 # Backend changelog
 
+## 0.21.1 — Read-only inputs for Video and Image Editor
+
+- Fixed managed Sessions where a private service umask prevented Video and
+  Image Editor from opening pinned files. The backend now grants the mapped
+  worker read access to new and retained inputs, including nested PSD files.
+- If the worker cannot read its inputs, the Session stops before model
+  execution and reports `INPUT_PERMISSION_DENIED` without exposing file paths.
+- The [app2 rollout](Docs/release-0.21.1-rollout.md) checks both plugins with
+  synthetic files before switching the API. No migrations or image updates
+  are required.
+
 ## 0.21.0 — Telegram conversations, project milestones and Session follow-ups
 
 - Send `/agent` in a [verified private Telegram chat](Docs/project-employee.md#telegram-conversations)

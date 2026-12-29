@@ -21,6 +21,7 @@ Optional: PROBOX_DEPLOY_REPO (this script's checkout),
           PROBOX_DEPLOY_CODEX_BUNDLE (verified static package for host and worker Sessions),
           PROBOX_DEPLOY_EXPECTED_COMMIT (full commit required for this update),
           PROBOX_DEPLOY_REQUIRE_EMPLOYEE_IDLE=1 (check turns and employee leases before and after stop),
+          PROBOX_DEPLOY_VERIFY_MEDIA_INPUTS=1 (offline input and export check before service stop),
           PROBOX_DEPLOY_SCHEMA_WINDOW=1 (pinned operator restart, see Docs/deployment-cli.md),
           PROBOX_DEPLOY_NODE=/usr/bin/node, PROBOX_DEPLOY_USE_SUDO=0,
           PROBOX_DEPLOY_HEALTH_URL=http://127.0.0.1:3000/api/v1/health/ready,
@@ -226,6 +227,12 @@ case "$command_name" in
       pnpm build
     ' _ "$candidate" >>"$operation_log" 2>&1 || die "Preparation failed; existing service untouched. Inspect private log $operation_log"
     [[ -f "$candidate/dist/main.js" ]] || die 'Build did not produce dist/main.js'
+    if [[ ${PROBOX_DEPLOY_VERIFY_MEDIA_INPUTS:-0} == 1 ]]; then
+      log 'Checking private Image Editor and Video inputs with the candidate before service stop'
+      (cd -- "$candidate" && env -i PATH="$PATH" HOME="$HOME" "$node" "${node_env_args[@]}" scripts/verify-media-inputs.mjs) >>"$operation_log" 2>&1 ||
+        die "Media input or export verification failed; existing service untouched. Inspect private log $operation_log"
+      log 'Verified Image Editor import/export and Video probe, contact sheet and MP4 readback'
+    fi
     bundle=${PROBOX_DEPLOY_CODEX_BUNDLE:-}
     if [[ -z $bundle && -n $previous && -L $previous/.codex-runtime ]]; then
       bundle=$(readlink -e -- "$previous/.codex-runtime") || die 'Previous CLI bundle is missing'

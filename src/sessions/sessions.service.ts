@@ -3,6 +3,7 @@ import { workspacePaths } from "../library/library-workspace";
 import { mediaFile, type Delegation } from "../employees/employee-tools";
 import { inspectMedia } from "../employees/employee-output";
 import { pluginProfileMismatch } from "../plugins/plugin-types";
+import { ManagedInputPermissionError } from "../plugins/worker-workspace";
 import {
   captureInteraction,
   claimInteraction,
@@ -1895,6 +1896,11 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     } catch (failure) {
       failed = true;
       if (
+        session.managedWorkspaceId &&
+        failure instanceof ManagedInputPermissionError
+      )
+        managedFailure = "INPUT_PERMISSION_DENIED";
+      else if (
         claimed.employeeTool?.tool === "image-editor" &&
         failure instanceof Error &&
         /^IMAGE_(?:EDITOR|MODEL)_[A-Z_]+$/.test(failure.message)
@@ -1907,7 +1913,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             ? { code: "CODEX_ASTRA_RUNTIME_UNAVAILABLE" }
             : failure instanceof GeminiRuntimeError
               ? { code: "CODEX_GEMINI_MEDIA_UNAVAILABLE" }
-              : managedFailure?.startsWith("IMAGE_")
+              : managedFailure === "INPUT_PERMISSION_DENIED" ||
+                  managedFailure?.startsWith("IMAGE_")
                 ? { code: managedFailure }
                 : failure instanceof RunnerRequestError && failure.failure
                   ? { failure: failure.failure }

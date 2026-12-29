@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.21.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.21.1**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -78,6 +78,7 @@ Available since refers to the first tracked Git release containing this bounded 
 | Image Editor tool readiness for turns that request it                                       | 0.4.9           | supported  | [Contract](../Docs/project-plugins.md)                         |
 | Bounded initialization event recovery                                                       | 0.2.0-dev.1     | supported  | [Contract](../Docs/initialization-event-readback-contracts.md) |
 | In-place updates for a managed Image Editor Marketplace package                             | 0.4.15          | supported  | [Contract](../Docs/project-plugins.md)                         |
+| Read-only pinned inputs and preflight diagnostics for Video and Image Editor Sessions       | 0.21.1          | supported  | [Contract](../Docs/managed-project-library.md)                 |
 | Configured, supported and effective Session inputs per model                                | 0.10.0          | supported  | [Contract](../Docs/session-app-server.md)                      |
 | Project library, revision approvals and isolated job workspaces                             | 0.4.14          | supported  | [Contract](../Docs/managed-project-library.md)                 |
 | Installation-wide model and reasoning effort management with a shared Codex catalog         | 0.3.8           | supported  | [Contract](../Docs/MODEL_PROVIDER_SESSION_MANAGEMENT.md)       |
@@ -153,6 +154,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.21.1**: `refs/tags/v0.21.1`, production, deployment-unverified.
 - **0.21.0**: `refs/tags/v0.21.0`, production, deployment-unverified.
 - **0.20.0**: `refs/tags/v0.20.0`, production, deployment-unverified.
 - **0.19.0**: `refs/tags/v0.19.0`, production, not-deployed.

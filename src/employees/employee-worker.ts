@@ -26,8 +26,10 @@ import { lockWorkspace } from "../prisma/workspace-lock";
 import { ModelCatalogService } from "../sessions/model-catalog.service";
 import { sessionOptions, validateSelection } from "./employee-session-options";
 import { SessionsService } from "../sessions/sessions.service";
-import { isImageEditorFailure } from "../sessions/image-editor-readiness";
-import { imageEditorStartupFailure } from "./employee-session-follow-up";
+import {
+  imageEditorStartupFailure,
+  sessionIssue,
+} from "./employee-session-follow-up";
 import { employeeAccess, ownerOf, Tx } from "./employee-access";
 import { EmployeeQueue, type Claim } from "./employee-queue";
 import type { TurnRead } from "./employee-turn-contract";
@@ -814,8 +816,11 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           });
           return;
         }
-        if (session.recoveryReason === "SESSION_OUTPUT_MISSING")
-          throw new ConflictException("SESSION_OUTPUT_MISSING");
+        if (
+          session.recoveryReason === "SESSION_OUTPUT_MISSING" ||
+          session.recoveryReason === "INPUT_PERMISSION_DENIED"
+        )
+          throw new ConflictException(session.recoveryReason);
         if (target.plugin === "image-editor" && session.status === "FAILED") {
           const failure = await imageEditorStartupFailure(
             tx,
@@ -2387,10 +2392,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           return;
         }
         const result =
-          s.artifactId &&
-          s.kind === "session" &&
-          failure !== "SESSION_OUTPUT_MISSING" &&
-          !isImageEditorFailure(failure)
+          s.artifactId && s.kind === "session" && !sessionIssue(failure)
             ? "SESSION_NEEDS_VERIFICATION"
             : failure;
         const modelFault = err instanceof EmployeeModelError;

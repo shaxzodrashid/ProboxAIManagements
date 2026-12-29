@@ -36,6 +36,20 @@ Writes lock the authorization workspace in shared mode and then the project row.
 
 Saving inserts a new immutable revision, the operation receipt, and an audit/outbox event in one transaction. Session generations fence stale exports. Follow-up turns compare a SHA-256 checkpoint of the retained working directory and stage only pinned revisions. A missing or mismatched checkpoint requires a new Session from the inputs. The file cap is 64 MiB, with up to 512 MiB and 4,096 entries in a checkpoint. The worker mounts input bytes read-only and never recursively publishes its work directory.
 
+### Input access for managed media Sessions
+
+Before model execution, the backend checks that the worker can traverse the
+input directories and open each pinned file. This includes retained revisions,
+approved uploads and nested PSD sidecars. On local rootless Linux, the backend
+uses the mapped worker UID for read and directory traversal access to the
+staged input tree. The parent stays private and both input mounts stay read-only.
+
+A failed access check stops the turn with `INPUT_PERMISSION_DENIED` in
+`recoveryReason` and the public `runner.error` event. The event omits paths
+and process output. Check the worker identity and POSIX ACL support on the
+managed volume before starting new work. The [app2 verification procedure](release-0.21.1-rollout.md)
+uses disposable files to test Video and Image Editor.
+
 ### PSD inspection bundles
 
 Upload the Image Editor manifest, preview PNG, and compressed pick map as immutable revisions. Open the layer notes for the PSD revision and choose **Attach verified PSD layer data**. The API verifies the PSD checksum, preview dimensions, manifest format, and compressed and decoded pick-map checksums. Repeating the same attachment is safe. Replacing it requires another PSD revision. New Sessions pin the verified bundle and mount it read-only in the portable Image Editor layout. Attaching a bundle later does not change the inputs of an existing Session.

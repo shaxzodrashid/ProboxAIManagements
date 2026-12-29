@@ -1,7 +1,12 @@
 import { execFile } from "node:child_process";
-import { resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { promisify } from "node:util";
-import { PluginWorker, workerInputPath } from "./plugin-worker";
+import { workspacePaths } from "../library/library-workspace";
+import {
+  type LaunchOptions,
+  PluginWorker,
+  workerInputPath,
+} from "./plugin-worker";
 import type { PluginActor } from "./plugin-types";
 
 const run = promisify(execFile);
@@ -45,14 +50,64 @@ export function rootlessWorkspaceUid(output: string, serviceUid: number) {
   throw new Error("Plugin worker UID is outside its rootless mapping");
 }
 
+export class ManagedInputPermissionError extends Error {
+  constructor() {
+    super("INPUT_PERMISSION_DENIED");
+  }
+}
+
+async function grantAccess(path: string, uid: number, writable: boolean) {
+  await run(
+    "python3",
+    [
+      "-I",
+      resolve(__dirname, "../../deploy/worker-workspace-acl.py"),
+      path,
+      String(uid),
+      writable ? "write" : "read",
+    ],
+    { timeout: 120_000, maxBuffer: 4096 },
+  );
+}
+
+// Check the bind as the worker, including retained inputs and nested PSD
+// sidecars. Return only a fixed marker. Never include a path in a runner error.
+const checkInputs = String.raw`
+if test -d /workspace/inputs && find /workspace/inputs -exec sh -ec '
+  for path do
+    test ! -L "$path" || exit 1
+    if test -d "$path"; then
+      test -r "$path" && test -x "$path" || exit 1
+    else
+      test -f "$path" || exit 1
+      : < "$path"
+    fi
+  done
+' check-inputs {} + 2>/dev/null; then
+  printf inputs-ok
+fi`;
+
 export async function prepareEditorWorkspace(
   worker: PluginWorker,
   actor: PluginActor,
   cwd: string,
   writable: boolean,
   apiOwnedFile: string,
-  employee?: { image: string; network: string },
+  {
+    employee,
+    managedInputs,
+  }: Pick<LaunchOptions, "employee" | "managedInputs"> = {},
 ) {
+  if (managedInputs !== undefined) {
+    const paths = workspacePaths(basename(dirname(cwd)));
+    if (cwd !== paths.work || managedInputs !== paths.inputs)
+      throw new Error("Invalid managed workspace");
+  }
+  const probe = {
+    entrypoint: "/bin/sh",
+    workspaceProbe: true,
+    ...(employee ? { employee } : {}),
+  };
   const endpoint =
     process.env.PROBOXAI_PLUGIN_DOCKER_HOST ?? process.env.DOCKER_HOST;
   const localLinux =
@@ -68,57 +123,53 @@ export async function prepareEditorWorkspace(
             "worker-identity",
             workerInputPath(apiOwnedFile),
           ],
-          {
-            entrypoint: "/bin/sh",
-            mounts: [apiOwnedFile],
-            ...(employee ? { employee } : {}),
-          },
+          { ...probe, mounts: [apiOwnedFile] },
         ),
         process.geteuid!(),
       )
     : null;
   if (uid !== null) {
     try {
-      await run(
-        "python3",
-        [
-          "-I",
-          resolve(__dirname, "../../deploy/worker-workspace-acl.py"),
-          cwd,
-          String(uid),
-          writable ? "write" : "read",
-        ],
-        { timeout: 120_000, maxBuffer: 4096 },
-      );
+      await grantAccess(cwd, uid, writable);
     } catch {
       throw new Error(
-        "Could not prepare project access for the Image Editor worker. Check project ownership and POSIX ACL support.",
+        "Could not prepare project access for the media worker. Check project ownership and POSIX ACL support.",
       );
     }
+    // This sibling is not covered by the work directory's ACL. Never grant
+    // access to the workspace parent or inherit write access onto inputs.
+    if (managedInputs) {
+      try {
+        await grantAccess(managedInputs, uid, false);
+      } catch {
+        throw new ManagedInputPermissionError();
+      }
+    }
   }
-  // Check the actual mount as the actual worker, including pre-provisioned
-  // rootful installations. Do not turn an inaccessible directory into an MCP
-  // INTERNAL_ERROR or start a turn with a silently different sandbox.
+  const checkWorkspace = writable
+    ? 'test -r . && test -x . && d=$(mktemp -d /workspace/.proboxai-write-XXXXXXXX) && rmdir -- "$d"'
+    : "test -r /workspace && test -x /workspace";
+  let result: string;
   try {
-    await worker.text(
+    result = await worker.text(
       actor,
       [
         "-ec",
-        writable
-          ? 'test -r . && test -x . && d=$(mktemp -d /workspace/.proboxai-write-XXXXXXXX) && rmdir -- "$d"'
-          : "test -r /workspace && test -x /workspace",
+        checkWorkspace + " || exit 1" + (managedInputs ? checkInputs : ""),
       ],
       {
-        entrypoint: "/bin/sh",
+        ...probe,
         cwd,
         writable,
         imageEditorWorkspace: true,
-        ...(employee ? { employee } : {}),
+        managedInputs,
       },
     );
   } catch {
     throw new Error(
-      "The Image Editor worker cannot access the selected project directory in this session mode.",
+      "The media worker cannot access the selected project directory in this session mode.",
     );
   }
+  if (managedInputs && result !== "inputs-ok")
+    throw new ManagedInputPermissionError();
 }
