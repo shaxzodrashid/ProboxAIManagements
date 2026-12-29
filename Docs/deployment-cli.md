@@ -162,7 +162,7 @@ environment values are not printed. Systemd journal commands are operator-only.
 
 ### Operator maintenance window
 
-The [v0.20.0 app2 script](release-0.20.0-rollout.md) opts into
+The [v0.21.0 app2 script](release-0.21.0-rollout.md) opts into
 `PROBOX_DEPLOY_SCHEMA_WINDOW=1`. This requires a pinned restart of a
 running service with `PROBOX_DEPLOY_REQUIRE_EMPLOYEE_IDLE=1`. The deployer
 checks turns and leases before and after stopping, holds its deployment

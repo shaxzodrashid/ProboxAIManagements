@@ -10,7 +10,11 @@ import {
   type ReadTarget,
 } from "./employee-documents";
 import { questionTarget, type QuestionTarget } from "./employee-questions";
-import { scheduleRule, type ScheduleRule } from "./employee-calendar";
+import {
+  scheduleRule,
+  waitTarget,
+  type ScheduleRule,
+} from "./employee-calendar";
 import { taskCheckTarget, type TaskFilter } from "./employee-task-check";
 
 export const capabilities = [
@@ -45,6 +49,7 @@ export type StepKind =
   | "document"
   | "read_file"
   | "schedule"
+  | "wait"
   | "task_check";
 export function delegatedStep(kind: string, grants: string[]) {
   return (
@@ -56,6 +61,7 @@ export function delegatedStep(kind: string, grants: string[]) {
       "route",
       "read_file",
       "schedule",
+      "wait",
     ].includes(kind) ||
     grants.includes(
       kind === "document" || kind === "subagent"
@@ -80,6 +86,7 @@ export interface PlanStep {
     | DocumentTarget
     | { filter: TaskFilter }
     | ScheduleRule
+    | { until: string }
     | ReadTarget;
 }
 export type Plan = { answer: string } | { steps: PlanStep[]; resume?: true };
@@ -129,6 +136,7 @@ export function validatePlan(value: unknown): Plan {
         "document",
         "read_file",
         "schedule",
+        "wait",
         "task_check",
         "question",
       ].includes(s.kind) &&
@@ -145,6 +153,7 @@ export function validatePlan(value: unknown): Plan {
         "document",
         "read_file",
         "schedule",
+        "wait",
         "task_check",
       ].includes(s.kind) ||
       !plain(s.title, 160) ||
@@ -173,6 +182,7 @@ export function validatePlan(value: unknown): Plan {
       ...(s.kind === "document" ? { target: documentTarget(s.target) } : {}),
       ...(s.kind === "read_file" ? { target: readTarget(s.target) } : {}),
       ...(s.kind === "schedule" ? { target: scheduleRule(s.target) } : {}),
+      ...(s.kind === "wait" ? { target: waitTarget(s.target) } : {}),
       ...(s.kind === "task_check" ? { target: taskCheckTarget(s.target) } : {}),
       ...(s.kind === "question" && s.target !== undefined
         ? { target: questionTarget(s.target) }

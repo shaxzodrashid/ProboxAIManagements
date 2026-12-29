@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.20.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.21.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -63,7 +63,7 @@ Available since refers to the first tracked Git release containing this bounded 
 | Owner-scoped background run history, schedule filters and activity details                  | 0.12.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Owner inbox decisions for eligible live Session tool requests                               | 0.8.0           | supported  | [Contract](../Docs/project-employee.md)                        |
 | Revise a proposed Session’s model or reasoning effort before launch                         | 0.19.0          | supported  | [Contract](../Docs/project-employee.md)                        |
-| Per-task Session model, thinking effort and permission choices with owner review            | 0.8.0           | supported  | [Contract](../Docs/project-employee.md)                        |
+| Per-task Session model, thinking effort and permission choices                              | 0.8.0           | supported  | [Contract](../Docs/project-employee.md)                        |
 | Read-only board checks and scheduled task reports when matches change                       | 0.12.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Priority, deadlines and bounded human task queries                                          | 0.2.0-dev.1     | supported  | [Contract](../Docs/exact-deadline-sort-contracts.md)           |
 | Deletion identity/readback and recoverable local boundaries                                 | 0.2.0-dev.1     | foundation | [Contract](../Docs/file-deletion-journal-contracts.md)         |
@@ -85,8 +85,13 @@ Available since refers to the first tracked Git release containing this bounded 
 | Project-scoped Context plugin with read-only overview, search, source reads and timelines   | 0.7.0           | supported  | [Contract](../Docs/project-plugins.md)                         |
 | Profile audiences, directed contacts and private aliases                                    | 0.2.0-dev.1     | supported  | [Contract](../Docs/profile-picker-contracts.md)                |
 | Self birthday and independently authorized date parts                                       | 0.2.0-dev.1     | foundation | [Contract](../Docs/profile-privacy-foundations.md)             |
+| One-time waits that resume an assignment after a deadline and its prerequisites             | 0.21.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | One primary model with private delegation, relevant memory and two work priorities          | 0.20.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | On-demand status and model-selected updates for long assignments                            | 0.20.0          | supported  | [Contract](../Docs/project-employee.md)                        |
+| Optional Decisions filtering for progress reviews after subagent findings                   | 0.21.0          | supported  | [Contract](../Docs/employee-decisions.md)                      |
+| Session follow-ups and recovery from eligible Image Editor failures                         | 0.21.0          | supported  | [Contract](../Docs/project-employee.md)                        |
+| Automatic launch of delegated Sessions within workspace permissions                         | 0.21.0          | supported  | [Contract](../Docs/project-employee.md)                        |
+| Opt-in private Telegram conversations with project agents, files, questions and approvals   | 0.21.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Archive retention and member-only human task reads                                          | 0.2.0-dev.1     | supported  | [Contract](../Docs/project-archive-human-task-contracts.md)    |
 | Durable project creation outcome and retry readback                                         | 0.2.0-dev.1     | supported  | [Contract](../Docs/project-creation-readback-contracts.md)     |
 | Personal project agent, delegated work, reviews and schedules                               | 0.4.16          | supported  | [Contract](../Docs/project-employee.md)                        |
@@ -148,6 +153,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.21.0**: `refs/tags/v0.21.0`, production, deployment-unverified.
 - **0.20.0**: `refs/tags/v0.20.0`, production, deployment-unverified.
 - **0.19.0**: `refs/tags/v0.19.0`, production, not-deployed.
 - **0.18.0**: `refs/tags/v0.18.0`, production, not-deployed.

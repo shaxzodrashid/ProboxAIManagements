@@ -1,10 +1,15 @@
 import { ProboxAiSession, ProboxAiTurn } from "@prisma/client";
+import type { SessionFollowUp } from "../employees/employee-session-follow-up";
 import { pluginProfileMismatch } from "../plugins/plugin-types";
 import { historyRedactor } from "./session-history";
 import { attachmentNames } from "./session-attachments";
 import { availableSandboxModes, PERMISSION_MODES } from "./session-permissions";
 
-export function sessionResponse(s: ProboxAiSession, viewerId: string) {
+export function sessionResponse(
+  s: ProboxAiSession,
+  viewerId: string,
+  followUp?: SessionFollowUp,
+) {
   return {
     id: s.id,
     workspaceId: s.workspaceId,
@@ -17,7 +22,13 @@ export function sessionResponse(s: ProboxAiSession, viewerId: string) {
     ),
     creatorId: s.creatorId,
     ...(s.employeeWorkId
-      ? { employee: { workId: s.employeeWorkId, name: s.employeeAuthorName } }
+      ? {
+          employee: {
+            workId: s.employeeWorkId,
+            name: s.employeeAuthorName,
+            ...(followUp && s.creatorId === viewerId ? { followUp } : {}),
+          },
+        }
       : {}),
     status: s.status,
     recoveryReason: s.recoveryReason,

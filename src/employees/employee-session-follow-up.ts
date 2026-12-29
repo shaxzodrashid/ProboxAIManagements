@@ -1,0 +1,276 @@
+import { HttpException } from "@nestjs/common";
+import { Prisma } from "@prisma/client";
+import type {
+  EmployeeWork,
+  ProjectEmployee,
+  ProboxAiSession,
+} from "@prisma/client";
+import {
+  isImageEditorFailure,
+  type ImageEditorFailure,
+} from "../sessions/image-editor-readiness";
+import { employeeAccess, ownerOf, type Tx } from "./employee-access";
+import { sessionProposal } from "./employee-delegation";
+import { mediaVersion } from "./employee-revisions";
+import { searchSources, sourceRefs } from "./employee-search";
+import {
+  authorizedAssignment,
+  sessionEvidence,
+  sessionReceipt,
+  sessionTarget,
+} from "./employee-session-policy";
+
+export type SessionFollowUpMode = "steer" | "revise" | "restart" | "continue";
+export type SessionFollowUp = {
+  runId: string;
+  revision: number;
+  stepKey: string;
+  mode: SessionFollowUpMode;
+};
+
+// For an authorized Session relation aliased as s, read one diagnostic
+// without loading a transcript. Startup can fail before any assistant reply.
+export const sessionIssueSql = Prisma.sql`
+  CASE WHEN s.status='FAILED' THEN
+    CASE WHEN s."recoveryReason"='SESSION_OUTPUT_MISSING' THEN 'SESSION_OUTPUT_MISSING'
+    ELSE (
+      SELECT ev."rawPayload"->>'code' FROM "SessionEvent" ev
+      WHERE ev."sessionId"=s.id AND ev."turnId"=s."creationInitialTurnId"
+        AND ev.type='runner.error' ORDER BY ev.sequence LIMIT 1
+    ) END
+  END AS "issueCode"`;
+
+export function sessionIssue(code: unknown) {
+  return isImageEditorFailure(code) || code === "SESSION_OUTPUT_MISSING"
+    ? code
+    : undefined;
+}
+
+// Read only the public runner projection. A transcript or model-generated
+// error message is never evidence that the runner failed before turn/start.
+export async function imageEditorStartupFailure(
+  tx: Tx,
+  sessionId: string,
+  turnId: string | null,
+): Promise<ImageEditorFailure | null> {
+  if (!turnId) return null;
+  const event = await tx.sessionEvent.findFirst({
+    where: { sessionId, turnId, type: "runner.error" },
+    orderBy: { sequence: "asc" },
+    select: { rawPayload: true },
+  });
+  const payload = event?.rawPayload;
+  const code =
+    payload && typeof payload === "object" && !Array.isArray(payload)
+      ? payload.code
+      : null;
+  return isImageEditorFailure(code) ? code : null;
+}
+
+async function eligible(
+  tx: Tx,
+  e: ProjectEmployee,
+  step: EmployeeWork,
+  sessionId: string,
+): Promise<SessionFollowUpMode | null> {
+  let target;
+  try {
+    target = sessionTarget(step.target);
+  } catch {
+    return null;
+  }
+  const grants = await employeeAccess(tx, ownerOf(e), e.projectId);
+  const session = await sessionEvidence(tx, e, sessionId);
+  if (
+    !session ||
+    session.employeeWorkId !== step.id ||
+    session.workspaceId !== e.workspaceId ||
+    session.taskId !== target.taskId ||
+    session.interruptRequestedAt ||
+    session.libraryBinding?.jobId !== target.jobId ||
+    (session.libraryBinding?.inputs
+      .map((i) => i.revisionId)
+      .sort()
+      .join() ?? "") !== target.inputRevisionIds.join()
+  )
+    return null;
+  const [turn, extra] = await tx.proboxAiTurn.findMany({
+    where: { sessionId },
+    take: 2,
+    select: { id: true, status: true, requestedById: true, codexTurnId: true },
+  });
+  if (
+    extra ||
+    !turn ||
+    turn.id !== session.creationInitialTurnId ||
+    turn.requestedById !== e.ownerId ||
+    turn.status !== session.status
+  )
+    return null;
+
+  // Recheck the actual installation, delegated files and current grants.
+  const proposal = await sessionProposal(tx, e, step, grants);
+  const refs = sourceRefs(step.sourceRefs);
+  if (
+    refs.length &&
+    (await searchSources(tx, e, grants, { q: "" }, refs)).length !== refs.length
+  )
+    return null;
+  if (session.status === "RUNNING") {
+    const legacyImage =
+      target.plugin === "image-editor" &&
+      !target.model &&
+      session.providerId === "anthropic";
+    return grants.has("sessions.manage") &&
+      ["queued", "leased"].includes(step.state) &&
+      !step.steeringClosed &&
+      step.digest === proposal.digest &&
+      session.runOwner &&
+      session.runLeaseExpiresAt &&
+      session.runLeaseExpiresAt > new Date() &&
+      (turn.codexTurnId || legacyImage)
+      ? "steer"
+      : null;
+  }
+
+  if (
+    session.stopConfirmation !== "LOCAL_EXIT_OBSERVED" ||
+    !session.runnerExitedAt ||
+    session.runOwner ||
+    session.runLeaseExpiresAt
+  )
+    return null;
+  if (step.state === "done") {
+    const receipt = sessionReceipt(session);
+    if (
+      !receipt ||
+      step.digest !== receipt ||
+      !refs.some(
+        (r) =>
+          r.type === "session" && r.id === sessionId && r.version === receipt,
+      )
+    )
+      return null;
+    if (!target.plugin) return target.jobId ? null : "continue";
+    await mediaVersion(tx, e, step);
+    return "revise";
+  }
+
+  // A failed video can already have incurred a charge. For images, require
+  // proof of a pre-turn failure or a missing export and no save in progress.
+  if (
+    step.state !== "blocked" ||
+    target.plugin !== "image-editor" ||
+    session.status !== "FAILED" ||
+    (await tx.libraryIntent.findFirst({
+      where: {
+        projectId: e.projectId,
+        OR: [{ sessionId }, { actorId: e.ownerId, requestId: step.id }],
+      },
+      select: { id: true },
+    })) ||
+    (await tx.libraryRevision.findFirst({
+      where: { projectId: e.projectId, sessionId },
+      select: { id: true },
+    }))
+  )
+    return null;
+  if (session.recoveryReason === "SESSION_OUTPUT_MISSING")
+    return step.result === "SESSION_OUTPUT_MISSING" ? "restart" : null;
+  if (session.recoveryReason || turn.codexTurnId || session.codexThreadId)
+    return null;
+  const failure = await imageEditorStartupFailure(tx, sessionId, turn.id);
+  return failure &&
+    (step.result === failure || step.result === "SESSION_NEEDS_VERIFICATION")
+    ? "restart"
+    : null;
+}
+
+// Both callers operate on current work loaded in this transaction. Admission
+// already fenced the prior revision before inserting its successor.
+export async function sessionFollowUp(
+  tx: Tx,
+  e: ProjectEmployee,
+  step: EmployeeWork,
+  sessionId: string,
+): Promise<SessionFollowUpMode | null> {
+  if (
+    e.paused ||
+    !e.capabilities.includes("session") ||
+    step.kind !== "session" ||
+    step.artifactId !== sessionId ||
+    // Delivered work is evidence for a new assignment. Its original policy
+    // does not grant authority to the new step, which gets a fresh review.
+    (step.state !== "done" && !authorizedAssignment(step, e)) ||
+    !(await tx.employeeWork.findFirst({
+      where: {
+        id: step.id,
+        runId: step.runId,
+        fence: step.fence,
+        state: step.state,
+        artifactId: sessionId,
+        interactions: {
+          none: { kind: "steer", state: { not: "acknowledged" } },
+        },
+        run: {
+          lane: "work",
+          ...(step.state === "done" ? {} : { policyRevision: e.revision }),
+          status: {
+            in: ["queued", "running", "waiting", "blocked", "completed"],
+          },
+          topic: {
+            employee: {
+              id: e.id,
+              revision: e.revision,
+              ownerId: e.ownerId,
+              projectId: e.projectId,
+              paused: false,
+              project: {
+                status: "READY",
+                archivedAt: null,
+                department: { status: "ACTIVE" },
+              },
+            },
+          },
+        },
+      },
+      select: { id: true },
+    }))
+  )
+    return null;
+  try {
+    return await eligible(tx, e, step, sessionId);
+  } catch (error) {
+    // Losing access to the agent or its sources removes the action, while
+    // separately authorized Session history remains readable.
+    if (
+      error instanceof HttpException &&
+      [403, 404, 409].includes(error.getStatus())
+    )
+      return null;
+    throw error;
+  }
+}
+
+export async function sessionFollowUpTarget(
+  tx: Tx,
+  session: Pick<ProboxAiSession, "id" | "creatorId" | "employeeWorkId">,
+  viewerId: string,
+): Promise<SessionFollowUp | undefined> {
+  if (!session.employeeWorkId || session.creatorId !== viewerId) return;
+  const step = await tx.employeeWork.findUnique({
+    where: { id: session.employeeWorkId },
+    include: { run: { include: { topic: { include: { employee: true } } } } },
+  });
+  if (!step) return;
+  const { revision, initiativeId, topic } = step.run;
+  if (
+    topic.employee.ownerId !== viewerId ||
+    (await tx.employeeRun.count({
+      where: { initiativeId, revision: { gt: revision } },
+    }))
+  )
+    return;
+  const mode = await sessionFollowUp(tx, topic.employee, step, session.id);
+  if (mode) return { runId: step.runId, revision, stepKey: step.key, mode };
+}

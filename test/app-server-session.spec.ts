@@ -709,32 +709,61 @@ describe("Image Editor turn readiness", () => {
     },
   );
 
-  it("fails an editor request with a startup code before sending it to the model", async () => {
-    const events: RunnerEvent[] = [];
-    const f = fixture({
-      "mcpServerStatus/list": {
-        data: [{ name: "image-editor", toolsError: "fixture process failed" }],
-      },
-    });
-    const run = new AppServerSession(
-      f.child as never,
-      { ...options, imageEditor: { selected: true, installed: true } },
-      async (event) => {
-        events.push(event);
-      },
-      async (item) => item,
-    );
-    await expect(run.run()).resolves.toBe(1);
-    expect(events).toContainEqual({
-      type: "runner.error",
-      payload: { code: "IMAGE_EDITOR_STARTUP_FAILED" },
-      rawLine: "",
-    });
-    expect(events.map((event) => event.type)).not.toContain("thread.started");
-    expect(f.requests.some((entry) => entry.method === "turn/start")).toBe(
-      false,
-    );
-  });
+  it.each([
+    ["status_request_failed", "IMAGE_EDITOR_STARTUP_FAILED", null],
+    [
+      "tools_error",
+      "IMAGE_EDITOR_STARTUP_FAILED",
+      { toolsError: "private process error", runtimeStatus: "failed" },
+    ],
+    [
+      "tools_error",
+      "IMAGE_EDITOR_STARTUP_TIMED_OUT",
+      { toolsError: "private connection timed out" },
+    ],
+    [
+      "runtime_failed",
+      "IMAGE_EDITOR_STARTUP_FAILED",
+      { runtimeStatus: "failed" },
+    ],
+    ["server_missing", "IMAGE_EDITOR_TOOLS_UNAVAILABLE", { name: "other" }],
+    ["empty_tools", "IMAGE_EDITOR_TOOLS_UNAVAILABLE", { tools: {} }],
+  ] as const)(
+    "reports only %s and %s before sending an editor request to the model",
+    async (stage, code, status) => {
+      const events: RunnerEvent[] = [];
+      const f = fixture({}, "mcpServerStatus/list");
+      const run = new AppServerSession(
+        f.child as never,
+        { ...options, imageEditor: { selected: true, installed: true } },
+        async (event) => {
+          events.push(event);
+        },
+        async (item) => item,
+      );
+      const running = run.run();
+      await tick();
+      const { id } = f.requests.find(
+        (r) => r.method === "mcpServerStatus/list",
+      )!;
+      f.send(
+        status
+          ? { id, result: { data: [{ name: "image-editor", ...status }] } }
+          : { id, error: { code: -32603, message: "private process error" } },
+      );
+      await expect(running).resolves.toBe(1);
+      expect(events).toContainEqual({
+        type: "runner.error",
+        payload: { code, stage },
+        rawLine: "",
+      });
+      expect(JSON.stringify(events)).not.toContain("private");
+      expect(events.map((event) => event.type)).not.toContain("thread.started");
+      expect(f.requests.some((entry) => entry.method === "turn/start")).toBe(
+        false,
+      );
+    },
+  );
 
   it("does not wait for Image Editor on an unrelated request", async () => {
     const f = fixture({}, "mcpServerStatus/list");

@@ -54,7 +54,7 @@ export function decisionOrder(
 
 export type ObservationKey = {
   workId: string;
-  phase: "legacy" | "followup" | "task";
+  phase: "legacy" | "followup" | "task" | "wake";
   evidenceHash: string;
 };
 export type DecisionJob = {
@@ -71,7 +71,7 @@ export function decisionModelKey(provider: DecisionProvider) {
 
 export async function prepareDecision(
   tx: Tx,
-  s: InboxItem,
+  s: Pick<InboxItem, "id">,
   e: ProjectEmployee,
   catalog: EmployeeModelCatalog,
   policy: DecisionPolicy,

@@ -170,13 +170,34 @@ export function canDelegateSession(grants: Set<string>, jobId?: string) {
   );
 }
 
+// Archive and delete leave the board entry in place. Require the same active
+// task state as the agent's Session reads, even for a previously approved job.
+function sessionTaskScope(e: ProjectEmployee) {
+  return {
+    workspaceId: e.workspaceId,
+    managerId: e.ownerId,
+    boardEntry: { status: { board: { projectId: e.projectId } } },
+    humanState: { is: { archivedAt: null, deletedAt: null } },
+  };
+}
+
+export function assignedSessionTask(tx: Tx, e: ProjectEmployee, id: string) {
+  return tx.task.findFirst({
+    where: { id, ...sessionTaskScope(e) },
+    select: { id: true },
+  });
+}
+
 export function authorizedAssignment(step: EmployeeWork, e: ProjectEmployee) {
   return (
     (step.decision === "approve" && step.reviewerId === e.ownerId) ||
     (step.decision === "auto_review" &&
       e.autoReview &&
       step.reviewerId === e.id) ||
-    (step.decision === "delegated" && e.autonomous && step.reviewerId === e.id)
+    (step.decision === "delegated" &&
+      step.reviewerId === e.id &&
+      (e.autonomous ||
+        (step.kind === "session" && e.capabilities.includes("session"))))
   );
 }
 export async function employeeSessionAuthority(
@@ -215,7 +236,11 @@ export async function employeeSessionAuthority(
   )
     throw new ForbiddenException("Employee Session authority changed");
   const target = sessionTarget(step.target);
-  if (!canDelegateSession(grants, target.jobId))
+  if (
+    !canDelegateSession(grants, target.jobId) ||
+    (admissionFence !== undefined &&
+      !(await assignedSessionTask(tx, e, target.taskId)))
+  )
     throw new ForbiddenException("Employee Session access changed");
   const tool = await delegatedTool(tx, e.projectId, e.ownerId, target.plugin);
   if (target.sandbox === "danger-full-access" && step.decision !== "approve")
@@ -320,10 +345,7 @@ export async function sessionEvidence(tx: Tx, e: ProjectEmployee, id: string) {
       id,
       creatorId: e.ownerId,
       selectedProjectId: e.projectId,
-      task: {
-        managerId: e.ownerId,
-        boardEntry: { status: { board: { projectId: e.projectId } } },
-      },
+      task: sessionTaskScope(e),
     },
     include: { libraryBinding: { include: { inputs: true } } },
   });

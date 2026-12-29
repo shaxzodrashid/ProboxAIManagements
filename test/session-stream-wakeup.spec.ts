@@ -54,7 +54,17 @@ describe("committed event stream wakeups", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(seen).toHaveLength(1);
-    expect(history).toHaveBeenLastCalledWith("actor", "session", 0, 100);
+    // The stream only reads events. Recomputing follow-up eligibility here
+    // would recheck the entire assignment on every idle heartbeat.
+    expect(history).toHaveBeenLastCalledWith(
+      "actor",
+      "session",
+      0,
+      100,
+      undefined,
+      false,
+      true,
+    );
     subscription.unsubscribe();
     bus.publish("session", { id: 2, type: "item.updated", data: null });
     await jest.advanceTimersByTimeAsync(1000);

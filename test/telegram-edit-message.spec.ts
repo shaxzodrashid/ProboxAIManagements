@@ -9,6 +9,7 @@ function setup() {
     editMessageText: jest.fn(),
     answerCallbackQuery: jest.fn(),
     sendMessage: jest.fn(),
+    sendDocument: jest.fn(),
     raw: { sendWidget: jest.fn(), answerWidgetQuery: jest.fn() },
   };
   const sends = new Map<string, Promise<unknown>>();
@@ -32,6 +33,49 @@ describe("Telegram panel transport", () => {
       reply_markup: keyboard,
       link_preview_options: { is_disabled: true },
     });
+  });
+  it("sends agent text as a native reply with the exact review buttons", async () => {
+    const { service, api } = setup();
+    const keyboard = new InlineKeyboard().text(
+      "Approve once",
+      "ar:receipt:approve",
+    );
+    api.sendMessage.mockResolvedValue({ message_id: 24 });
+    expect(
+      await service.sendAgentPart(
+        42n,
+        { text: "Review", keyboard },
+        async () => true,
+        19,
+      ),
+    ).toBe(24);
+    expect(api.sendMessage).toHaveBeenCalledWith("42", "Review", {
+      reply_parameters: { message_id: 19, allow_sending_without_reply: true },
+      reply_markup: keyboard,
+      link_preview_options: { is_disabled: true },
+    });
+  });
+  it("uploads the agent's verified bytes only after the final access check", async () => {
+    const { service, api } = setup();
+    const part = { name: "report.txt", bytes: Buffer.from("Hello") };
+    api.sendDocument.mockResolvedValue({ message_id: 33 });
+    expect(
+      await service.sendAgentPart(42n, part, async () => false),
+    ).toBeNull();
+    expect(api.sendDocument).not.toHaveBeenCalled();
+    expect(await service.sendAgentPart(43n, part, async () => true, 24)).toBe(
+      33,
+    );
+    expect(api.sendDocument).toHaveBeenCalledWith(
+      "43",
+      expect.objectContaining({ filename: part.name }),
+      {
+        reply_parameters: { message_id: 24, allow_sending_without_reply: true },
+      },
+    );
+    expect(await api.sendDocument.mock.calls[0]![1].toRaw()).toEqual(
+      part.bytes,
+    );
   });
   it("accepts only Telegram's known benign message-is-not-modified failure", async () => {
     const { service, api } = setup();

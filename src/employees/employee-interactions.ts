@@ -2,6 +2,7 @@ import { ConflictException } from "@nestjs/common";
 import { Prisma, type EmployeeInteraction } from "@prisma/client";
 import { Tx } from "./employee-access";
 import { notifyAgentOwner } from "./employee-notifications";
+import { queueAgentReview } from "./employee-channels";
 import { fingerprint } from "./employee-contract";
 import type { Interaction } from "../sessions/app-server-session";
 import {
@@ -130,7 +131,7 @@ export async function captureInteraction(
         }
       : undefined;
   const pending = review || (v.kind === "question" && !answers);
-  await tx.employeeInteraction.upsert({
+  const interaction = await tx.employeeInteraction.upsert({
     where: { id: v.id },
     update: {},
     create: {
@@ -151,7 +152,19 @@ export async function captureInteraction(
       actorId: pending ? null : step.run.topic.employeeId,
     },
   });
-  if (pending)
+  if (
+    pending &&
+    interaction.state === "pending" &&
+    interaction.workId === step.id
+  ) {
+    await queueAgentReview(
+      tx,
+      step.run.topic.employee,
+      step.run,
+      "interaction",
+      interaction.id,
+      interaction.version,
+    );
     await notifyAgentOwner(
       tx,
       step.run.topic.employee,
@@ -161,6 +174,7 @@ export async function captureInteraction(
         interactionId: v.id,
       },
     );
+  }
 }
 export function validateAnswers(
   questions: WorkerQuestion[],

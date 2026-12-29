@@ -26,6 +26,8 @@ import { lockWorkspace } from "../prisma/workspace-lock";
 import { ModelCatalogService } from "../sessions/model-catalog.service";
 import { sessionOptions, validateSelection } from "./employee-session-options";
 import { SessionsService } from "../sessions/sessions.service";
+import { isImageEditorFailure } from "../sessions/image-editor-readiness";
+import { imageEditorStartupFailure } from "./employee-session-follow-up";
 import { employeeAccess, ownerOf, Tx } from "./employee-access";
 import { EmployeeQueue, type Claim } from "./employee-queue";
 import type { TurnRead } from "./employee-turn-contract";
@@ -111,7 +113,11 @@ import {
 import { employeeTools } from "./employee-tools";
 import { checkedMedia } from "./employee-output";
 import { deliveredImages, replacementFile } from "./employee-revisions";
-import { approveAssignment, sessionProposal } from "./employee-delegation";
+import {
+  approveAssignment,
+  isNewImage,
+  sessionProposal,
+} from "./employee-delegation";
 import { LibraryAssets } from "../library/library-assets.service";
 import { availableRevision } from "../library/library-policy";
 import { designTarget, ownerLinkedDesign } from "./employee-design-review";
@@ -501,7 +507,17 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         ...assessment,
       },
     });
-    if (assessment.outcome !== "allow") {
+    // A combined review can authorize the future PNG save as well. An
+    // inconclusive export review does not hold up a delegated launch.
+    // Explicit denials, disclosure concerns and changed evidence still win.
+    const launchOnly =
+      s.run.modelLed &&
+      phase === "assignment" &&
+      request.includeImageExport &&
+      assessment.outcome === "ask" &&
+      assessment.risk !== "high" &&
+      ["scope", "uncertain", "unavailable"].includes(assessment.reason);
+    if (assessment.outcome !== "allow" && !launchOnly) {
       const deny = assessment.outcome === "deny";
       await this.settle(
         tx,
@@ -528,7 +544,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     }
     const approval = {
       imageReviewId: null,
-      decision: "auto_review",
+      decision: launchOnly ? "delegated" : "auto_review",
       reviewerId: e.id,
       reviewedAt: new Date(),
       digest,
@@ -575,7 +591,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       { ...s, ...approval },
       grants,
       this.sessionCatalog,
-      request.includeImageExport,
+      request.includeImageExport && !launchOnly,
     );
     await this.settle(
       tx,
@@ -643,6 +659,17 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             "upload_handle",
           ].includes(r.type)),
     );
+    if (s.kind === "wait") {
+      // PostgreSQL only leases this barrier once its due time and every
+      // prerequisite have passed. No model, timer or sleeping process.
+      await this.settle(tx, s, e, {
+        state: "done",
+        result: s.dueAt.toISOString(),
+        digest: fingerprint([s.id, s.dueAt]),
+        sourceRefs: refsJson(refs),
+      });
+      return;
+    }
     if (s.kind === "browser") {
       const target = browserTarget(s.target);
       const ownerText = s.run.message.text + "\n" + e.mandate;
@@ -783,12 +810,20 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         if (["QUEUED", "RUNNING"].includes(session.status)) {
           await this.settle(tx, s, e, {
             state: "queued",
-            dueAt: new Date(Date.now() + 5000),
+            dueAt: new Date(),
           });
           return;
         }
         if (session.recoveryReason === "SESSION_OUTPUT_MISSING")
           throw new ConflictException("SESSION_OUTPUT_MISSING");
+        if (target.plugin === "image-editor" && session.status === "FAILED") {
+          const failure = await imageEditorStartupFailure(
+            tx,
+            session.id,
+            session.creationInitialTurnId,
+          );
+          if (failure) throw new ConflictException(failure);
+        }
         const digest = sessionReceipt(session);
         if (!digest) throw new ConflictException("SESSION_NEEDS_VERIFICATION");
         const plugin = target.plugin;
@@ -820,9 +855,13 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             };
           }
         }
-        if (e.autoReview)
+        // Recording a verified local exit on an already launched project
+        // Session performs no further write to the owner's project.
+        const recordExit =
+          !target.jobId && s.run.modelLed && authorizedAssignment(s, e);
+        if (e.autoReview && !recordExit)
           return this.prepareReview(tx, s, e, grants, "checkpoint", refs);
-        if (e.autonomous) {
+        if (e.autonomous || recordExit) {
           if (plugin && !grants.has("sessions.manage"))
             throw new ForbiddenException();
           await this.settle(tx, s, e, {
@@ -866,21 +905,34 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         return;
       }
       if (!authorizedAssignment(s, e) || s.digest !== proposal.digest) {
-        // A model cannot silently choose unrelated tasks, files or folders
-        // from search results. New destinations belong to this assignment.
+        // Session delegation covers launching a bounded native assignment.
+        // A selected private upload or unrestricted sandbox needs its own
+        // consent. Never reuse an old decision after an assignment changes.
+        const automaticLaunch =
+          s.run.modelLed &&
+          !!target.model &&
+          target.sandbox !== "danger-full-access" &&
+          !target.attachmentIds?.length;
         const ownerText = (e.mandate + "\n" + s.run.message.text).toLowerCase();
         const { taskId, jobId, inputRevisionIds } = proposal.target;
-        if (e.autoReview && !s.decision && !privateInputs)
+        if (
+          e.autoReview &&
+          !s.decision &&
+          !privateInputs &&
+          (!automaticLaunch || isNewImage(s))
+        )
           return this.prepareReview(tx, s, e, grants, "assignment", refs);
         if (
-          e.autonomous &&
-          target.sandbox !== "danger-full-access" &&
-          !privateInputs &&
           !s.decision &&
-          (revisionOfFile ||
-            [taskId, jobId, ...inputRevisionIds].every(
-              (id) => !id || id === "new" || ownerText.includes(id),
-            ))
+          (automaticLaunch ||
+            (e.autonomous &&
+              target.sandbox !== "danger-full-access" &&
+              !target.attachmentIds?.length &&
+              !privateInputs &&
+              (revisionOfFile ||
+                [taskId, jobId, ...inputRevisionIds].every(
+                  (id) => !id || id === "new" || ownerText.includes(id),
+                ))))
         ) {
           const delegated = {
             decision: "delegated",
@@ -894,6 +946,10 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             { ...s, ...delegated },
             grants,
             this.sessionCatalog,
+            false,
+            automaticLaunch &&
+              (privateInputs ||
+                refs.some((r) => ["draft", "memory"].includes(r.type))),
           );
           await tx.employeeWork.update({
             where: { id: s.id },
@@ -1186,6 +1242,9 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             ? []
             : [
                 ...capabilities,
+                ...(modelLed && !readOnly && s.run.message.role === "owner"
+                  ? ["wait"]
+                  : []),
                 ...(!view?.readOnly &&
                 s.run.message.role === "owner" &&
                 !files.length
@@ -1673,6 +1732,17 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
               sourceRefs: refsJson(refs),
               digest: fingerprint([s.key, value.answer, refsJson(refs)]),
             });
+            // Coalesce closely spaced results. A new finding can matter well
+            // before the next hourly review. The ordinary dependency join
+            // remains immediate, and a time barrier alone cannot trigger it.
+            if (!refs.length && decisionPolicy(e, model.providerId)) {
+              await tx.$executeRaw`UPDATE "EmployeeRun"
+                SET "progressDueAt"=LEAST("progressDueAt",statement_timestamp()+interval '15 seconds')
+                WHERE id=${s.runId} AND status IN ('queued','running')
+                  AND EXISTS (SELECT 1 FROM "EmployeeWork" w WHERE w."runId"=${s.runId} AND
+                    ((w.kind='subagent' AND w.state IN ('queued','leased'))
+                     OR (w.kind='session' AND w.state='queued' AND w."artifactId" IS NOT NULL)))`;
+            }
             return false;
           }
           if (
@@ -2319,7 +2389,8 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         const result =
           s.artifactId &&
           s.kind === "session" &&
-          failure !== "SESSION_OUTPUT_MISSING"
+          failure !== "SESSION_OUTPUT_MISSING" &&
+          !isImageEditorFailure(failure)
             ? "SESSION_NEEDS_VERIFICATION"
             : failure;
         const modelFault = err instanceof EmployeeModelError;

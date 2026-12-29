@@ -280,6 +280,9 @@ export async function workProgress(
         review: review.length,
         question,
         step: closed ? null : current?.kind,
+        ...(!closed && current?.kind === "wait" && current.state === "queued"
+          ? { wakeAt: current.dueAt }
+          : {}),
         retryAt: status === "queued" ? nextRetry(queued, new Date()) : null,
         ...(failure ? { failure } : {}),
         ...(recentFailures.length ? { recentFailures } : {}),

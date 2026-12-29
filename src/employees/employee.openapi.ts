@@ -208,6 +208,7 @@ const workFields = {
 const work = object(
   {
     ...workFields,
+    wakeAt: date,
     imageReviewId: {
       ...id,
       description:

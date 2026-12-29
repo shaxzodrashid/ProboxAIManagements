@@ -519,6 +519,7 @@ describe("Telegram navigation and truthful action states", () => {
       "models",
       "status",
       "new",
+      "agent-list",
     ]);
     await h.bot.handle(h.message("/cancel", 2));
     expect(h.telegram.sendMessage.mock.calls.at(-1)?.[1]).toContain(

@@ -1,5 +1,23 @@
 # Backend changelog
 
+## 0.21.0 — Telegram conversations, project milestones and Session follow-ups
+
+- Send `/agent` in a [verified private Telegram chat](Docs/project-employee.md#telegram-conversations)
+  to enable a project agent. Exchange messages and files, answer questions
+  and review requests. Use `/agentoff` to disable that conversation.
+- Ask an agent to wait until a specific date and time within an assignment.
+  Work resumes after the deadline and all prerequisites. An optional
+  [Decisions provider](Docs/employee-decisions.md#when-the-manager-wakes)
+  can flag an early progress review when a subagent reports a finding.
+- Delegated Sessions now launch automatically within workspace permissions,
+  even with [Ask me](Docs/project-employee.md#approvals) selected. Private
+  uploads and unrestricted execution still require separate consent. Owners
+  can steer an active Session, continue a completed task, revise media or
+  restart an eligible failed Image Editor job with its original inputs.
+- Follow the [app2 rollout](Docs/release-0.21.0-rollout.md) to drain work,
+  back up PostgreSQL and apply the Telegram migration before switching the
+  API and workers together. Upgrade the frontend after verifying the API.
+
 ## 0.20.0 — Project agents, private delegation and progress reports
 
 - Select a single primary in [agent settings](Docs/project-employee.md).

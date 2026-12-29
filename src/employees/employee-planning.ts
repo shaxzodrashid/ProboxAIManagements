@@ -15,6 +15,7 @@ import {
   type SearchHit,
 } from "./employee-search";
 import { readTarget } from "./employee-documents";
+import { waitTarget } from "./employee-calendar";
 
 function sameRead(a: unknown, b: unknown) {
   const canonical = (target: unknown) => {
@@ -176,6 +177,9 @@ export function planningRows(
         ? { contextMessageIds: step.contextMessageIds }
         : {}),
       sourceRefs: refsJson(refs),
+      ...(p.kind === "wait"
+        ? { dueAt: new Date(waitTarget(p.target).until) }
+        : {}),
       target: p.target ? { ...p.target } : undefined,
       state: denied ? "denied" : "queued",
       result: denied ? "CAPABILITY_NOT_DELEGATED" : null,

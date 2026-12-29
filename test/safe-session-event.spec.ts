@@ -133,6 +133,51 @@ describe("bounded persisted session projection", () => {
   });
 
   it.each([
+    ["IMAGE_EDITOR_STARTUP_FAILED", "status_request_failed"],
+    ["IMAGE_EDITOR_STARTUP_FAILED", "runtime_failed"],
+    ["IMAGE_EDITOR_STARTUP_TIMED_OUT", "tools_error"],
+    ["IMAGE_EDITOR_TOOLS_UNAVAILABLE", "server_missing"],
+    ["IMAGE_EDITOR_TOOLS_UNAVAILABLE", "empty_tools"],
+  ])("discloses only the matching startup stage for %s (%s)", (code, stage) => {
+    const event = {
+      type: "runner.error",
+      payload: {
+        code,
+        stage,
+        message: "private",
+        stack: "private",
+        toolsError: "private",
+      },
+      rawLine: "private",
+    };
+    const projected = { projectionVersion: 1, code, stage };
+    expect(projectAppServerEvent(event).payload).toEqual(projected);
+    expect(archiveRunnerEvent(event).data).toEqual({ code, stage });
+    expect(
+      eventResponse({
+        id: "e",
+        type: event.type,
+        projectionVersion: 1,
+        rawPayload: event.payload,
+      } as never).data,
+    ).toEqual(projected);
+    for (const invalid of [
+      "private",
+      [stage],
+      { stage },
+      "toString",
+      code === "IMAGE_EDITOR_TOOLS_UNAVAILABLE" ? "tools_error" : "empty_tools",
+    ]) {
+      const bad = { ...event, payload: { ...event.payload, stage: invalid } };
+      expect(projectAppServerEvent(bad).payload).toEqual({
+        projectionVersion: 1,
+        code,
+      });
+      expect(archiveRunnerEvent(bad).data).toEqual({ code });
+    }
+  });
+
+  it.each([
     "IMAGE_EDITOR_STARTUP_FAILED",
     "CODEX_ASTRA_RUNTIME_UNAVAILABLE",
     "CODEX_GEMINI_MEDIA_UNAVAILABLE",
@@ -142,6 +187,7 @@ describe("bounded persisted session projection", () => {
         type: "runner.error",
         payload: {
           code,
+          stage: "private",
           message: "private process error",
         },
         rawLine: "private process data",

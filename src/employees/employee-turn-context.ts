@@ -3,6 +3,7 @@ import { type ProjectEmployee } from "@prisma/client";
 import { isUUID } from "class-validator";
 import { historyText } from "../sessions/session-history";
 import type { Tx } from "./employee-access";
+import { agentDeliveryOptions } from "./employee-channels";
 import { type InboxItem, excerpt } from "./employee-conversation";
 import {
   currentSessions,
@@ -266,7 +267,7 @@ export async function turnContext(
           '{"tool":"message.search","q":"terms","offset"?:number} finds relevant earlier conversations in your private inbox across topics. Use message.read for full text.',
           '{"tool":"message.read","messageId":"exact previous message ID","offset"?:number} reads the original authorized message, including replies marked requiresRead. Follow nextOffset for long quotes.',
           '{"tool":"goal.list","q"?:string,"offset"?:number} finds older assignments in this private inbox. Use goal.inspect to check a result or act on a previously unseen assignment.',
-          '{"tool":"goal.inspect","runId":"exact run id","offset"?:number} for live stages, checkpoints, owner decisions, receipts and retries. Use for progress questions.',
+          '{"tool":"goal.inspect","runId":"exact run id","offset"?:number} for live stages, checkpoints, owner decisions, receipts and retries. Use for progress questions. For Session steps check sessionStatus and issue. Use artifactId as sessionId with session.inspect when available to read the report or diagnose an interruption.',
           '{"tool":"schedule.list","offset"?:number} for current schedules.',
         ]),
     ...(s.dependencies.length
@@ -291,6 +292,9 @@ export async function turnContext(
       : []),
   ];
   return {
+    ...(child || s.kind === "chat"
+      ? {}
+      : { delivery: await agentDeliveryOptions(tx, e, s.run) }),
     event: {
       id: message.id,
       actor: message.role === "owner" ? e.ownerId : message.role,
@@ -636,6 +640,7 @@ export async function readTurnContext(
               w.needsOwner,
               w.issue,
               w.retryAt,
+              w.wakeAt,
               w.pendingInputs,
               w.decision,
               w.digest,

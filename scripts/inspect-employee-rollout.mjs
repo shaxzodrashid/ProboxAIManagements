@@ -10,6 +10,7 @@ const migrations = [
   "20261214000000_employee_action_review",
   "20261228020000_employee_priorities",
   "20261228030000_employee_progress",
+  "20261229000000_telegram_project_agents",
 ];
 const mode = process.argv[2] ?? "inspect";
 try {

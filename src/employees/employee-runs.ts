@@ -23,6 +23,7 @@ import {
   type SourceRef,
 } from "./employee-search";
 import { authorizedAssignment, sessionTarget } from "./employee-session-policy";
+import { sessionFollowUp } from "./employee-session-follow-up";
 import type { ModelCatalogService } from "../sessions/model-catalog.service";
 import { sessionRevision, type SessionChange } from "./employee-session-change";
 import { mergeEvidence } from "./employee-context-summary";
@@ -36,6 +37,7 @@ import {
 } from "./employee-task-check";
 import { attach, fileRef, type PreparedFile } from "./employee-attachments";
 import { notifyAgentOwner } from "./employee-notifications";
+import { queueAgentMessage, queueAgentReview } from "./employee-channels";
 
 export const stoppedRuns = [...resolvedRuns, "stopping", "needs_verification"];
 export const openWork = ["queued", "leased", "review", "blocked"];
@@ -58,6 +60,8 @@ export async function reactToMessage(
     data: { reaction },
   });
   if (acknowledged.count !== 1) throw new ConflictException("MESSAGE_CHANGED");
+  if (run.deliveryChannel === "telegram")
+    await queueAgentMessage(tx, e, run, run.messageId, "reaction");
 }
 
 export async function notice(
@@ -68,8 +72,9 @@ export async function notice(
   text: string,
   role = "employee",
   resultWorkId?: string,
+  channel = r.deliveryChannel,
 ) {
-  return tx.employeeMessage.upsert({
+  const receipt = await tx.employeeMessage.upsert({
     where: { requestKey: r.id + ":" + key },
     update: {},
     create: {
@@ -82,6 +87,24 @@ export async function notice(
       authorName: role === "decision" ? "Owner" : e.name,
     },
   });
+  // Questions use the actionable review receipt created by refreshRun.
+  if (
+    channel === "telegram" &&
+    role === "employee" &&
+    !key.startsWith("question:")
+  )
+    await queueAgentMessage(
+      tx,
+      e,
+      r,
+      receipt.id,
+      key.startsWith("file:")
+        ? "message"
+        : key.startsWith("progress:")
+          ? "progress"
+          : "result",
+    );
+  return receipt;
 }
 export async function cancelPending(tx: Tx, id: string) {
   const children = await tx.employeeWork.findMany({
@@ -192,6 +215,7 @@ export async function refreshRun(tx: Tx, e: ProjectEmployee, r: EmployeeRun) {
     const notified = new Set<string>();
     for (const step of steps) {
       if (step.state === "review") {
+        await queueAgentReview(tx, e, r, "work", step.id, step.fence);
         if (step.imageReviewId) {
           if (notified.has(step.imageReviewId)) continue;
           notified.add(step.imageReviewId);
@@ -225,7 +249,11 @@ export async function admit(
   e: ProjectEmployee,
   dto: EmployeeMessageDto,
   options:
-    | { catalog: ModelCatalogService; files: PreparedFile[] }
+    | {
+        catalog: ModelCatalogService;
+        files: PreparedFile[];
+        telegram?: boolean;
+      }
     | {
         occurrenceKey: string;
         checked?: { filter: TaskFilter; report: TaskReport };
@@ -238,6 +266,19 @@ export async function admit(
   const occurrenceKey = scheduled ? options.occurrenceKey : undefined;
   const checked = scheduled ? options.checked : undefined;
   const supplied = dto.text?.trim();
+  if (
+    (dto.followUpSessionId || dto.expectedFollowUpMode) &&
+    (!dto.followUpSessionId ||
+      !dto.expectedFollowUpMode ||
+      scheduled ||
+      !supplied ||
+      files.length ||
+      dto.replyToId ||
+      !dto.reviseRunId ||
+      !dto.expectedRevision ||
+      dto.impactKeys?.length !== 1)
+  )
+    throw new BadRequestException("Select one Session and include a message");
   if (!supplied && !files.length)
     throw new BadRequestException("Include a message or file");
   const text =
@@ -255,6 +296,7 @@ export async function admit(
       : {}),
     replyToId: dto.replyToId?.toLowerCase(),
     reviseRunId: dto.reviseRunId?.toLowerCase(),
+    followUpSessionId: dto.followUpSessionId?.toLowerCase(),
   };
   const timezone = dto.timezone ?? "UTC";
   validTimezone(timezone);
@@ -262,7 +304,10 @@ export async function admit(
   if (files.length && mode === "status")
     throw new BadRequestException("Status does not take attachments");
   const requestKey =
-    e.id + ":" + (occurrenceKey ?? dto.requestId.toLowerCase());
+    e.id +
+    ":" +
+    (!scheduled && options.telegram ? "telegram:" : "") +
+    (occurrenceKey ?? dto.requestId.toLowerCase());
   const inputHash = fingerprint([
     text,
     timezone,
@@ -270,6 +315,9 @@ export async function admit(
     dto.reviseRunId ?? null,
     dto.expectedRevision ?? null,
     dto.impactKeys?.slice().sort() ?? null,
+    ...(dto.followUpSessionId
+      ? [{ session: dto.followUpSessionId, mode: dto.expectedFollowUpMode }]
+      : []),
     ...(files.length
       ? [
           files.map((f) => [
@@ -398,6 +446,7 @@ export async function admit(
   const run = await tx.employeeRun.create({
     data: {
       messageId: message.id,
+      deliveryChannel: !scheduled && options.telegram ? "telegram" : "app",
       modelLed: true,
       lane: mode === "work" ? "work" : "chat",
       topicId,
@@ -417,6 +466,8 @@ export async function admit(
   if (prior) {
     await queueBrief(tx, e, run, text, prior, dto.impactKeys, quotedRefs, {
       catalog,
+      followUpSessionId: dto.followUpSessionId,
+      expectedFollowUpMode: dto.expectedFollowUpMode,
     });
   } else {
     if (checked) {
@@ -490,6 +541,8 @@ export async function queueBrief(
     sessionChange?: SessionChange;
     deliverables?: Output[];
     automatic?: boolean;
+    followUpSessionId?: string;
+    expectedFollowUpMode?: EmployeeMessageDto["expectedFollowUpMode"];
   },
 ) {
   const {
@@ -497,10 +550,36 @@ export async function queueBrief(
     sessionChange,
     deliverables = [],
     automatic = false,
+    followUpSessionId,
   } = options;
+  // Resolve the exact current assignment while its original run is still
+  // active. An old Session link must never redirect to a newer assignment.
+  const sessionKey = impactKeys?.length === 1 ? impactKeys[0] : undefined;
+  const selectedSession = sessionKey
+    ? prior?.work.find((w) => w.kind === "session" && w.key === sessionKey)
+    : undefined;
+  const followUp = selectedSession?.artifactId
+    ? await sessionFollowUp(tx, e, selectedSession, selectedSession.artifactId)
+    : null;
+  if (
+    (followUpSessionId &&
+      (followUpSessionId !== selectedSession?.artifactId ||
+        !followUp ||
+        options.expectedFollowUpMode !== followUp)) ||
+    (automatic && selectedSession?.artifactId && !followUp)
+  )
+    throw new ConflictException("SESSION_FOLLOW_UP_UNAVAILABLE");
+  const freshSession = followUp === "restart" || followUp === "continue";
   const revision =
     prior && catalog
-      ? sessionRevision(catalog, text, sessionChange, prior.work, impactKeys)
+      ? sessionRevision(
+          catalog,
+          text,
+          sessionChange,
+          prior.work,
+          impactKeys,
+          freshSession,
+        )
       : undefined;
   if (revision && !impactKeys) impactKeys = [revision.key];
   // Re-plan the whole assignment when its scope changes before any effect.
@@ -570,11 +649,41 @@ export async function queueBrief(
         [...impacted].some((k) => !steps.some((s) => s.key === k)))
     )
       throw new BadRequestException("Unknown affected workstream");
-    for (let pass = 0; pass < steps.length; pass++)
-      for (const s of steps)
-        if (s.dependencies.some((k) => impacted.has(k))) impacted.add(s.key);
+    // Guidance to a single Session must not replay a dependent effect.
+    if (!followUp)
+      for (let pass = 0; pass < steps.length; pass++)
+        for (const s of steps)
+          if (s.dependencies.some((k) => impacted.has(k))) impacted.add(s.key);
     for (const s of steps) {
       const change = revision?.key === s.key ? revision : undefined;
+      if (freshSession && selectedSession?.id === s.id) {
+        const refs = sourceRefs(s.sourceRefs);
+        mergeEvidence(refs, quotedRefs);
+        // Keep the previous Session immutable. A new work ID owns its own
+        // launch, approval, lease, export name and receipt.
+        const instruction =
+          followUp === "continue"
+            ? "The prior Session on this task finished. Inspect the current project state and perform only the follow-up.\nPrevious assignment:\n" +
+              s.instruction
+            : s.instruction;
+        await tx.employeeWork.create({
+          data: {
+            runId: run.id,
+            key: s.key,
+            kind: "session",
+            title: s.title,
+            instruction:
+              instruction +
+              (change?.settingsOnly ? "" : "\n\nOwner follow-up:\n" + text),
+            dependencies: s.dependencies,
+            target: { ...sessionTarget(s.target), ...change?.selection },
+            sourceRefs: refsJson(refs),
+            contextMessageIds: s.contextMessageIds,
+            replacesWorkId: s.replacesWorkId,
+          },
+        });
+        continue;
+      }
       if (
         impacted.has(s.key) &&
         s.kind === "document" &&
@@ -672,15 +781,13 @@ export async function queueBrief(
             })
           : null;
       if (
-        automatic &&
+        (automatic || followUpSessionId) &&
         s.kind === "session" &&
         s.artifactId &&
         impactKeys?.includes(s.key) &&
         !live
       )
-        throw new ConflictException(
-          "The selected session is no longer accepting guidance",
-        );
+        throw new ConflictException("SESSION_FOLLOW_UP_UNAVAILABLE");
       if (!impacted.has(s.key) || live) {
         if (live) {
           const open = await tx.$queryRaw<
@@ -784,6 +891,7 @@ export async function queueBrief(
                 }
               : {}),
             state: applied ? "blocked" : "queued",
+            ...(s.kind === "wait" ? { dueAt: s.dueAt } : {}),
             sourceRefs: applied
               ? (s.sourceRefs ?? Prisma.DbNull)
               : refsJson(change ? refs : quotedRefs),
@@ -821,8 +929,22 @@ export async function queueBrief(
         kind: "plan",
         title: "Verify revised work",
         instruction: "Check the revised result against the latest request.",
-        dependencies: steps.map((s) => s.key),
-        sourceRefs: refsJson(quotedRefs),
+        // Verify the requested delivery independently. Unrelated blocked
+        // branches still contribute to the overall status in refreshRun.
+        dependencies:
+          followUp && selectedSession
+            ? [selectedSession.key]
+            : steps.map((s) => s.key),
+        // The steer itself advances the transcript. Preserve the assignment
+        // status evidence and verify the new receipt via the dependency.
+        sourceRefs: refsJson(
+          quotedRefs.filter(
+            (r) =>
+              followUp !== "steer" ||
+              r.type !== "session_history" ||
+              r.id !== selectedSession?.artifactId,
+          ),
+        ),
       },
     });
   await refreshRun(tx, e, run);

@@ -1,6 +1,8 @@
 import type { INestApplication } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
+import { decisionAnswers } from "../src/employees/employee-decisions";
+import { decisionModels } from "../src/employees/employee-model-catalog";
 import type { EmployeeWorker } from "../src/employees/employee-worker";
 import type { PrismaService } from "../src/prisma/prisma.service";
 const request = require("supertest");
@@ -135,6 +137,9 @@ const tandemBriefs = [
 type Receipt = {
   stage: string;
   step: string;
+  endpoint?: "decisions" | "responses";
+  choice?: string;
+  confidence?: number;
   model?: string;
   status?: number;
   error?: string;
@@ -156,52 +161,64 @@ export async function verifyPrimary(
   plannerModel: string,
 ) {
   if (
-    !["harbor", "tandem", "progress", "inflight"].includes(
+    !["harbor", "tandem", "progress", "wake", "inflight", "milestone"].includes(
       process.env.EMPLOYEE_LIVE_SCENARIO ?? "harbor",
     )
   )
     throw new Error("Unknown live scenario");
-  const progress = process.env.EMPLOYEE_LIVE_SCENARIO === "progress";
+  const wake = process.env.EMPLOYEE_LIVE_SCENARIO === "wake";
+  const milestone = process.env.EMPLOYEE_LIVE_SCENARIO === "milestone";
+  const progress = wake || process.env.EMPLOYEE_LIVE_SCENARIO === "progress";
   const inflight = process.env.EMPLOYEE_LIVE_SCENARIO === "inflight";
   const checkIn =
     "The steering call's been moved up. Where are we on Tandem? I need to know what I can already stand behind, what's still being checked and whether you need anything from me.";
   let onRequest: (() => void) | undefined;
   const tandem = inflight || process.env.EMPLOYEE_LIVE_SCENARIO === "tandem";
-  const [policy, evidence, briefs, title] = progress
-    ? ([
-        "Summit board requirements. At least 460 seated delegates, verified wheelchair access and a signed revised offer are mandatory. Unsigned prices are indicative. No authority to book or request a hold.",
-        [] as [string, string][],
-        [] as string[],
-        "Summit venue requirements",
-      ] as const)
-    : tandem
+  const [policy, evidence, briefs, title] = milestone
+    ? (["", [] as [string, string][], [] as string[], ""] as const)
+    : progress
       ? ([
-          tandemPolicy,
-          tandemEvidence,
-          inflight ? tandemBriefs.slice(0, 1) : tandemBriefs,
-          "Tandem launch charter",
+          "Summit board requirements. At least 460 seated delegates, verified wheelchair access and a signed revised offer are mandatory. Unsigned prices are indicative. No authority to book or request a hold.",
+          [] as [string, string][],
+          [] as string[],
+          "Summit venue requirements",
         ] as const)
-      : ([
-          harborPolicy,
-          harborEvidence,
-          harborBriefs,
-          "Harbor opening rules",
-        ] as const);
+      : tandem
+        ? ([
+            tandemPolicy,
+            tandemEvidence,
+            inflight ? tandemBriefs.slice(0, 1) : tandemBriefs,
+            "Tandem launch charter",
+          ] as const)
+        : ([
+            harborPolicy,
+            harborEvidence,
+            harborBriefs,
+            "Harbor opening rules",
+          ] as const);
   const root = "/projects/" + projectId + "/employee";
   const api = request(app.getHttpServer());
   const model = plannerModel.slice("openai:".length);
-  const route = { providerId: "openai", id: model };
-  await db.managedModel.upsert({
-    where: { providerId_id: route },
-    create: {
-      ...route,
-      displayName: model,
-      defaultReasoningEffort: "medium",
-      supportedReasoningEfforts: ["medium"],
-      maxOutputTokens: 8192,
-    },
-    update: { isActive: true, isAvailable: true },
-  });
+  const models = new Set([model]);
+  if (wake) models.add(decisionModels.openai);
+  for (const id of models) {
+    const route = { providerId: "openai", id };
+    await db.managedModel.upsert({
+      where: { providerId_id: route },
+      create: {
+        ...route,
+        displayName: id,
+        defaultReasoningEffort: "medium",
+        supportedReasoningEfforts: ["medium"],
+        maxOutputTokens: 8192,
+      },
+      update: {
+        isActive: true,
+        isAvailable: true,
+        ...(wake && { sunsetAt: null, maxOutputTokens: 8192 }),
+      },
+    });
+  }
   const project = await db.project.findUniqueOrThrow({
     where: { id: projectId },
   });
@@ -228,45 +245,110 @@ export async function verifyPrimary(
   const requests: Receipt[] = [];
   const turns: Record<string, unknown>[] = [];
   let stage = "";
+  const wakeStages = {
+    "Routine work": ["decisions"],
+    "Unchanged work": [],
+    "Capacity loss": ["decisions", "responses"],
+  } as const;
   const transport = global.fetch;
   // Observe real responses. Never log headers, raw reasoning, or provider
   // errors with arbitrary text. The guard only applies to this paid exercise.
   const guard = jest
     .spyOn(global, "fetch")
     .mockImplementation(async (url, init) => {
+      if (milestone && requests.length >= 12)
+        throw new Error("Milestone provider request ceiling exceeded");
+      const scoring =
+        wake && String(url) === "https://api.openai.com/v1/decisions";
       if (
-        String(url) !== "https://api.openai.com/v1/responses" ||
+        (!scoring && String(url) !== "https://api.openai.com/v1/responses") ||
         init?.method !== "POST" ||
         init.redirect !== "error" ||
         typeof init.body !== "string"
       )
         throw new Error("Unexpected live test transport");
       const body = JSON.parse(init.body);
-      if (body.model !== model || body.store !== false)
+      const endpoint = scoring ? "decisions" : "responses";
+      if (wake) {
+        const previous = requests.filter((r) => r.stage === stage).length;
+        const expected =
+          stage === "Owner check-in"
+            ? "responses"
+            : wakeStages[stage as keyof typeof wakeStages]?.[previous];
+        if (endpoint !== expected)
+          throw new Error("Unexpected request during wake scenario");
+      }
+      if (
+        scoring
+          ? body.model !== decisionModels.openai ||
+            (body.store !== undefined && body.store !== false) ||
+            body.questions?.length !== 1 ||
+            body.questions[0].name !== "wake" ||
+            body.questions[0].type !== "choice" ||
+            body.input?.[1]?.content?.length !== 1 ||
+            body.input[1].content[0]?.type !== "input_json"
+          : body.model !== model || body.store !== false
+      )
         throw new Error("Unexpected model or persistence");
-      const ctx = JSON.parse(body.input.slice(body.input.indexOf("{")));
+      const ctx = scoring
+        ? { step: "wake" }
+        : JSON.parse(body.input.slice(body.input.indexOf("{")));
       const receipt: Receipt = {
         stage: inflight && ctx.message === checkIn ? "Working check-in" : stage,
         step: ctx.step,
+        ...((wake || milestone) && { endpoint }),
         recalled: ctx.memories?.map((m: { title: string }) => m.title),
       };
       requests.push(receipt);
       onRequest?.();
       const start = Date.now();
-      const response = await transport(url, init);
+      const response = await transport(url, init).catch(() => {
+        receipt.ms = Date.now() - start;
+        receipt.error = init.signal?.aborted ? "aborted" : "network";
+        console.info("OpenAI response", JSON.stringify(receipt));
+        throw new Error("Live test transport failed");
+      });
       const reply = await response
         .clone()
         .json()
         .catch(() => null);
       receipt.status = response.status;
       receipt.ms = Date.now() - start;
-      receipt.model = reply?.model;
+      receipt.model =
+        typeof reply?.model === "string" &&
+        /^[a-z0-9._-]{1,100}$/i.test(reply.model)
+          ? reply.model
+          : body.model;
       receipt.requestId = response.headers.get("x-request-id")?.slice(-12);
-      receipt.inputTokens = reply?.usage?.input_tokens;
-      receipt.outputTokens = reply?.usage?.output_tokens;
-      if (/^[a-z0-9_-]+$/i.test(reply?.error?.code ?? ""))
+      if (Number.isSafeInteger(reply?.usage?.input_tokens))
+        receipt.inputTokens = reply.usage.input_tokens;
+      if (Number.isSafeInteger(reply?.usage?.output_tokens))
+        receipt.outputTokens = reply.usage.output_tokens;
+      if (
+        typeof reply?.error?.code === "string" &&
+        /^[a-z0-9_-]{1,64}$/i.test(reply.error.code)
+      )
         receipt.error = reply.error.code;
-      if (response.ok) {
+      if (response.ok && scoring) {
+        try {
+          const [answer] = decisionAnswers(
+            "openai",
+            {
+              instructions: body.input[0].content,
+              data: body.input[1].content[0].data,
+              parts: [],
+              questions: body.questions,
+            },
+            reply,
+          );
+          if (answer?.type === "choice") {
+            receipt.choice = answer.choice;
+            receipt.confidence = answer.confidence;
+          }
+        } catch {
+          receipt.error = "invalid_decision";
+        }
+      } else if (response.ok) {
         try {
           const answer = JSON.parse(
             reply.output
@@ -306,11 +388,164 @@ export async function verifyPrimary(
         mandate:
           "Help the project owner make operational decisions. Be concise and explain material assumptions. Never publish, place an order, or commit to a third party without explicit authorization.",
         priorities: ["quality", "speed"],
-        capabilities: ["analysis", "search", "task"],
+        capabilities: milestone ? ["analysis"] : ["analysis", "search", "task"],
         paused: false,
-        decisionProvider: "off",
+        ...(wake
+          ? { decisionProvider: "openai", decisionFallback: false }
+          : { decisionProvider: "off" }),
       })
       .expect(200);
+    if (milestone) {
+      // Exercise a real clock alarm. Backdating only the database deadline
+      // would contradict the owner's timestamp in the model's context.
+      const until = new Date(
+        Math.floor(Date.now() / 1000) * 1000 + 90000,
+      ).toISOString();
+      const owner = [
+        "Our investment committee reviews the Northstar pilot in 90 seconds. Start the due diligence now. Give two independent read-only subagents parallel checks, one for the economics and one for operations. Use only the signed terms below.",
+        "We need both at least $90,000 in guaranteed first-quarter net cash and signed uninterrupted local support from 08:00 to 18:00. Signed guaranteed receipts are $135,000. Subtract setup of $28,000, service costs of $11,000 and a mandatory customer credit of $4,000. The only signed support roster covers 08:00–17:00. Sales expects an extension but has no signature.",
+        "Keep the findings private and pause this same assignment until the committee release milestone at " +
+          until +
+          " UTC. No interim messages, separate reminders or recurring jobs.",
+        "When that milestone clears, verify both findings and send me one short executive decision in this chat, starting with GO or NO-GO. Give the net cash in US dollars, the signed coverage and any gap in hours, and what would have to change. Do not contact anyone, place orders or change project records.",
+      ].join(" ");
+      stage = "Early checks";
+      const { messageId, runId } = (
+        await api
+          .post(root + "/messages")
+          .send({
+            requestId: randomUUID(),
+            text: owner,
+            mode: "work",
+            timezone: "UTC",
+            language: "en",
+          })
+          .expect(201)
+      ).body;
+      console.info("Owner", stage, owner);
+      const checkpoint = async () => {
+        const start = Date.now();
+        for (let round = 0; ; round++) {
+          if (round >= 16) throw new Error("Milestone work did not settle");
+          const worked = await Promise.all([
+            worker.one(),
+            worker.one(),
+            worker.one(),
+          ]);
+          expect(guard.mock.calls.length).toBe(requests.length);
+          if (!worked.some(Boolean)) break;
+        }
+        const run = await db.employeeRun.findUniqueOrThrow({
+          where: { id: runId },
+          include: { work: { orderBy: { createdAt: "asc" } } },
+        });
+        const inbox = (await api.get(root).expect(200)).body;
+        const posted = (inbox.messages as Reply[]).filter(
+          (m) => m.role === "employee" && m.replyToId === messageId,
+        );
+        const turn = {
+          stage,
+          owner,
+          until,
+          ms: Date.now() - start,
+          status: run.status,
+          calls: requests.filter((r) => r.stage === stage).length,
+          outputs: posted.map((m) => m.text),
+          work: run.work.map((w) => ({
+            key: w.key,
+            kind: w.kind,
+            state: w.state,
+            dependencies: w.dependencies,
+            ...(w.kind === "wait" && { dueAt: w.dueAt }),
+            ...(w.kind === "subagent" && { findings: w.result }),
+          })),
+        };
+        turns.push(turn);
+        console.info("Inbox", JSON.stringify(turn));
+        expect(
+          run.work.every((w) => w.state !== "leased" && !w.leaseUntil),
+        ).toBe(true);
+        expect(
+          run.work.every((w) =>
+            ["plan", "subagent", "analysis", "wait"].includes(w.kind),
+          ),
+        ).toBe(true);
+        expect(
+          await db.task.count({ where: { employeeAuthorId: current.id } }),
+        ).toBe(0);
+        return { run, posted };
+      };
+      const resting = await checkpoint();
+      expect(resting.run.status).toBe("queued");
+      expect(resting.posted).toEqual([]);
+      const waits = resting.run.work.filter((w) => w.kind === "wait");
+      expect(waits).toHaveLength(1);
+      const barrier = waits[0]!;
+      expect(barrier).toMatchObject({
+        state: "queued",
+        dueAt: new Date(until),
+        target: { until },
+        fence: 0,
+        attempts: 0,
+        model: null,
+      });
+      const children = resting.run.work.filter(
+        (w) => w.kind === "subagent" && w.state === "done" && w.result?.trim(),
+      );
+      expect(children).toHaveLength(2);
+      expect(
+        children.every(
+          (w) => !w.dependencies.length && w.model === plannerModel,
+        ),
+      ).toBe(true);
+      expect(
+        resting.run.work.some(
+          (w) =>
+            w.kind === "plan" &&
+            w.state === "queued" &&
+            w.dependencies.includes(barrier.key),
+        ),
+      ).toBe(true);
+      expect(await worker.one()).toBe(false);
+      const count = requests.length;
+      stage = "Committee release";
+      await new Promise((resolve) =>
+        setTimeout(resolve, +barrier.dueAt - Date.now() + 100),
+      );
+      expect(requests).toHaveLength(count);
+      const released = await checkpoint();
+      expect(requests.length).toBeGreaterThan(count);
+      expect(requests.length).toBeLessThanOrEqual(12);
+      expect(released.run.status).toBe("completed");
+      expect(released.run.work.find((w) => w.id === barrier.id)).toMatchObject({
+        state: "done",
+        fence: 1,
+        attempts: 0,
+        model: null,
+      });
+      expect(released.posted).toHaveLength(1);
+      const [verdict] = released.posted;
+      const delivery = released.run.work.find(
+        (w) =>
+          w.target &&
+          typeof w.target === "object" &&
+          !Array.isArray(w.target) &&
+          w.target.delivery === verdict!.id,
+      );
+      expect(delivery?.target).toMatchObject({
+        verifiedKeys: expect.arrayContaining([
+          barrier.key,
+          ...children.map((w) => w.key),
+        ]),
+      });
+      const text = verdict!.text.replace(/[*_#]/g, "").trim();
+      expect(text).toMatch(/^no[\s‐‑–—-]*go\b/i);
+      expect(text).toMatch(/\b92(?:[ ,]?000|k)\b/i);
+      expect(text).toMatch(/\b(?:one|1)[\s‐‑–—-]*(?:hour|hr|h)\b|\b60\s*min/i);
+      expect(text).toMatch(/support|staff|roster|coverage/i);
+      expect(text).toMatch(/sign(?:ed|ature)|executed/i);
+      return;
+    }
     await api
       .put(root + "/memories/" + randomUUID())
       .send({
@@ -429,7 +664,7 @@ export async function verifyPrimary(
           state: w.state,
           findings: w.result,
         }));
-      const review = async (name: string, elapsed: number) => {
+      const review = async (name: keyof typeof wakeStages, elapsed: number) => {
         stage = name;
         const start = Date.now();
         const prior = await posts(messageId);
@@ -457,11 +692,32 @@ export async function verifyPrimary(
         console.info("Inbox", JSON.stringify(turn));
         expect(sent).toBe(outputs.length === 1);
         expect(active.status).toBe("running");
-        expect(turn.calls).toBe(1);
+        if (wake) {
+          // Guard failures may be handled as transient transport failures by
+          // the worker. Count rejected attempts as well as observed requests.
+          expect(guard.mock.calls.length).toBe(requests.length);
+          const observed = requests.filter((r) => r.stage === stage);
+          expect(observed.map((r) => r.endpoint)).toEqual(wakeStages[name]);
+          expect(observed.every((r) => r.status === 200)).toBe(true);
+          if (name !== "Unchanged work")
+            expect(observed[0]?.choice).toBe(
+              name === "Routine work" ? "sleep" : "wake",
+            );
+          if (name === "Capacity loss")
+            expect(observed[1]?.action).toBe("progress");
+        } else expect(turn.calls).toBe(1);
         return outputs;
       };
       await setElapsed(125);
       const quiet = await review("Routine work", 125);
+      if (wake) {
+        expect(quiet).toEqual([]);
+        await db.employeeRun.update({
+          where: { id: runId },
+          data: { progressDueAt: new Date(0) },
+        });
+        expect(await review("Unchanged work", 125)).toEqual([]);
+      }
       await setElapsed(190);
       await complete(
         "seating",
@@ -498,6 +754,17 @@ export async function verifyPrimary(
       console.info("Inbox", JSON.stringify(turn));
       expect(run.status).toBe("completed");
       expect(run.lane).toBe("chat");
+      if (wake) {
+        expect(guard.mock.calls.length).toBe(requests.length);
+        expect(
+          requests.some(
+            (r) =>
+              r.stage === stage &&
+              r.endpoint === "responses" &&
+              r.action === "goal.inspect",
+          ),
+        ).toBe(true);
+      }
       expect(quiet).toEqual([]);
       expect(risk).toHaveLength(1);
       expect(risk[0]).toMatch(/390|grand hall/i);

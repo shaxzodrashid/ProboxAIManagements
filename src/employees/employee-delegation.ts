@@ -10,6 +10,7 @@ import {
 import type { Tx } from "./employee-access";
 import { createEmployeeTask, reviewTask } from "./employee-effects";
 import {
+  assignedSessionTask,
   canDelegateSession,
   sessionTarget,
   employeeInputs,
@@ -105,6 +106,7 @@ export async function approveAssignment(
   grants: Set<string>,
   catalog: ModelCatalogService,
   includeImageExport = false,
+  privateContext = false,
 ) {
   if (includeImageExport && (!e.autoReview || !isNewImage(step)))
     throw new ConflictException("SESSION_ASSIGNMENT_CHANGED");
@@ -126,14 +128,7 @@ export async function approveAssignment(
     throw new ForbiddenException();
   for (const id of target.inputRevisionIds) await availableRevision(tx, p, id);
   if (!task) {
-    const assigned = await tx.task.findFirst({
-      where: {
-        id: target.taskId,
-        managerId: e.ownerId,
-        boardEntry: { status: { board: { projectId: p } } },
-      },
-      select: { id: true },
-    });
+    const assigned = await assignedSessionTask(tx, e, target.taskId);
     if (
       !assigned ||
       (target.jobId && (await entry(tx, p, target.jobId)).kind !== "job")
@@ -141,11 +136,23 @@ export async function approveAssignment(
       throw new ConflictException("SESSION_ASSIGNMENT_CHANGED");
     return {};
   }
+  // The planner may have read private evidence even without selecting a
+  // file for the runner. Its title and prompt must not become a shared card.
+  const title = privateContext
+    ? "AI Session " + step.id.slice(0, 8)
+    : step.title;
+  const body = privateContext ? "Delegated project work" : step.instruction;
+  const card = privateContext ? await reviewTask(tx, e, title, body) : task;
   const taskId = await createEmployeeTask(
     tx,
     e,
-    { ...step, reviewerId: step.reviewerId ?? e.ownerId, digest: task.digest },
-    step.instruction,
+    {
+      ...step,
+      title,
+      reviewerId: step.reviewerId ?? e.ownerId,
+      digest: card.digest,
+    },
+    body,
   );
   const resolved = { ...target, taskId };
   if (target.jobId) {

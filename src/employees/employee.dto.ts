@@ -151,7 +151,7 @@ export class EmployeeSettingsDto {
   @ApiPropertyOptional({
     type: Boolean,
     description:
-      "Allow delegated Tasks and AI Sessions to run and save checked outputs without per-action review",
+      "Allow delegated Tasks and verified Session outputs without per-action review. Ordinary delegated Sessions start automatically.",
   })
   autonomous?: boolean;
   @ValidateIf((_o, v) => v !== undefined)
@@ -159,7 +159,7 @@ export class EmployeeSettingsDto {
   @ApiPropertyOptional({
     type: Boolean,
     description:
-      "Independently review each delegated task, Session and checkpoint. Mutually exclusive with autonomous.",
+      "Review delegated tasks and Session outputs automatically. Mutually exclusive with autonomous.",
   })
   autoReview?: boolean;
   @IsBoolean() @ApiProperty({ type: Boolean }) paused!: boolean;
@@ -219,6 +219,18 @@ export class EmployeeMessageDto {
   @IsUUID("4")
   @ApiPropertyOptional({ format: "uuid" })
   reviseRunId?: string;
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsUUID("4")
+  @ApiPropertyOptional({
+    format: "uuid",
+    description:
+      "Send a text follow-up to the exact agent Session in the selected run revision and single affected step.",
+  })
+  followUpSessionId?: string;
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsIn(["steer", "revise", "restart", "continue"])
+  @ApiPropertyOptional({ enum: ["steer", "revise", "restart", "continue"] })
+  expectedFollowUpMode?: "steer" | "revise" | "restart" | "continue";
   @ValidateIf((_o, v) => v !== undefined)
   @IsInt()
   @Min(1)

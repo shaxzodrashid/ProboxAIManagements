@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.21.0",
+      "gitRef": "refs/tags/v0.21.0",
+      "channel": "production",
+      "deployment": "deployment-unverified"
+    },
+    {
       "version": "0.20.0",
       "gitRef": "refs/tags/v0.20.0",
       "channel": "production",
@@ -440,6 +446,41 @@
   ],
   "features": [
     {
+      "id": "project-agent-telegram",
+      "title": "Opt-in private Telegram conversations with project agents, files, questions and approvals",
+      "since": "0.21.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "project-agent-milestones",
+      "title": "One-time waits that resume an assignment after a deadline and its prerequisites",
+      "since": "0.21.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "project-agent-progress-decisions",
+      "title": "Optional Decisions filtering for progress reviews after subagent findings",
+      "since": "0.21.0",
+      "state": "supported",
+      "contract": "Docs/employee-decisions.md"
+    },
+    {
+      "id": "project-agent-session-launch",
+      "title": "Automatic launch of delegated Sessions within workspace permissions",
+      "since": "0.21.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "project-agent-session-follow-up",
+      "title": "Session follow-ups and recovery from eligible Image Editor failures",
+      "since": "0.21.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
       "id": "project-agent-primary",
       "title": "One primary model with private delegation, relevant memory and two work priorities",
       "since": "0.20.0",
@@ -658,7 +699,7 @@
     },
     {
       "id": "employee-session-selection",
-      "title": "Per-task Session model, thinking effort and permission choices with owner review",
+      "title": "Per-task Session model, thinking effort and permission choices",
       "since": "0.8.0",
       "state": "supported",
       "contract": "Docs/project-employee.md"

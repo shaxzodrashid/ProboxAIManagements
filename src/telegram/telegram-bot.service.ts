@@ -1,4 +1,5 @@
 import { telegramTurnRequestId } from "./telegram-turn-request";
+import { TelegramAgentBot } from "./telegram-agent-bot.service";
 import {
   BadRequestException,
   HttpException,
@@ -8,7 +9,7 @@ import {
 } from "@nestjs/common";
 import { Prisma, type TelegramConversation } from "@prisma/client";
 import { InlineKeyboard } from "grammy";
-import { Update } from "grammy/types";
+import { Message, Update } from "grammy/types";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { PrismaService } from "../prisma/prisma.service";
@@ -42,6 +43,7 @@ interface TelegramAlbum {
   parts: {
     updateId: number;
     messageId: number;
+    incoming: Message;
     caption: string;
     file: TelegramAttachment;
   }[];
@@ -63,6 +65,7 @@ export class TelegramBotService {
     private readonly catalog: ModelCatalogService,
     private readonly telegram: TelegramService,
     private readonly identities: TelegramIdentityService,
+    private readonly agents?: TelegramAgentBot,
   ) {
     this.widgetQueries = new TelegramWidgetQueries(
       prisma,
@@ -157,10 +160,13 @@ export class TelegramBotService {
         return true;
       throw error;
     }
+    const incoming = "message" in update ? update.message : undefined;
     const submit = (
       text: string,
       updateId: number,
       files: TelegramAttachment[] = [],
+      source = incoming,
+      messageIds = source ? [source.message_id] : [],
     ) => {
       const previous = this.queues.get(actor.id) ?? Promise.resolve();
       const next = previous
@@ -168,7 +174,12 @@ export class TelegramBotService {
           try {
             // Refresh roles after waiting for an earlier update.
             const fresh = await this.identities.actor(chatId, BigInt(from.id));
-            if (!fresh) return;
+            if (
+              !fresh ||
+              fresh.id !== actor.id ||
+              fresh.workspaceId !== actor.workspaceId
+            )
+              return;
             await this.dispatch(
               fresh,
               chatId,
@@ -178,6 +189,8 @@ export class TelegramBotService {
               callback?.data,
               callback ? message.message_id : undefined,
               files,
+              source,
+              messageIds,
             );
           } catch (error) {
             this.logger.warn(`Telegram action failed for user ${actor.id}`);
@@ -211,7 +224,6 @@ export class TelegramBotService {
         if (this.queues.get(actor.id) === next) this.queues.delete(actor.id);
       });
     };
-    const incoming = "message" in update ? update.message : undefined;
     const attachment = incoming && telegramAttachment(incoming);
     const albumId = incoming?.media_group_id;
     const albumKey = `${actor.id}:${chatId}`;
@@ -220,6 +232,7 @@ export class TelegramBotService {
       currentAlbum.flush();
     if (incoming && attachment && albumId) {
       const part = {
+        incoming,
         updateId: update.update_id,
         messageId: incoming.message_id,
         caption: incoming.caption ?? "",
@@ -243,6 +256,8 @@ export class TelegramBotService {
               .join("\n\n"),
             parts[0]!.updateId,
             parts.map(({ file }) => file),
+            parts[0]!.incoming,
+            parts.map(({ messageId }) => messageId),
           );
         };
         this.albums.set(albumKey, {
@@ -272,6 +287,8 @@ export class TelegramBotService {
     callback?: string,
     callbackMessageId?: number,
     attachments: TelegramAttachment[] = [],
+    incoming?: Message,
+    messageIds: number[] = [],
   ) {
     const state = await this.prisma.telegramConversation.upsert({
       where: { userId: actor.id },
@@ -282,6 +299,23 @@ export class TelegramBotService {
     const firstWord = text.split(/\s/)[0]?.split("@")[0];
     const command =
       !attachments.length || firstWord === "/plan" ? firstWord : undefined;
+    if (
+      await this.agents?.handle({
+        actor,
+        chatId,
+        telegramUserId,
+        state,
+        updateId,
+        callback,
+        callbackMessageId,
+        command,
+        incoming,
+        messageIds,
+        text,
+        attachments,
+      })
+    )
+      return;
     if (
       [
         "/answer",
@@ -500,7 +534,7 @@ export class TelegramBotService {
       );
       await this.prisma.telegramConversation.update({
         where: { userId: actor.id },
-        data: { projectId: project.id, sessionId: null },
+        data: { projectId: project.id, sessionId: null, agentChannelId: null },
       });
       await this.telegram.sendMessage(
         chatId,
@@ -629,7 +663,11 @@ export class TelegramBotService {
       await this.projects.get(actor, binding.projectId);
       await this.prisma.telegramConversation.update({
         where: { userId: actor.id },
-        data: { sessionId: binding.sessionId, projectId: binding.projectId },
+        data: {
+          sessionId: binding.sessionId,
+          projectId: binding.projectId,
+          agentChannelId: null,
+        },
       });
       await this.telegram.sendMessage(
         chatId,
@@ -641,7 +679,7 @@ export class TelegramBotService {
     if (command === "/new" || action === "new") {
       await this.prisma.telegramConversation.update({
         where: { userId: actor.id },
-        data: { sessionId: null },
+        data: { sessionId: null, agentChannelId: null },
       });
       await this.telegram.sendMessage(
         chatId,
@@ -711,7 +749,7 @@ export class TelegramBotService {
         (command === "/cancel"
           ? "Back to menu. Selections are unchanged; running work continues.\n\n"
           : "") +
-          "ProboxAI\nChoose a project, optionally choose a model, then send a task. Later messages continue the selected session.\n\n/projects · /sessions · /model · /status\n/new prepares a fresh session; it does not stop existing work.\n/stop requests interruption. /cancel returns to this menu.\n/plan TASK starts a planning turn. Messages during a run steer it.\n/pending shows questions and approvals. /goal manages the live goal. /agents shows sub-agent status and usage.\n/usemodel MODEL EFFORT changes a saved session between turns.\nSend a photo, video, or file with an optional caption. Choose Send as File to keep the original bytes. Telegram downloads support files up to 20 MB.\nFile buttons download referenced project files.",
+          "ProboxAI\n/agent opens your project agents. Choose one to chat, receive files and answer questions or approvals. /agentoff disconnects the selected agent.\n\nFor AI Sessions, choose a project, optionally choose a model, then send a task. Later messages continue the selected session.\n\n/projects · /sessions · /model · /status\n/new prepares a fresh session and leaves agent chat. Existing work continues.\n/stop requests interruption. /cancel returns to this menu.\n/plan TASK starts a planning turn. Messages during a run steer it.\n/pending shows questions and approvals. /goal manages the live goal. /agents shows sub-agent status and usage.\n/usemodel MODEL EFFORT changes a saved session between turns.\nSend a photo, video, or file with an optional caption. Choose Send as File to keep the original bytes. AI Sessions support Telegram files up to 20 MB.\nFile buttons download referenced project files.",
         this.menuKeyboard(),
       );
       return;
@@ -910,7 +948,8 @@ export class TelegramBotService {
       .text("Models", "models")
       .text("Status", "status")
       .row()
-      .text("New session", "new");
+      .text("New session", "new")
+      .text("Project agents", "agent-list");
   }
 
   private stopEvidence(confirmation: string, recoveryReason: string | null) {

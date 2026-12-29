@@ -1,5 +1,11 @@
 import { priorityPair } from "./employee-priorities";
 import {
+  recordAgentInput,
+  requireAgentLink,
+  type AgentInput,
+  type AgentLink,
+} from "./employee-channels";
+import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
@@ -63,6 +69,7 @@ import {
   employeeSessionAuthority,
   sessionEvidence,
 } from "./employee-session-policy";
+import { imageEditorStartupFailure } from "./employee-session-follow-up";
 import {
   interactionSummary,
   questionsOf,
@@ -210,6 +217,18 @@ export class EmployeesService {
                 session.runLeaseExpiresAt > now
                   ? "working"
                   : activeState(w, now);
+              const startupIssue =
+                readable &&
+                state === "blocked" &&
+                w.result === "SESSION_NEEDS_VERIFICATION" &&
+                session?.status === "FAILED" &&
+                session.employeeWorkId === w.id
+                  ? await imageEditorStartupFailure(
+                      tx,
+                      session.id,
+                      session.creationInitialTurnId,
+                    )
+                  : null;
               if (readable) {
                 if (w.state === "leased" && w.leaseUntil)
                   deadlines.push(+w.leaseUntil);
@@ -219,7 +238,8 @@ export class EmployeesService {
                   session.runLeaseExpiresAt
                 )
                   deadlines.push(+session.runLeaseExpiresAt);
-                if (state === "queued" && w.result) deadlines.push(+w.dueAt);
+                if (state === "queued" && (w.result || w.kind === "wait"))
+                  deadlines.push(+w.dueAt);
                 for (const i of interactions)
                   if (
                     ["pending", "authorized", "dispatching", "sent"].includes(
@@ -266,7 +286,9 @@ export class EmployeesService {
                 inputTokens: readable ? w.inputTokens : null,
                 outputTokens: readable ? w.outputTokens : null,
                 model: readable ? w.model : null,
-                result: readable ? w.result : "SOURCE_CHANGED",
+                result: readable
+                  ? (startupIssue ?? w.result)
+                  : "SOURCE_CHANGED",
                 question:
                   readable && w.kind === "question"
                     ? {
@@ -280,6 +302,9 @@ export class EmployeesService {
                     ? w.target
                     : null,
                 attempts: w.attempts,
+                ...(readable && w.kind === "wait" && state === "queued"
+                  ? { wakeAt: w.dueAt }
+                  : {}),
                 retryAt:
                   readable && state === "queued" ? nextRetry(w, now) : null,
                 target: readable && w.kind === "session" ? w.target : null,
@@ -917,11 +942,34 @@ export class EmployeesService {
           !changed &&
           (old.autonomous !== e.autonomous || old.autoReview !== e.autoReview)
         ) {
+          // Changing output review preferences must not revoke a running
+          // Session's launch receipt at the next runner heartbeat. Discard
+          // any combined PNG approval and apply the new mode at export.
+          const launched = {
+            run: { modelLed: true },
+            kind: "session",
+            artifactId: { not: null },
+            result: null,
+          };
+          await tx.employeeWork.updateMany({
+            where: {
+              ...launched,
+              run: { ...active, ...launched.run },
+              state: "queued",
+              decision: { in: ["delegated", "auto_review"] },
+            },
+            data: {
+              decision: "delegated",
+              imageApprovalHash: null,
+              imageReviewId: null,
+            },
+          });
           await tx.employeeWork.updateMany({
             where: {
               run: active,
               state: "queued",
               decision: { in: ["delegated", "auto_review"] },
+              NOT: launched,
             },
             data: {
               decision: null,
@@ -1013,6 +1061,7 @@ export class EmployeesService {
     p: string,
     dto: EmployeeMessageDto,
     files: IncomingAttachment[] = [],
+    telegram?: AgentInput,
   ) {
     const ids = (dto.inputRevisionIds ?? []).map((id) => id.toLowerCase());
     if (!dto.text?.trim() && !files.length && !ids.length)
@@ -1044,10 +1093,13 @@ export class EmployeesService {
           )
             throw new ConflictException("SOURCE_CHANGED");
         }
-        return admit(tx, employee, dto, {
+        const receipt = await admit(tx, employee, dto, {
           catalog: this.sessionCatalog,
           files: prepared,
+          telegram: !!telegram,
         });
+        if (telegram) await recordAgentInput(tx, employee, telegram, receipt);
+        return receipt;
       },
       { timeout: 20000 },
     );
@@ -1171,9 +1223,16 @@ export class EmployeesService {
     await refreshRun(tx, e, primary.run);
     return { id: primary.id, state: "queued" };
   }
-  decide(actor: Scope, p: string, id: string, dto: EmployeeDecisionDto) {
+  decide(
+    actor: Scope,
+    p: string,
+    id: string,
+    dto: EmployeeDecisionDto,
+    telegram?: AgentLink,
+  ) {
     const decide = async (tx: Tx) => {
       const { employee: e, grants } = await ownedEmployee(tx, actor, p, true);
+      if (telegram) await requireAgentLink(tx, e, telegram);
       const s = await tx.employeeWork.findFirst({
         where: { id, run: { topic: { employeeId: e.id } } },
         include: { run: true },
@@ -1323,9 +1382,11 @@ export class EmployeesService {
     p: string,
     id: string,
     dto: EmployeeInteractionDto,
+    telegram?: AgentLink,
   ) {
     return this.db.$transaction(async (tx) => {
       const { employee: e, grants } = await ownedEmployee(tx, actor, p, true);
+      if (telegram) await requireAgentLink(tx, e, telegram);
       const i = await tx.employeeInteraction.findFirst({
         where: { id, work: { run: { topic: { employeeId: e.id } } } },
         include: { work: { include: { run: true } } },

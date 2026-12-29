@@ -36,6 +36,7 @@ import { EmployeesService } from "../src/employees/employees.service";
 import { replayTurns } from "./employee-turn-replay";
 import { replayDecisions } from "./employee-decision-replay";
 import { replayDeliveries } from "./employee-delivery-replay";
+import { replayTelegramAgent } from "./telegram-agent-replay";
 import { ProjectsService } from "../src/projects/projects.service";
 import {
   EmployeeModel,
@@ -54,6 +55,7 @@ import {
   searchTurnFiles,
 } from "../src/employees/employee-turn-files";
 import { ownedEmployee } from "../src/employees/employee-access";
+import { sessionProposal } from "../src/employees/employee-delegation";
 import { readDeliveries } from "../src/employees/employee-deliveries";
 import { employeeToolConfig, mediaFile } from "../src/employees/employee-tools";
 import { PluginWorker } from "../src/plugins/plugin-worker";
@@ -252,7 +254,7 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
     | ((
         opts: RunnerOptions,
         emit: (event: RunnerEvent) => Promise<void>,
-      ) => Promise<void>)
+      ) => Promise<void | 1>)
     | undefined;
   const connections = new Map<
     string,
@@ -275,7 +277,7 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
     ) => {
       if (!(await options.beforeSpawn?.())) return -1;
       starts.push(options);
-      if (simulateChild) await simulateChild(options, emit);
+      if ((await simulateChild?.(options, emit)) === 1) return 1;
       if (options.sandbox !== "read-only")
         await writeFile(
           join(options.cwd, "review.txt"),
@@ -534,6 +536,11 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
   }, 30000);
   it("resends the original private document or PDF across work and rechecks access", async () => {
     await replayDeliveries(db, app, p, peer, drain);
+  }, 30000);
+  it("routes project agent conversations, documents and reviews through Telegram", async () => {
+    await replayTelegramAgent(db, app, p, peer, drain, (reply) => {
+      turnAnswer = reply;
+    });
   }, 30000);
   describe("primary model turns", () => {
     const topics = new Set<string>();
@@ -907,6 +914,157 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
         (await run(job.runId)).work.find((w) => w.key === "stale")!.fence,
       ).toBe(1);
     }, 30000);
+
+    const milestone = (until: string) => ({
+      ...fixtureStep("wait", "milestone", [], "Wait for the quarterly review"),
+      target: { until },
+    });
+    it("persists a 90-day wait across worker restarts and releases its dependents exactly once", async () => {
+      const until = new Date(Date.now() + 90 * 86400000).toISOString();
+      const steps = [
+        fixtureStep("subagent", "baseline", [], "Measure the baseline"),
+        milestone(until),
+        fixtureStep(
+          "subagent",
+          "compare",
+          ["baseline", "milestone"],
+          "Compare the results",
+        ),
+      ];
+      const children: string[] = [];
+      turnAnswer = (ctx) => {
+        if (ctx.step === "subagent") {
+          children.push(ctx.instruction);
+          return { answer: "Checked " + ctx.instruction };
+        }
+        if (!ctx.dependencies.length)
+          return { steps, acceptance: "Compare both measurements." };
+        return {
+          answer: "Both measurements verified.",
+          verifiedKeys: steps.map((s) => s.key),
+        };
+      };
+      const job = await send("Take a baseline now and compare in 90 days.", {
+        mode: "work",
+      });
+      await drain();
+      const sleeping = await run(job.runId);
+      expect(sleeping).toMatchObject({ status: "queued", calls: 2 });
+      expect(children).toEqual(["Measure the baseline"]);
+      expect(await replies(job.messageId)).toEqual([]);
+      const wait = sleeping.work.find((w) => w.key === "milestone")!;
+      expect(wait).toMatchObject({
+        state: "queued",
+        dueAt: new Date(until),
+        target: { until },
+        fence: 0,
+        leaseUntil: null,
+      });
+      const view = (await api().get(root).expect(200)).body.runs.find(
+        (r: any) => r.id === job.runId,
+      );
+      expect(view.work.find((w: any) => w.id === wait.id)).toMatchObject({
+        wakeAt: until,
+        retryAt: null,
+      });
+      const replica = new EmployeeWorker(
+        db,
+        app.get(EmployeeModel),
+        app.get(SessionsService),
+        app.get(ModelCatalogService),
+      );
+      try {
+        expect(await Promise.all([worker.one(), replica.one()])).toEqual([
+          false,
+          false,
+        ]);
+        expect(await run(job.runId)).toMatchObject({
+          calls: sleeping.calls,
+          work: expect.arrayContaining(sleeping.work),
+        });
+        // Advance only the durable deadline. Both workers race for the same row.
+        await db.employeeWork.update({
+          where: { id: wait.id },
+          data: { dueAt: new Date(Date.now() - 1000) },
+        });
+        await Promise.all([worker.one(), replica.one()]);
+        expect(
+          await db.employeeWork.findUnique({ where: { id: wait.id } }),
+        ).toMatchObject({
+          state: "done",
+          fence: 1,
+          attempts: 0,
+          model: null,
+          leaseUntil: null,
+        });
+      } finally {
+        await replica.onModuleDestroy();
+      }
+      await drain();
+      expect(children).toEqual(["Measure the baseline", "Compare the results"]);
+      expect(await run(job.runId)).toMatchObject({
+        status: "completed",
+        calls: 4,
+      });
+      expect(await replies(job.messageId)).toMatchObject([
+        { text: "Both measurements verified." },
+      ]);
+    }, 30000);
+
+    it("shows when work will resume and never releases a cancelled milestone", async () => {
+      const until = new Date(Date.now() + 90 * 86400000).toISOString();
+      turnAnswer = () => ({
+        steps: [milestone(until)],
+        acceptance: "Recheck at the quarterly review.",
+      });
+      const job = await send("Check again next quarter.", { mode: "work" });
+      await drain();
+      let steps: any;
+      turnAnswer = (ctx) => {
+        if (!ctx.observations.length)
+          return { tool: "goal.inspect", runId: job.runId };
+        steps = ctx.observations.at(-1).result.steps;
+        return { answer: "I will check next quarter." };
+      };
+      await send("When will you check again?");
+      await drain();
+      expect(steps).toContainEqual(
+        expect.objectContaining({
+          key: "milestone",
+          stage: "waiting_until",
+          wakeAt: until,
+        }),
+      );
+      await api()
+        .post(root + "/runs/" + job.runId + "/control")
+        .send({ action: "cancel", expectedRevision: 1 })
+        .expect(201);
+      await db.employeeWork.update({
+        where: { runId_key: { runId: job.runId, key: "milestone" } },
+        data: { dueAt: new Date(0) },
+      });
+      expect(await worker.one()).toBe(false);
+      expect(await run(job.runId)).toMatchObject({
+        status: "cancelled",
+        calls: 1,
+      });
+      expect(await replies(job.messageId)).toEqual([]);
+    });
+
+    it("rejects an elapsed milestone before creating a wait or its dependent", async () => {
+      turnAnswer = () => ({
+        steps: [
+          milestone(new Date(0).toISOString()),
+          fixtureStep("subagent", "compare", ["milestone"]),
+        ],
+        acceptance: "Recheck at the quarterly review.",
+      });
+      const job = await send("Check again next quarter.", { mode: "work" });
+      await worker.one();
+      expect((await run(job.runId)).work).toMatchObject([
+        { key: "_plan", result: "MODEL_PLAN_INVALID" },
+      ]);
+    });
 
     it("keeps synthetic requests on loopback without provider credentials", async () => {
       if (
@@ -5867,10 +6025,10 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
           rawLine: "",
         });
       };
-      const { runId } = await workBrief(
-        "Inspect authentication and fix a typo in separate Sessions.",
-      );
-      await drain();
+      const assignment =
+        "Inspect authentication and fix a typo in separate Sessions.";
+      const blocked = await workBrief(assignment);
+      await worker.one();
       expect(captures.at(-1)).toMatchObject({
         ownerSessionPreference: preference,
         sessionModels: expect.arrayContaining(
@@ -5888,21 +6046,16 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
         ),
         sessionTools: [],
       });
-      const readSteps = () =>
+      const readSteps = (runId: string) =>
         db.employeeWork.findMany({
           where: { runId, kind: "session" },
           orderBy: { key: "desc" },
         });
-      const steps = await readSteps();
-      expect(steps.map((w) => w.target)).toMatchObject(choices);
-      const approve = (w: (typeof steps)[number]) =>
-        api()
-          .post(root + "/work/" + w.id + "/decisions")
-          .send({
-            decision: "approve",
-            expectedRevision: 1,
-            expectedFence: w.fence,
-          });
+      expect(
+        (await readSteps(blocked.runId)).map((w) => w.target),
+      ).toMatchObject(choices);
+      // The worker must revalidate both the selected model and the owner's
+      // grants between planning and automatic launch, before creating tasks.
       const before = await db.task.count();
       const catalog = jest
         .spyOn(app.get(ModelCatalogService), "resolve")
@@ -5910,19 +6063,34 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
           throw new BadRequestException("Retired model");
         });
       try {
-        await approve(steps[1]!).expect(409);
+        await worker.one();
       } finally {
         catalog.mockRestore();
       }
       await db.rolePermission.deleteMany({ where: create });
       try {
-        await approve(steps[1]!).expect(403);
+        await worker.one();
       } finally {
         await db.rolePermission.create({ data: create });
       }
+      const rejected = await readSteps(blocked.runId);
+      expect(rejected.map((w) => w.result).sort()).toEqual([
+        "AUTHORITY_CHANGED",
+        "SESSION_SELECTION_UNAVAILABLE",
+      ]);
+      for (const w of rejected)
+        expect(w).toMatchObject({ state: "blocked", artifactId: null });
+      expect(starts).toHaveLength(startIndex);
       expect(await db.task.count()).toBe(before);
-      for (const w of steps) await approve(w).expect(201);
+      await api()
+        .post(root + "/runs/" + blocked.runId + "/control")
+        .send({ action: "cancel", expectedRevision: 1 })
+        .expect(201);
+
+      const { runId } = await workBrief(assignment);
       await drain();
+      const steps = await readSteps(runId);
+      expect(steps).toHaveLength(2);
       const where = { employeeWorkId: { in: steps.map((w) => w.id) } };
       for (
         let i = 0;
@@ -5975,16 +6143,15 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       expect(
         await db.telegramConversation.findUnique({ where: { userId: owner } }),
       ).toEqual(previous);
-      await db.employeeWork.updateMany({
-        where: { runId, kind: "session" },
-        data: { dueAt: new Date(0) },
-      });
       await drain();
-      for (const w of await readSteps()) {
-        expect(w.result).toBe("VERIFY_SESSION_CHECKPOINT");
-        await approve(w).expect(201);
+      for (const w of await readSteps(runId)) {
+        expect(w).toMatchObject({
+          state: "done",
+          decision: "delegated",
+          artifactId: expect.any(String),
+          digest: expect.any(String),
+        });
       }
-      await drain();
       expect(
         (await db.employeeRun.findUniqueOrThrow({ where: { id: runId } }))
           .status,
@@ -6000,6 +6167,60 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
           ),
         ),
       });
+      const service = app.get(SessionsService);
+      const original = sessions.find((s) => s.taskId === task.id)!;
+      expect((await service.get(owner, original.id)).employee).toMatchObject({
+        followUp: { runId, revision: 1, stepKey: "inspect", mode: "continue" },
+      });
+      // A new project task manager may read this Session without gaining
+      // control over the original owner's private agent.
+      await db.task.update({
+        where: { id: task.id },
+        data: { managerId: peer },
+      });
+      try {
+        expect(
+          (await service.get(peer, original.id)).employee,
+        ).not.toHaveProperty("followUp");
+      } finally {
+        await db.task.update({
+          where: { id: task.id },
+          data: { managerId: owner },
+        });
+      }
+      const followUp = "Check the login redirect too.";
+      const next = await workBrief(followUp, {
+        reviseRunId: runId,
+        expectedRevision: 1,
+        impactKeys: ["inspect"],
+        followUpSessionId: original.id,
+        expectedFollowUpMode: "continue",
+      });
+      for (let i = 0; i < 80; i++) {
+        await drain();
+        if ((await readSteps(next.runId))[0]?.state === "done") break;
+        await delay(100);
+      }
+      const [inspect, edit] = await readSteps(next.runId);
+      expect(inspect).toMatchObject({
+        key: "inspect",
+        state: "done",
+        decision: "delegated",
+        target: steps[0]!.target,
+      });
+      expect(inspect!.artifactId).not.toBe(original.id);
+      expect(edit).toMatchObject({ id: steps[1]!.id, state: "done" });
+      expect(starts.slice(startIndex + 2)).toMatchObject([
+        {
+          sessionId: inspect!.artifactId,
+          prompt: expect.stringContaining(followUp),
+          sandbox: "read-only",
+        },
+      ]);
+      expect(await db.task.count()).toBe(before + 1);
+      expect(
+        await db.employeeRun.findUnique({ where: { id: next.runId } }),
+      ).toMatchObject({ status: "completed" });
     } finally {
       simulateChild = undefined;
       process.env.PROBOXAI_EMPLOYEE_SESSION_IMAGE = workerImage;
@@ -7616,19 +7837,11 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
           },
         });
         await drain();
-        const exactInput = await db.employeeWork.findUniqueOrThrow({
-          where: { id: reuse.id },
-        });
-        expect(exactInput).toMatchObject({ state: "review", decision: null });
-        await api()
-          .post(root + "/work/" + reuse.id + "/decisions")
-          .send({
-            decision: "approve",
-            expectedRevision: 2,
-            expectedFence: exactInput.fence,
-          })
-          .expect(201);
-        await drain();
+        expect(
+          await db.employeeRunEvent.count({
+            where: { workId: reuse.id, event: "delegated" },
+          }),
+        ).toBe(1);
         for (
           let i = 0;
           i < 90 &&
@@ -7859,8 +8072,21 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       await restore();
     }
   }, 45000);
+  // Simulate upgrade from a stored legacy assignment. Its pending launch
+  // decision must still be fenced even with automatic starts for new work.
+  async function legacyLaunchReviews(runId: string) {
+    if (!(await db.employeeWork.count({ where: { runId, kind: "session" } })))
+      await worker.one();
+    const where = { id: runId };
+    await db.employeeRun.update({ where, data: { modelLed: false } });
+    try {
+      await drain();
+    } finally {
+      await db.employeeRun.update({ where, data: { modelLed: true } });
+    }
+  }
   async function posterBatch() {
-    const { restore } = await imageFixture();
+    const { restore, objects } = await imageFixture();
     const { employee } = (await api().get(root).expect(200)).body;
     const config = { ...settings, capabilities: employee.capabilities };
     const enabled = (
@@ -7889,6 +8115,7 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
     };
     return {
       steps,
+      objects,
       async cleanup() {
         await api()
           .put(root)
@@ -7902,6 +8129,379 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       },
     };
   }
+  it.each(["Session", "inbox"])(
+    "restarts and verifies only poster one via %s while two other exports remain blocked",
+    async (source) => {
+      const { steps, objects, cleanup } = await posterBatch();
+      const render = simulateChild!;
+      const before = starts.length;
+      const originalReview = reviewResponse;
+      const service = app.get(SessionsService);
+      try {
+        const name = "reference-" + uuid() + ".png";
+        const file = await db.libraryEntry.create({
+          data: {
+            projectId: p,
+            parentId: p,
+            ancestors: [p],
+            ownerId: owner,
+            kind: "file",
+            name,
+            nameKey: name,
+          },
+        });
+        const image = await db.libraryRevision.create({
+          data: {
+            id: uuid(),
+            projectId: p,
+            entryId: file.id,
+            requestedName: name,
+            authorId: owner,
+            sha256: digest(png),
+            size: png.length,
+            objectKey: "fixture/" + uuid(),
+          },
+        });
+        objects.set(image.objectKey, png);
+        const inputRevisionIds = [image.id];
+        const first = steps[0]!;
+        const subject = "Make five posters for the " + source + " launch";
+        plan = {
+          steps: [
+            { ...first, target: { ...first.target, inputRevisionIds } },
+            ...steps.slice(1),
+          ],
+        };
+        reviewResponse = {
+          outcome: "allow",
+          reason: "authorized",
+          authorization: "explicit",
+          risk: "low",
+        };
+        const job = await workBrief(subject, { inputRevisionIds });
+        // The fixture gateway accepts text only. Keep the actual Project
+        // Files revision pinned for the Session but omit its model preview.
+        await db.employeeAttachment.updateMany({
+          where: { messageId: job.messageId },
+          data: { preview: null },
+        });
+        const posters = (runId: string) =>
+          db.employeeWork.findMany({
+            where: { runId, kind: "session" },
+            orderBy: { key: "asc" },
+          });
+        await worker.one();
+        expect(
+          await db.employeeWork.findFirst({
+            where: { runId: job.runId, key: "_plan" },
+            select: { state: true, result: true },
+          }),
+        ).toEqual({ state: "done", result: null });
+        const initial = await posters(job.runId);
+        expect(initial).toHaveLength(5);
+        const selected = initial[0]!;
+        // Recreate the existing owner-approved assignment from before
+        // automatic launch. Use the real review digest and decision endpoint.
+        const { employee, grants: access } = await ownedEmployee(
+          db,
+          { id: owner, workspaceId },
+          p,
+        );
+        const proposal = await sessionProposal(db, employee, selected, access);
+        await db.employeeWork.update({
+          where: { id: selected.id },
+          data: { state: "review", digest: proposal.digest },
+        });
+        await api()
+          .post(root + "/work/" + selected.id + "/decisions")
+          .send({
+            decision: "approve",
+            expectedRevision: 1,
+            expectedFence: selected.fence,
+          })
+          .expect(201);
+        const missing = initial
+          .slice(1, 3)
+          .map((w) => mediaFile("image-editor", w.id));
+        simulateChild = async (opts, emit) => {
+          // Posters two and three exit normally without the required PNG.
+          if (missing.some((name) => opts.prompt.includes(name))) return;
+          if (!opts.prompt.includes(mediaFile("image-editor", selected.id)))
+            return render(opts, emit);
+          await emit({
+            type: "runner.error",
+            payload: { code: "IMAGE_EDITOR_STARTUP_FAILED" },
+            rawLine: "",
+          });
+          return 1 as const;
+        };
+        const settlePosters = async (runId: string) => {
+          for (let i = 0; i < 80; i++) {
+            await drain();
+            const rows = await posters(runId);
+            if (rows.every((w) => !["leased", "queued"].includes(w.state)))
+              return rows;
+            await delay(100);
+          }
+          return posters(runId);
+        };
+        const originals = await settlePosters(job.runId);
+        const failed = originals[0]!;
+        const sibling = originals[3]!;
+        expect(failed).toMatchObject({
+          id: selected.id,
+          decision: "approve",
+          state: "blocked",
+          result: "IMAGE_EDITOR_STARTUP_FAILED",
+          artifactId: expect.any(String),
+        });
+        if (source === "inbox") {
+          // Older linked assignments retained the startup code only on the
+          // runner event. They must also be recoverable from the agent inbox.
+          await db.employeeWork.update({
+            where: { id: failed.id },
+            data: { result: "SESSION_NEEDS_VERIFICATION" },
+          });
+        }
+        expect(originals.slice(1)).toMatchObject([
+          { state: "blocked", result: "SESSION_OUTPUT_MISSING" },
+          { state: "blocked", result: "SESSION_OUTPUT_MISSING" },
+          { state: "done", artifactId: expect.any(String) },
+          { state: "done", artifactId: expect.any(String) },
+        ]);
+        const siblings = originals
+          .slice(1)
+          .map(({ id, key, state, artifactId, result, fence }) => ({
+            id,
+            key,
+            state,
+            artifactId,
+            result,
+            fence,
+          }));
+        const sessionId = failed.artifactId!;
+        const session = await service.get(owner, sessionId);
+        expect(session).toMatchObject({
+          status: "FAILED",
+          stopConfirmation: "LOCAL_EXIT_OBSERVED",
+          recoveryReason: null,
+          employee: {
+            workId: failed.id,
+            followUp: {
+              runId: job.runId,
+              revision: 1,
+              stepKey: failed.key,
+              mode: "restart",
+            },
+          },
+        });
+        const inspected = await readTurnSessions(db, employee, access, {
+          tool: "session.inspect",
+          sessionId,
+        });
+        expect(inspected.result).toMatchObject({
+          session: {
+            status: "FAILED",
+            issue: "IMAGE_EDITOR_STARTUP_FAILED",
+            followUp: {
+              mode: "restart",
+              runId: job.runId,
+              stepKey: failed.key,
+            },
+          },
+        });
+        const found = await readTurnSessions(db, employee, access, {
+          tool: "session.search",
+          query: "#S-" + sessionId.replace(/\D/g, "").slice(-3),
+        });
+        expect(found.result).toMatchObject({
+          sessions: expect.arrayContaining([
+            expect.objectContaining({
+              sessionId,
+              issue: "IMAGE_EDITOR_STARTUP_FAILED",
+            }),
+          ]),
+        });
+        const text = "Check the Image Editor plugin and finish poster one.";
+        const target = {
+          mode: "work",
+          reviseRunId: job.runId,
+          expectedRevision: 1,
+          impactKeys: [failed.key],
+          followUpSessionId: sessionId,
+          expectedFollowUpMode: "restart",
+          requestId: uuid(),
+        };
+        const send = (extra: object = {}) =>
+          api()
+            .post(root + "/messages")
+            .send({ text, ...target, ...extra });
+        if (source === "Session") {
+          await send().set("x-peer", "1").expect(404);
+          await send({ impactKeys: [failed.key, sibling.key] }).expect(400);
+          await send({ followUpSessionId: sibling.artifactId }).expect(409);
+          await send({ expectedFollowUpMode: "steer" }).expect(409);
+          const role = await db.role.findFirstOrThrow({
+            where: { workspaceId, key: "employee-test" },
+          });
+          const grant = { roleId: role.id, permissionKey: "sessions.manage" };
+          await db.rolePermission.deleteMany({ where: grant });
+          try {
+            expect(
+              (await service.get(owner, sessionId)).employee,
+            ).not.toHaveProperty("followUp");
+          } finally {
+            await db.rolePermission.create({ data: grant });
+          }
+          const where = { id: sessionId };
+          await db.proboxAiSession.update({
+            where,
+            data: { stopConfirmation: "STOP_UNCONFIRMED" },
+          });
+          try {
+            expect(
+              (await service.get(owner, sessionId)).employee,
+            ).not.toHaveProperty("followUp");
+            await send().expect(409);
+          } finally {
+            await db.proboxAiSession.update({
+              where,
+              data: { stopConfirmation: "LOCAL_EXIT_OBSERVED" },
+            });
+          }
+          expect(await posters(job.runId)).toEqual(originals);
+        } else {
+          // Older versions kept only the generic work error. Read the
+          // runner's evidence without modifying that historical receipt.
+          await db.employeeWork.update({
+            where: { id: failed.id },
+            data: { result: "SESSION_NEEDS_VERIFICATION" },
+          });
+          const inbox = (await api().get(root).expect(200)).body;
+          expect(
+            inbox.runs
+              .find((r: any) => r.id === job.runId)
+              .work.find((w: any) => w.id === failed.id),
+          ).toMatchObject({ result: "IMAGE_EDITOR_STARTUP_FAILED" });
+        }
+        simulateChild = render;
+        route(text, "revise", subject, { stepKey: failed.key });
+        const submit = () =>
+          brief(
+            text,
+            source === "Session" ? target : { requestId: target.requestId },
+          );
+        const next = await submit();
+        if (source === "inbox") {
+          for (let i = 0; i < 3 && !(await posters(next.runId)).length; i++)
+            await worker.one();
+        }
+        expect(await submit()).toEqual(next);
+        expect(
+          await db.employeeRun.findUnique({ where: { id: next.runId } }),
+        ).toMatchObject({
+          revision: 2,
+          topicId: job.topicId,
+          lane: "work",
+        });
+        const pending = await posters(next.runId);
+        expect(pending).toHaveLength(5);
+        const fresh = pending[0]!;
+        expect(fresh.id).not.toBe(failed.id);
+        expect(fresh).toMatchObject({
+          state: "queued",
+          key: failed.key,
+          instruction: expect.stringContaining(text),
+          target: failed.target,
+          artifactId: null,
+          decision: null,
+          reviewerId: null,
+          reviewedAt: null,
+          imageApprovalHash: null,
+          attempts: 0,
+        });
+        expect(pending.slice(1)).toMatchObject(siblings);
+        expect(
+          (await service.get(owner, sessionId)).employee,
+        ).not.toHaveProperty("followUp");
+        await send({ requestId: uuid() }).expect(409);
+        expect(starts.slice(before)).toHaveLength(5);
+        const beforeVerification = captures.length;
+        const complete = await settlePosters(next.runId);
+        expect(complete[0]).toMatchObject({ id: fresh.id, state: "done" });
+        expect(complete.slice(1)).toMatchObject(siblings);
+        expect(
+          await db.employeeRun.findUnique({
+            where: { id: next.runId },
+            include: { work: { where: { key: "_verify" } } },
+          }),
+        ).toMatchObject({
+          status: "blocked",
+          work: [
+            {
+              state: "done",
+              attempts: 1,
+              dependencies: ["poster_0"],
+              target: { verifiedKeys: ["poster_0"] },
+            },
+          ],
+        });
+        expect(
+          captures
+            .slice(beforeVerification)
+            .filter((c: any) => c.step === "turn"),
+        ).toMatchObject([
+          {
+            dependencies: [
+              {
+                key: "poster_0",
+                outputRevisionId: complete[0]!.result,
+                outputAttached: true,
+              },
+            ],
+          },
+        ]);
+        const replacement = await db.proboxAiSession.findUniqueOrThrow({
+          where: { employeeWorkId: fresh.id },
+          include: { libraryBinding: { include: { inputs: true } } },
+        });
+        expect(replacement).toMatchObject({
+          status: "COMPLETED",
+          taskId: session.taskId,
+          libraryBinding: {
+            jobId: (failed.target as Prisma.JsonObject).jobId,
+            inputs: [{ revisionId: image.id }],
+          },
+        });
+        expect(replacement.id).not.toBe(sessionId);
+        expect(
+          (await service.get(owner, replacement.id)).employee,
+        ).toMatchObject({
+          workId: fresh.id,
+          followUp: {
+            runId: next.runId,
+            revision: 2,
+            stepKey: fresh.key,
+            mode: "revise",
+          },
+        });
+        expect(starts.slice(before + 5)).toMatchObject([
+          { sessionId: replacement.id, prompt: expect.stringContaining(text) },
+        ]);
+        expect(
+          await db.libraryRevision.findMany({
+            where: { sessionId: { in: [sessionId, replacement.id] } },
+            select: { id: true, sessionId: true },
+          }),
+        ).toEqual([{ id: complete[0]!.result, sessionId: replacement.id }]);
+        expect(await submit()).toEqual(next);
+      } finally {
+        reviewResponse = originalReview;
+        await cleanup();
+      }
+    },
+    45000,
+  );
   it.each([
     "model-led selection",
     "model-led selection and effort",
@@ -7971,7 +8571,7 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
           choice: typeof sol,
           denied = false,
         ) => {
-          await drain();
+          await legacyLaunchReviews(runId);
           const work = await db.employeeWork.findFirstOrThrow({
             where: { runId, kind: "session", key: "poster" },
             include: { reviews: true },
@@ -8170,10 +8770,14 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       const assignments = await sessions();
       expect(assignments).toHaveLength(5);
       for (const w of assignments) {
-        expect(w.reviews).toMatchObject([
-          { phase: "assignment", outcome: "ask", reason: "scope" },
-        ]);
-        await approve(w);
+        expect(w.reviews).toContainEqual(
+          expect.objectContaining({
+            phase: "assignment",
+            outcome: "ask",
+            reason: "scope",
+          }),
+        );
+        expect(w.artifactId).toBeTruthy();
       }
       let checkpoints = await sessions();
       for (
@@ -8265,7 +8869,7 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
         authorization: "uncertain",
       };
       const run = await workBrief(followUp, { replyToId: quote.id });
-      await drain();
+      await legacyLaunchReviews(run.runId);
       const reviews = () =>
         captures.slice(first).filter((c: any) => c.step === "review");
       expect(reviews()).toHaveLength(1);
@@ -8375,7 +8979,7 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
         authorization: "uncertain",
       };
       const run = await workBrief("Create three images");
-      await drain();
+      await legacyLaunchReviews(run.runId);
       const pending = await db.employeeWork.findMany({
         where: { runId: run.runId, kind: "session", state: "review" },
         orderBy: { key: "asc" },
@@ -8610,10 +9214,10 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
         answer: "Markdown",
       })
       .expect(201);
-    await drain();
     const sessionStep = await db.employeeWork.findFirstOrThrow({
       where: { runId: a.runId, kind: "session" },
     });
+    expect(sessionStep).toMatchObject({ state: "queued", decision: null });
     let ready!: () => void, finish!: () => void;
     const captured = new Promise<void>((r) => (ready = r)),
       finished = new Promise<void>((r) => (finish = r));
@@ -8712,16 +9316,52 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       await finished;
     };
     try {
-      await api()
-        .post(root + "/work/" + sessionStep.id + "/decisions")
-        .send({
-          expectedRevision: 1,
-          expectedFence: sessionStep.fence,
-          decision: "approve",
-        })
-        .expect(201);
       await drain();
       await captured;
+      // Once native execution owns the lease, a due work item must stay
+      // dormant until the Session reports a terminal status.
+      const { employee } = (await api().get(root).expect(200)).body;
+      for (const autoReview of [true, false]) {
+        await api()
+          .put(root)
+          .send({
+            ...settings,
+            name: employee.name,
+            mandate: employee.mandate,
+            capabilities: employee.capabilities,
+            autoReview,
+            expectedRevision: employee.revision + (autoReview ? 0 : 1),
+          })
+          .expect(200);
+      }
+      const active = await db.employeeWork.update({
+        where: { id: sessionStep.id },
+        data: { dueAt: new Date(0) },
+      });
+      expect(active).toMatchObject({
+        state: "queued",
+        artifactId: ids!.session,
+        decision: "delegated",
+      });
+      await worker.one();
+      expect(
+        await db.employeeWork.findUnique({ where: { id: sessionStep.id } }),
+      ).toMatchObject({
+        state: "queued",
+        fence: active.fence,
+        dueAt: active.dueAt,
+        attempts: active.attempts,
+      });
+      const service = app.get(SessionsService);
+      expect((await service.get(owner, ids!.session)).employee).toMatchObject({
+        workId: sessionStep.id,
+        followUp: {
+          mode: "steer",
+          runId: a.runId,
+          revision: 1,
+          stepKey: sessionStep.key,
+        },
+      });
       const pending = await db.employeeInteraction.findFirstOrThrow({
         where: { workId: sessionStep.id, state: "pending", kind: "question" },
       });
@@ -8837,7 +9477,6 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
         ]),
       );
       expect(JSON.stringify(events)).not.toContain("Synthetic B");
-      const service = app.get(SessionsService);
       for (let i = 0; i < 4; i++)
         await service["renewLease"](ids!.session, ids!.turn);
       expect(replies).toEqual(
@@ -8885,6 +9524,31 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
         state: "acknowledged",
         turnId: ids!.turn,
       });
+      const guidance = "Also preserve the date on every existing quote.";
+      const target = {
+        requestId: uuid(),
+        reviseRunId: revised.runId,
+        expectedRevision: 2,
+        impactKeys: [sessionStep.key],
+        followUpSessionId: ids!.session,
+        expectedFollowUpMode: "steer",
+      };
+      const direct = await workBrief(guidance, target);
+      expect(await workBrief(guidance, target)).toEqual(direct);
+      await service["renewLease"](ids!.session, ids!.turn);
+      await service["renewLease"](ids!.session, ids!.turn);
+      expect(steers).toEqual([
+        "Correction: Existing confirmed quotes keep their price.",
+        guidance,
+      ]);
+      expect(
+        await db.employeeInteraction.findFirst({
+          where: { workId: sessionStep.id, kind: "steer", revision: 3 },
+        }),
+      ).toMatchObject({ state: "acknowledged", turnId: ids!.turn });
+      expect(
+        await db.proboxAiTurn.count({ where: { sessionId: ids!.session } }),
+      ).toBe(1);
       finish();
       for (
         let i = 0;
@@ -8897,32 +9561,20 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
         i++
       )
         await delay(100);
-      await db.employeeWork.update({
-        where: { id: sessionStep.id },
-        data: { dueAt: new Date(0) },
-      });
       await drain();
       const w = await db.employeeWork.findUniqueOrThrow({
         where: { id: sessionStep.id },
       });
       expect(w).toMatchObject({
-        runId: revised.runId,
-        result: "VERIFY_SESSION_CHECKPOINT",
-        state: "review",
+        runId: direct.runId,
+        artifactId: ids!.session,
+        decision: "delegated",
+        state: "done",
       });
-      await api()
-        .post(root + "/work/" + w.id + "/decisions")
-        .send({
-          expectedRevision: 2,
-          expectedFence: w.fence,
-          decision: "approve",
-        })
-        .expect(201);
-      await drain();
       expect(
         (
           await db.employeeRun.findUniqueOrThrow({
-            where: { id: revised.runId },
+            where: { id: direct.runId },
           })
         ).status,
       ).toBe("completed");

@@ -407,6 +407,15 @@ export class EmployeeQueue {
           ))
           AND ((w.state='queued' AND w."dueAt"<=statement_timestamp())
             OR (w.state='leased' AND w."leaseUntil"<=statement_timestamp()))
+          -- The Session runner owns its lease. Its terminal transaction wakes
+          -- the work item. Checking durable status also covers a lost NOTIFY
+          -- or a finish racing the parent handing back its launch lease.
+          AND NOT EXISTS (
+            SELECT 1 FROM "ProboxAiSession" child
+            WHERE w.kind='session' AND w.state='queued'
+              AND child.id=w."artifactId" AND child."employeeWorkId"=w.id
+              AND child.status IN ('QUEUED','RUNNING')
+          )
           AND NOT EXISTS (SELECT 1 FROM unnest(w.dependencies) k WHERE NOT EXISTS
             (SELECT 1 FROM "EmployeeWork" d WHERE d."runId"=r.id AND d.key=k AND d.state='done'))
         ORDER BY w."dueAt",w."createdAt",w.id LIMIT ${capacity} FOR UPDATE OF w SKIP LOCKED

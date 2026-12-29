@@ -30,7 +30,7 @@
         },
         "sources": {
           "type": "array",
-          "description": "Optional source filter. article is published, draft is private. thread names a Session, turn is user text, response is assistant text. topic and message are your project employee chats.",
+          "description": "Optional source filter. article is published, draft is private. thread names a Session, turn is user text, response is assistant text. topic and message are your project agent chats.",
           "items": {
             "type": "string",
             "enum": [
@@ -153,7 +153,7 @@
   {
     "name": "timeline",
     "title": "Read a conversation",
-    "description": "Read a task discussion, Session transcript, employee topic or a user-selected group in chronological order. Defaults to the most recent page. Supply a child reference as anchor for surrounding context.",
+    "description": "Read a task discussion, Session transcript, project agent topic or a user-selected group in chronological order. Defaults to the most recent page. Supply a child reference as anchor for surrounding context.",
     "inputSchema": {
       "type": "object",
       "properties": {

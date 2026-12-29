@@ -584,7 +584,12 @@ integration.each([
               await expect(Promise.race([timeout, run])).resolves.toBe(1);
               expect(events).toContainEqual({
                 type: "runner.error",
-                payload: { code: "IMAGE_EDITOR_STARTUP_FAILED" },
+                payload: {
+                  code: "IMAGE_EDITOR_STARTUP_FAILED",
+                  stage: expect.stringMatching(
+                    /^(tools_error|runtime_failed|status_request_failed)$/,
+                  ),
+                },
                 rawLine: "",
               });
               expect(bodies).toHaveLength(0);

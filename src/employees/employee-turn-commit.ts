@@ -11,6 +11,8 @@ import type { Tx } from "./employee-access";
 import type { PreparedFile } from "./employee-attachments";
 import type { InboxItem } from "./employee-conversation";
 import { fingerprint } from "./employee-contract";
+import { selectedChannel } from "./employee-channel-contract";
+import { waitTarget } from "./employee-calendar";
 import { saveMemory, forgetMemory, memoryVersion } from "./employee-memory";
 import { EmployeeModelError } from "./employee-model";
 import { planningRows } from "./employee-planning";
@@ -232,7 +234,9 @@ async function changeGoal(
         (w) => w.artifactId || (w.kind === "session" && w.decision),
       )) ||
     (step?.artifactId &&
-      (step.kind === "task" || ["blocked", "denied"].includes(step.state)))
+      (step.kind === "task" ||
+        step.state === "denied" ||
+        (step.state === "blocked" && step.kind !== "session")))
   )
     invalid();
   await tx.employeeMessage.update({
@@ -331,6 +335,10 @@ export async function commitTurn(
     reads: trace,
   };
   let run: EmployeeRun = s.run;
+  const channel = selectedChannel(
+    "channel" in response ? response.channel : undefined,
+    context.delivery,
+  );
   if ("reaction" in response && response.reaction) {
     // The model chooses the emoji, never the recipient or message. Commit
     // it under the current lease in the same transaction as any new work.
@@ -353,6 +361,12 @@ export async function commitTurn(
         step.kind === "schedule" &&
         (s.run.message.role !== "owner" ||
           refs.some((r) => r.type === "attachment"))
+      )
+        invalid();
+      if (
+        step.kind === "wait" &&
+        (s.run.message.role !== "owner" ||
+          Date.parse(waitTarget(step.target).until) <= Date.now())
       )
         invalid();
       if (step.kind === "session") {
@@ -421,7 +435,7 @@ export async function commitTurn(
     if (!rows) invalid();
     run = await tx.employeeRun.update({
       where: { id: s.runId },
-      data: { lane: "work" },
+      data: { lane: "work", ...(channel ? { deliveryChannel: channel } : {}) },
     });
     await tx.employeeWork.createMany({ data: rows });
     await tx.employeeWork.update({
@@ -485,6 +499,7 @@ export async function commitTurn(
       refs.length || files.length ? "" : response.answer,
       "employee",
       s.id,
+      channel,
     );
     mergeEvidence(
       refs,

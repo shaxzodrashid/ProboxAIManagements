@@ -11,7 +11,7 @@ import {
   imageEditorSelector,
   imageEditorServer,
   requestsImageEditor,
-  type ImageEditorFailure,
+  type ImageEditorDiagnostic,
 } from "./image-editor-readiness";
 import { videoSelector } from "../plugins/video-broker";
 import { contextSelector, contextServer } from "../plugins/plugin-types";
@@ -522,7 +522,7 @@ export class AppServerSession {
           const failure = await this.imageEditorReadinessFailure();
           if (failure && !this.requestedStop) {
             this.code = 1;
-            await this.emit("runner.error", { code: failure });
+            await this.emit("runner.error", failure);
             this.finish();
           }
         } finally {
@@ -615,7 +615,7 @@ export class AppServerSession {
     }
   }
 
-  private async imageEditorReadinessFailure(): Promise<ImageEditorFailure | null> {
+  private async imageEditorReadinessFailure(): Promise<ImageEditorDiagnostic | null> {
     let result: Json;
     try {
       result = await this.request(
@@ -630,24 +630,37 @@ export class AppServerSession {
         false,
       );
     } catch (error) {
-      return error instanceof Error && /timed out/i.test(error.message)
-        ? "IMAGE_EDITOR_STARTUP_TIMED_OUT"
-        : "IMAGE_EDITOR_STARTUP_FAILED";
+      return {
+        code:
+          error instanceof Error && /timed out/i.test(error.message)
+            ? "IMAGE_EDITOR_STARTUP_TIMED_OUT"
+            : "IMAGE_EDITOR_STARTUP_FAILED",
+        stage: "status_request_failed",
+      };
     }
     const server = Array.isArray(result.data)
       ? result.data
           .map(record)
           .find((status) => status.name === imageEditorServer)
       : undefined;
-    if (
-      typeof server?.toolsError === "string" &&
-      /timed out/i.test(server.toolsError)
-    )
-      return "IMAGE_EDITOR_STARTUP_TIMED_OUT";
-    if (server?.toolsError || server?.runtimeStatus === "failed")
-      return "IMAGE_EDITOR_STARTUP_FAILED";
-    if (!server || !Object.keys(record(server.tools)).length)
-      return "IMAGE_EDITOR_TOOLS_UNAVAILABLE";
+    if (!server)
+      return {
+        code: "IMAGE_EDITOR_TOOLS_UNAVAILABLE",
+        stage: "server_missing",
+      };
+    if (server.toolsError)
+      return {
+        code:
+          typeof server.toolsError === "string" &&
+          /timed out/i.test(server.toolsError)
+            ? "IMAGE_EDITOR_STARTUP_TIMED_OUT"
+            : "IMAGE_EDITOR_STARTUP_FAILED",
+        stage: "tools_error",
+      };
+    if (server.runtimeStatus === "failed")
+      return { code: "IMAGE_EDITOR_STARTUP_FAILED", stage: "runtime_failed" };
+    if (!Object.keys(record(server.tools)).length)
+      return { code: "IMAGE_EDITOR_TOOLS_UNAVAILABLE", stage: "empty_tools" };
     return null;
   }
 

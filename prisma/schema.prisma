@@ -437,12 +437,54 @@ model ProjectCreationSubmission {
 // Telegram UI state is durable; identifiers are re-authorized on every use.
 model TelegramConversation {
   userId          String   @id
+  agentChannelId  String?
   projectId       String?
   sessionId       String?
   providerId      String   @default("openai")
   model           String?
   reasoningEffort String?
   updatedAt       DateTime @updatedAt
+}
+
+// Consent is for one project agent and one verified private account link.
+// Revocation keeps earlier reply IDs distinguishable from new conversations.
+model TelegramAgentChannel {
+  id         String                  @id @default(uuid())
+  employeeId String
+  chatId     BigInt
+  verifiedAt DateTime
+  disabledAt DateTime?               @db.Timestamptz(3)
+  employee   ProjectEmployee         @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  deliveries TelegramAgentDelivery[]
+
+  @@index([chatId, disabledAt])
+  @@index([employeeId])
+}
+
+// Durable routing and Telegram receipts. Never duplicate private content.
+model TelegramAgentDelivery {
+  id          String               @id @default(uuid())
+  sequence    BigInt               @unique @default(autoincrement())
+  channelId   String
+  runId       String
+  key         String
+  kind        String
+  targetId    String
+  revision    Int
+  version     Int                  @default(0)
+  telegramIds BigInt[]             @default([])
+  contentHash String?              @db.Char(64)
+  status      String               @default("queued")
+  attempts    Int                  @default(0)
+  dueAt       DateTime             @default(now()) @db.Timestamptz(3)
+  channel     TelegramAgentChannel @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  run         EmployeeRun          @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@unique([channelId, key])
+  @@index([status, dueAt])
+  @@index([channelId, status, sequence])
+  @@index([runId, kind])
+  @@index([telegramIds], type: Gin)
 }
 
 model TelegramUpdate {
@@ -2077,10 +2119,11 @@ model LibraryInspection {
 }
 
 model ProjectEmployee {
+  telegramChannels TelegramAgentChannel[]
   // Null inherits the installation policy. An explicit "off" always wins.
   decisionProvider String?
-  decisionFallback Boolean @default(true)
-  decisionReview   Boolean @default(false)
+  decisionFallback Boolean                @default(true)
+  decisionReview   Boolean                @default(false)
 
   inboxClock   EmployeeInboxClock?
   avatar       String                @default("orbit") @db.VarChar(72)
@@ -2239,24 +2282,26 @@ model EmployeeAttachment {
 }
 
 model EmployeeRun {
-  progressDueAt  DateTime?          @db.Timestamptz(3)
-  modelLed       Boolean            @default(true) @map("pro")
-  events         EmployeeRunEvent[]
-  lane           String             @default("work")
-  id             String             @id @default(uuid())
-  topicId        String
-  messageId      String             @unique
-  initiativeId   String
-  revision       Int
-  policyRevision Int
-  status         String             @default("queued")
-  calls          Int                @default(0)
-  limit          Int                @default(0)
-  createdAt      DateTime           @default(now()) @db.Timestamptz(3)
-  updatedAt      DateTime           @updatedAt @db.Timestamptz(3)
-  topic          EmployeeTopic      @relation(fields: [topicId], references: [id], onDelete: Cascade)
-  message        EmployeeMessage    @relation(fields: [messageId], references: [id], onDelete: Cascade)
-  work           EmployeeWork[]
+  deliveryChannel    String                  @default("app")
+  telegramDeliveries TelegramAgentDelivery[]
+  progressDueAt      DateTime?               @db.Timestamptz(3)
+  modelLed           Boolean                 @default(true) @map("pro")
+  events             EmployeeRunEvent[]
+  lane               String                  @default("work")
+  id                 String                  @id @default(uuid())
+  topicId            String
+  messageId          String                  @unique
+  initiativeId       String
+  revision           Int
+  policyRevision     Int
+  status             String                  @default("queued")
+  calls              Int                     @default(0)
+  limit              Int                     @default(0)
+  createdAt          DateTime                @default(now()) @db.Timestamptz(3)
+  updatedAt          DateTime                @updatedAt @db.Timestamptz(3)
+  topic              EmployeeTopic           @relation(fields: [topicId], references: [id], onDelete: Cascade)
+  message            EmployeeMessage         @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  work               EmployeeWork[]
 
   @@unique([initiativeId, revision])
   @@index([topicId, createdAt])

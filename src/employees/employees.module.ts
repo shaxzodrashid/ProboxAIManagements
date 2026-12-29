@@ -9,5 +9,6 @@ import { EmployeesService } from "./employees.service";
   imports: [AuthModule, SessionsModule],
   controllers: [EmployeesController],
   providers: [EmployeeModel, EmployeesService, EmployeeWorker],
+  exports: [EmployeesService],
 })
 export class EmployeesModule {}

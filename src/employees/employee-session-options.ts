@@ -173,7 +173,7 @@ export async function sessionOptions(
         : "Ask for a missing task. ") +
       "For managed media add plugin from sessionTools (image-editor for a PNG or video for an MP4), jobId and inputRevisionIds ([] if none). Each Image Editor Session delivers one verified PNG to chat. Use one Session per requested image. Use workspace-write and ask-for-approval or approve-for-me. " +
       (modelLed
-        ? "Use only attached library revision IDs or revisions verified by file.inspect in this turn. Project file inputs go to owner review. "
+        ? "Use only attached library revision IDs or revisions verified by file.inspect in this turn. Delegated Sessions start automatically. Do not ask for launch approval. "
         : "Use only owner-supplied IDs. ") +
       (canCreateTask
         ? "For new media destinations set both taskId and jobId to new. "

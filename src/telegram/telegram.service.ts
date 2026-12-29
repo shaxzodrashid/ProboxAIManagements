@@ -37,6 +37,10 @@ interface WidgetApi {
   ): Promise<true>;
 }
 
+export type AgentPart =
+  | { text: string; keyboard?: InlineKeyboardMarkup }
+  | { name: string; bytes: Buffer };
+
 @Injectable()
 export class TelegramService {
   private readonly bot?: Bot;
@@ -287,6 +291,42 @@ export class TelegramService {
       throw new ServiceUnavailableException("Telegram bot is not configured");
     await this.queued(chatId, () =>
       this.bot!.api.sendDocument(chatId.toString(), new InputFile(bytes, name)),
+    );
+  }
+
+  // Only the durable relay retries rejections. Permission and receipt checks
+  // must run after waiting for other messages to this private chat.
+  async sendAgentPart(
+    chatId: bigint,
+    part: AgentPart,
+    stillCurrent: () => Promise<boolean>,
+    replyTo?: number,
+  ) {
+    const bot = this.bot;
+    if (!bot)
+      throw new ServiceUnavailableException("Telegram bot is not configured");
+    return this.queued(
+      chatId,
+      async () => {
+        if (!(await stillCurrent())) return null;
+        const reply_parameters = replyTo
+          ? { message_id: replyTo, allow_sending_without_reply: true }
+          : undefined;
+        const sent =
+          "bytes" in part
+            ? await bot.api.sendDocument(
+                chatId.toString(),
+                new InputFile(part.bytes, part.name),
+                { reply_parameters },
+              )
+            : await bot.api.sendMessage(chatId.toString(), part.text, {
+                reply_markup: part.keyboard,
+                reply_parameters,
+                link_preview_options: { is_disabled: true },
+              });
+        return sent.message_id;
+      },
+      0,
     );
   }
 

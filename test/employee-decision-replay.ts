@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { PrismaService } from "../src/prisma/prisma.service";
 import { EmployeeModel } from "../src/employees/employee-model";
+import { EmployeeWorker } from "../src/employees/employee-worker";
 import type { TurnResponse } from "../src/employees/employee-turn-contract";
 import { askOwner } from "../src/employees/employee-review";
 const request = require("supertest");
@@ -65,7 +66,7 @@ export async function replayDecisions(
   const step = (
     key: string,
     instruction: string,
-    kind: "question" | "task" = "question",
+    kind: "question" | "task" | "subagent" = "question",
   ) => ({ key, kind, instruction, title: key, dependencies: [] });
   const start = async (key: string, text: string) => {
     turn.mockResolvedValueOnce(
@@ -464,6 +465,24 @@ export async function replayDecisions(
     ).toBe("review");
     await db.employeeTopic.deleteMany({ where: { employeeId } });
 
+    turn.mockResolvedValueOnce(
+      output({
+        acceptance: "Confirm capacity and permits.",
+        steps: [
+          step("seats", "Check capacity", "subagent"),
+          step("permit", "Check permits", "subagent"),
+        ],
+      }),
+    );
+    const assignment = await send("Check the private Quasar booking.", {
+      mode: "work",
+    });
+    const worker = app.get(EmployeeWorker);
+    await worker.one();
+    turn.mockResolvedValueOnce(output({ answer: "390 seats confirmed." }));
+    await replayWake(db, worker, model, assignment.runId);
+    await db.employeeTopic.deleteMany({ where: { employeeId } });
+
     delete process.env.PROBOXAI_EMPLOYEE_MODEL_LED_PROJECTS;
     turn.mockResolvedValueOnce(output({ answer: "No outstanding work." }));
     const status = await send("How is my project going?");
@@ -487,5 +506,92 @@ export async function replayDecisions(
       await db.projectEmployee.deleteMany({
         where: { id: employeeId, ownerId, projectId },
       });
+  }
+}
+
+async function replayWake(
+  db: PrismaService,
+  worker: EmployeeWorker,
+  model: EmployeeModel,
+  runId: string,
+) {
+  const seats = { runId_key: { runId, key: "seats" } };
+  await db.employeeWork.update({
+    where: { runId_key: { runId, key: "permit" } },
+    data: {
+      state: "leased",
+      leaseUntil: new Date(Date.now() + 3600000),
+      fence: { increment: 1 },
+    },
+  });
+  expect(await worker.one()).toBe(true);
+  const pending = await db.employeeRun.findUniqueOrThrow({
+    where: { id: runId },
+  });
+  expect(pending.progressDueAt).toBeInstanceOf(Date);
+  expect(+pending.progressDueAt! - Date.now()).toBeLessThanOrEqual(15000);
+  expect(await worker.reviewProgress()).toBe(false);
+  const sweep = async () => {
+    await db.employeeRun.update({
+      where: { id: runId },
+      data: { progressDueAt: new Date(Date.now() - 60000) },
+    });
+    return worker.reviewProgress();
+  };
+  const decision = (choice: "sleep" | "wake") => ({
+    answers: [
+      { name: "wake", type: "choice" as const, choice, confidence: 0.9 },
+    ],
+    inputTokens: 5,
+    outputTokens: 1,
+  });
+  const classify = jest
+    .spyOn(model, "classify")
+    .mockResolvedValueOnce(decision("sleep"))
+    .mockResolvedValueOnce(decision("wake"));
+  const primary = jest.spyOn(model, "reviewProgress").mockResolvedValueOnce({
+    value: {
+      update: "390 seats confirmed. The permit is pending.",
+      minutes: 60,
+    },
+    inputTokens: 25,
+    outputTokens: 10,
+  });
+  try {
+    expect(await sweep()).toBe(false);
+    expect(classify).toHaveBeenCalledTimes(1);
+    expect(classify.mock.calls[0]![0]).toBe("deepmind");
+    expect(classify.mock.calls[0]![1]).toMatchObject({
+      questions: [{ name: "wake", type: "choice" }],
+      parts: [],
+      data: {
+        workers: expect.arrayContaining([
+          expect.objectContaining({ finding: "390 seats confirmed." }),
+        ]),
+      },
+    });
+    // Forcing the timer due again must not bypass a sleep on the same evidence.
+    expect(await sweep()).toBe(false);
+    expect(classify).toHaveBeenCalledTimes(1);
+    expect(primary).not.toHaveBeenCalled();
+
+    await db.employeeWork.update({
+      where: seats,
+      data: {
+        result: "390 seats confirmed. The permit is pending.",
+        digest: "seats-v2",
+      },
+    });
+    expect(await sweep()).toBe(true);
+    expect(classify).toHaveBeenCalledTimes(2);
+    for (const [, batch] of classify.mock.calls)
+      expect(JSON.stringify(batch)).not.toContain("Quasar");
+    expect(primary).toHaveBeenCalledTimes(1);
+    expect(primary.mock.calls[0]![1]).toMatchObject({
+      message: "Check the private Quasar booking.",
+    });
+  } finally {
+    classify.mockRestore();
+    primary.mockRestore();
   }
 }

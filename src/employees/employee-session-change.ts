@@ -92,6 +92,7 @@ export function sessionRevision(
     state: string;
   }[],
   keys?: string[],
+  freshSession = false,
 ) {
   const candidates = steps.filter(
     (s) => s.kind === "session" && (!keys || keys.includes(s.key)),
@@ -114,7 +115,11 @@ export function sessionRevision(
     throw new ConflictException("SESSION_SELECTION_AMBIGUOUS");
   const step = candidates[0]!;
   const target = sessionTarget(step.target, true);
-  if (step.artifactId && !(step.state === "done" && target.plugin))
+  if (
+    step.artifactId &&
+    !freshSession &&
+    !(step.state === "done" && target.plugin)
+  )
     throw new ConflictException("SESSION_SELECTION_LOCKED");
   // Legacy managed work lacks a reviewed permission mode. Never upgrade
   // such a job to a project Session or supply permissions on its behalf.

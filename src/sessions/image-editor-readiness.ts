@@ -3,18 +3,37 @@ export {
   imageEditorSelector,
 } from "../plugins/plugin-types";
 
-const failureCodes = [
-  "IMAGE_EDITOR_STARTUP_FAILED",
-  "IMAGE_EDITOR_STARTUP_TIMED_OUT",
-  "IMAGE_EDITOR_TOOLS_UNAVAILABLE",
-] as const;
+// Only fixed diagnostics may cross the Session boundary. MCP errors and
+// status responses can contain private paths, credentials or process output.
+const failureStages = {
+  IMAGE_EDITOR_STARTUP_FAILED: [
+    "status_request_failed",
+    "tools_error",
+    "runtime_failed",
+  ],
+  IMAGE_EDITOR_STARTUP_TIMED_OUT: ["status_request_failed", "tools_error"],
+  IMAGE_EDITOR_TOOLS_UNAVAILABLE: ["server_missing", "empty_tools"],
+} as const;
 
-export type ImageEditorFailure = (typeof failureCodes)[number];
+export type ImageEditorFailure = keyof typeof failureStages;
+export type ImageEditorDiagnostic = {
+  [Code in ImageEditorFailure]: {
+    code: Code;
+    stage: (typeof failureStages)[Code][number];
+  };
+}[ImageEditorFailure];
 
 export function isImageEditorFailure(
   code: unknown,
 ): code is ImageEditorFailure {
-  return failureCodes.some((failure) => failure === code);
+  return typeof code === "string" && Object.hasOwn(failureStages, code);
+}
+
+export function imageEditorFailureStage(
+  code: ImageEditorFailure,
+  stage: unknown,
+) {
+  return failureStages[code].find((value) => value === stage);
 }
 
 export function requestsImageEditor(prompt: string) {

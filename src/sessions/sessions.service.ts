@@ -16,6 +16,7 @@ import {
   employeeSessionAuthority,
 } from "../employees/employee-session-policy";
 import { validateSelection } from "../employees/employee-session-options";
+import { sessionFollowUpTarget } from "../employees/employee-session-follow-up";
 import {
   BadRequestException,
   ConflictException,
@@ -2953,7 +2954,11 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       async (tx, session) => {
         const redact = historyRedactor();
         return {
-          ...sessionResponse(session, actorId),
+          ...sessionResponse(
+            session,
+            actorId,
+            await sessionFollowUpTarget(tx, session, actorId),
+          ),
           modelChanges: await sessionModelChanges(tx, sessionId),
           turns: (
             await tx.proboxAiTurn.findMany({
@@ -3151,6 +3156,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     limit = 100,
     untilSequence?: number,
     includeArchive = false,
+    eventsOnly = false,
   ) {
     if (
       !Number.isSafeInteger(after) ||
@@ -3167,7 +3173,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       after,
       limit,
       untilSequence,
-      includeArchive ? "archive" : "forward",
+      includeArchive ? "archive" : eventsOnly ? "stream" : "forward",
     );
   }
 
@@ -3204,7 +3210,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     cursor: number | undefined,
     limit: number,
     untilSequence: number | undefined,
-    direction: "forward" | "backward" | "archive",
+    direction: "forward" | "backward" | "archive" | "stream",
   ) {
     const backward = direction === "backward",
       archive = direction === "archive";
@@ -3267,7 +3273,13 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         if (!archive) await loadLegacyTools(tx, sessionId, events);
         const nextCursor = events.at(-1)?.sequence ?? after;
         return {
-          session: sessionResponse(session, actorId),
+          session: sessionResponse(
+            session,
+            actorId,
+            direction === "stream"
+              ? undefined
+              : await sessionFollowUpTarget(tx, session, actorId),
+          ),
           events: events.map(
             archive ? archiveMetadataEventResponse : eventResponse,
           ),
@@ -3406,7 +3418,16 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             subscriber.complete();
             return;
           }
-          const batch = await this.history(actorId, sessionId, cursor, 100);
+          // SSE only sends events. Avoid recalculating Session actions on every poll.
+          const batch = await this.history(
+            actorId,
+            sessionId,
+            cursor,
+            100,
+            undefined,
+            false,
+            true,
+          );
           if (identity) await assertSessionAuthority(this.prisma, identity);
           if (stopped || Date.now() >= expiresAt) return subscriber.complete();
           for (const event of batch.events) {

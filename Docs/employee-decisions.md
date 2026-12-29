@@ -1,10 +1,10 @@
 # Decisions for project agents
 
-Each project agent belongs to one owner in one project. Its primary model handles requests, decides whether to delegate and writes the reply. An optional decision provider can suggest the target of a follow-up or compare an automatic task review. These scores cannot write replies, approve actions or replace the primary.
+Each project agent belongs to one owner in one project. Its primary model handles requests, decides whether to delegate and writes the reply. An optional decision provider can suggest a follow-up target, filter optional progress reviews or compare an automatic task review. These scores cannot write replies, approve actions or replace the primary.
 
 ## Set up a provider
 
-1. Apply migrations through `20261228030000_employee_progress` with `pnpm prisma:deploy`, regenerate the client with `pnpm prisma:generate` and build the API and all worker replicas from the same revision. Update the inbox after the API. Keep provider configuration consistent across replicas.
+1. Apply migrations through `20261229000000_telegram_project_agents` with `pnpm prisma:deploy`, regenerate the client with `pnpm prisma:generate` and build the API and all worker replicas from the same revision. Update the inbox after the API. Keep provider configuration consistent across replicas.
 2. Use the existing shared server keys and native catalog. From the built release, `pnpm check:employee` lists the default and eligible decision providers without sending prompts. It checks configuration. Actual model access depends on the provider account.
 3. In **Settings → Agents → Permissions and advanced settings → Decision provider**, select **OpenAI** or **Google DeepMind**. The named backup is on initially. Clear its checkbox to prevent sending decision evidence to that provider. Save settings. The primary model stays the same.
 4. Optionally enable **Compare automatic task reviews** under **Approve for me** with task creation delegated. This records a second opinion only. It cannot grant, deny or change an approval.
@@ -40,6 +40,14 @@ For a message with text or an image, a Google outage can trigger one OpenAI requ
 The service considers ordinary first-turn owner replies of up to 2,000 characters with two to four complete, previously displayed, source-free open questions. It skips quoted or focused replies, pending action reviews, permission requests, retries and incomplete lists. The provider sees the message, eligible files and question labels. It receives no run or step IDs. A pure answer and its unique target must both score at least 0.90 to suggest a match. The planner checks the request independently. A conflicting suggestion prompts the primary to reconsider in a read-only turn. The worker checks the lease, access, version, question and later corrections again before applying anything. The thresholds are provisional. See the [evaluation plan](employee-followup-pilot.md).
 
 Task comparison is limited to a single unguarded owner-requested task without private sources. It scores authorization, risk, audience and conflicts independently, using the current proposal and authorized context. `candidate`, `ask` and `deny` are measurements. The existing reviewer and approval checks remain authoritative. Session permissions, unattended work and external sends gain no new authority.
+
+### When the manager wakes
+
+The scheduler resumes direct owner messages, scheduled milestones and ready dependencies independently of Decisions. A worker failure still creates its normal attention item. An optional early progress review is the only wake a score can suppress. With a configured provider, a source-free subagent completion can bring this check forward to 15 seconds after completion while another worker is active. Concurrent results can share one check.
+
+The `wake` question receives worker kinds, stages and eligible complete subagent findings. It omits the brief, titles, source records, Session transcripts, memories and attachments. The worker skips classification for partial context, protected findings, unresolved issues, oversized data or identifying UUIDs. Use the normal primary review after the two-hour eligibility threshold in that case. Only one `sleep` answer with confidence of at least 0.90 can skip the review. Uncertainty or a provider outage leaves judgment with the primary. The primary alone can send an update. A reservation suppresses repeat calls on an unchanged snapshot, and a version check discards results after a cancellation or evidence change.
+
+See the [synthetic workflow results and reproduction commands](project-agent-wake-tests.md).
 
 ## Inspect and roll back
 

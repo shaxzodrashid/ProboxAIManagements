@@ -1,7 +1,10 @@
 import { Prisma, SessionEvent } from "@prisma/client";
 import { toolDisclosure } from "./tool-disclosure";
 import { archiveHash, historyJson } from "./session-history";
-import { isImageEditorFailure } from "./image-editor-readiness";
+import {
+  imageEditorFailureStage,
+  isImageEditorFailure,
+} from "./image-editor-readiness";
 import { storedRunnerFailure } from "./runner-failure";
 import { MAX_SESSION_MINUTES } from "./session-run-limits";
 import { RunnerEvent } from "./proboxai-runner.service";
@@ -153,8 +156,11 @@ export function runnerErrorPayload(payload: Record<string, unknown>) {
       ? { code, limitMinutes: minutes }
       : { code };
   }
+  if (isImageEditorFailure(code)) {
+    const stage = imageEditorFailureStage(code, payload.stage);
+    return stage ? { code, stage } : { code };
+  }
   if (
-    isImageEditorFailure(code) ||
     code === "CODEX_ASTRA_RUNTIME_UNAVAILABLE" ||
     code === "CODEX_GEMINI_MEDIA_UNAVAILABLE" ||
     code === "CODEX_PROJECT_LOGIN_REQUIRED"

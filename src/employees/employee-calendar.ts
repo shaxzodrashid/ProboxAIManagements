@@ -37,6 +37,19 @@ function instant(s: string) {
     throw invalid();
   return new Date(s).toISOString();
 }
+// A one-time barrier in the current assignment, never a recurring job.
+export function waitTarget(input: unknown) {
+  if (
+    !input ||
+    typeof input !== "object" ||
+    Array.isArray(input) ||
+    Object.keys(input).length !== 1 ||
+    !("until" in input) ||
+    typeof input.until !== "string"
+  )
+    throw invalid();
+  return { until: instant(input.until) };
+}
 function calendar(timeZone: string) {
   if (
     typeof timeZone !== "string" ||

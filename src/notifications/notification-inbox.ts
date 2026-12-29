@@ -101,6 +101,16 @@ export async function telegramNotification(
     SELECT n."eventType",source.language,source.path,
       CASE WHEN u."verifiedAt" IS NOT NULL AND u."telegramChatId"=u."telegramUserId"
         AND u."telegramChatId">0 THEN u."telegramChatId" END AS "chatId"
-    ${visible} WHERE n.id=${id} AND n."readAt" IS NULL AND n.status='PENDING' AND n.channel='telegram'`;
+    ${visible} WHERE n.id=${id} AND n."readAt" IS NULL AND n.status='PENDING' AND n.channel='telegram'
+      AND NOT EXISTS (
+        SELECT 1 FROM "TelegramAgentDelivery" d JOIN "TelegramAgentChannel" c ON c.id=d."channelId"
+        WHERE d."runId"=n.payload->>'runId' AND d.status='sent' AND c."chatId"=u."telegramChatId"
+          AND c."verifiedAt"=u."verifiedAt" AND (
+            (n."eventType" IN ('agent.report','agent.completed') AND d.kind='result') OR
+            (n."eventType" IN ('agent.review','agent.question') AND d.kind='work'
+              AND d."targetId"=n.payload->>'workId' AND d.version::text=n.payload->>'fence') OR
+            (n."eventType"='agent.session' AND d.kind='interaction' AND d."targetId"=n.payload->>'interactionId')
+          )
+      )`;
   return row;
 }

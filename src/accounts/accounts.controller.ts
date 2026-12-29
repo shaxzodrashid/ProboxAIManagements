@@ -215,9 +215,10 @@ export class AccountsController {
   @ApiTags("Telegram")
   @ApiSecurity("telegram-webhook-secret")
   @ApiOperation({
-    summary: "Receive Telegram contact, task and inline-keyboard updates",
+    summary:
+      "Receive Telegram contact, project agent, task and inline-keyboard updates",
     description:
-      "Authenticated Telegram webhook for private-chat contact verification, project/model selection, tasks, session updates and file downloads. Commands use the linked account's current permissions. Invalid or irrelevant updates receive 200.",
+      "Authenticated private-chat webhook for contact verification, project agent messages and approvals, project/model selection, tasks, session updates and files. Commands use the linked account's current permissions. Invalid or irrelevant updates receive 200.",
   })
   @ApiHeader({
     name: "x-telegram-bot-api-secret-token",
