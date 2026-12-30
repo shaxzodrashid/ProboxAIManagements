@@ -5,6 +5,7 @@ import {
   imageEditorFailureStage,
   isImageEditorFailure,
 } from "./image-editor-readiness";
+import { imageWorkerFailures } from "./session-failures";
 import { storedRunnerFailure } from "./runner-failure";
 import { MAX_SESSION_MINUTES } from "./session-run-limits";
 import { RunnerEvent } from "./proboxai-runner.service";
@@ -162,6 +163,10 @@ export function runnerErrorPayload(payload: Record<string, unknown>) {
   }
   if (
     code === "INPUT_PERMISSION_DENIED" ||
+    (typeof code === "string" && imageWorkerFailures.has(code)) ||
+    code === "MEDIA_WORKER_PROCESS_LIMIT" ||
+    code === "MEDIA_WORKER_START_FAILED" ||
+    code === "MANAGED_RUNNER_UNAVAILABLE" ||
     code === "CODEX_ASTRA_RUNTIME_UNAVAILABLE" ||
     code === "CODEX_GEMINI_MEDIA_UNAVAILABLE" ||
     code === "CODEX_PROJECT_LOGIN_REQUIRED"

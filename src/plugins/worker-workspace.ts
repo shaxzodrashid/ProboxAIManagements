@@ -8,6 +8,7 @@ import {
   workerInputPath,
 } from "./plugin-worker";
 import type { PluginActor } from "./plugin-types";
+import { WorkerStartupError } from "./worker-startup";
 
 const run = promisify(execFile);
 
@@ -165,7 +166,8 @@ export async function prepareEditorWorkspace(
         managedInputs,
       },
     );
-  } catch {
+  } catch (error) {
+    if (error instanceof WorkerStartupError) throw error;
     throw new Error(
       "The media worker cannot access the selected project directory in this session mode.",
     );

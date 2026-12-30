@@ -20,6 +20,10 @@ import {
 import { mkdir, writeFile, readFile, readdir } from "node:fs/promises";
 import { workspacePaths } from "../src/library/library-workspace";
 import { ManagedInputPermissionError } from "../src/plugins/worker-workspace";
+import { WorkerStartupError } from "../src/plugins/worker-startup";
+import { ImageEditorStartupError } from "../src/sessions/image-editor-readiness";
+import { SessionEventsService } from "../src/sessions/session-events.service";
+import { LibrarySessions } from "../src/library/library-sessions.service";
 import { ProjectPlugins } from "../src/plugins/project-plugins.service";
 import { agentConnection } from "../src/plugins/agent-plugins";
 import { setTimeout as delay } from "node:timers/promises";
@@ -6779,6 +6783,93 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       ).status,
     ).toBe("completed");
   });
+  it("queues direct jobs and follow-ups, honors cancellation and lets regular work pass a full media queue", async () => {
+    const { taskId, libraryBinding } =
+      await db.proboxAiSession.findFirstOrThrow({
+        where: { selectedProjectId: p, managedWorkspaceId: { not: null } },
+        select: { taskId: true, libraryBinding: { select: { jobId: true } } },
+      });
+    const service = app.get(SessionsService);
+    const base = { taskId, projectId: p, providerId: "openai" as const };
+    const create = (prompt: string) =>
+      service.create(owner, {
+        ...base,
+        prompt,
+        jobId: libraryBinding!.jobId,
+        sandbox: "workspace-write",
+      });
+    async function completed(id: string) {
+      for (let i = 0; i < 180; i++) {
+        const row = await db.proboxAiSession.findUniqueOrThrow({
+          where: { id },
+        });
+        if (row.status === "COMPLETED") return row;
+        if (row.status === "FAILED")
+          throw new Error(row.recoveryReason ?? "Session failed");
+        await delay(50);
+      }
+      throw new Error("Session did not finish");
+    }
+    const before = starts.length;
+    let unblock!: () => void;
+    const held = new Promise<void>((ok) => (unblock = ok));
+    simulateChild = async (opts) => {
+      if (starts.length === before + 1)
+        throw new WorkerStartupError("MEDIA_WORKER_PROCESS_LIMIT");
+      if (opts.prompt.startsWith("Hold")) await held;
+    };
+    try {
+      // Let the persisted first delay elapse without a manual dispatch or a
+      // test clock. The retry must retain both the Session and turn identity.
+      const first = await create("Start after a transient failure");
+      expect(first.status).toBe("QUEUED");
+      expect(await completed(first.id)).toMatchObject({
+        startupRetries: 1,
+        startupRetryAt: null,
+      });
+      expect(starts.slice(before).map((s) => s.turnId)).toEqual([
+        first.initialTurn!.id,
+        first.initialTurn!.id,
+      ]);
+      const busy = await Promise.all([create("Hold one"), create("Hold two")]);
+      for (let i = 0; i < 100 && starts.length < before + 4; i++)
+        await delay(25);
+      expect(starts).toHaveLength(before + 4);
+      const cancelled = await create("Never launch");
+      const key = uuid();
+      const follow = () =>
+        service.acceptFollowUp(owner, first.id, "Continue", key);
+      const receipt = await follow();
+      expect(receipt.status).toBe("QUEUED");
+      expect(await follow()).toEqual(receipt);
+      await service.interrupt(owner, cancelled.id, cancelled.initialTurn!.id);
+      const regular = await service.submitCreation(
+        { id: owner, workspaceId, roles: [], permissions: grants },
+        {
+          ...base,
+          requestId: uuid(),
+          prompt: "Normal project work",
+          sandbox: "read-only",
+        },
+      );
+      await completed(regular.sessionId);
+      expect(starts).toHaveLength(before + 5);
+      expect(starts.at(-1)!.sessionId).toBe(regular.sessionId);
+      unblock();
+      await Promise.all([
+        completed(first.id),
+        ...busy.map((s) => completed(s.id)),
+      ]);
+      expect(starts).toHaveLength(before + 6);
+      expect(starts.at(-1)!.turnId).toBe(receipt.turnId);
+      expect(
+        await db.proboxAiSession.findUnique({ where: { id: cancelled.id } }),
+      ).toMatchObject({ status: "INTERRUPTED", dispatchAttempts: 0 });
+    } finally {
+      unblock();
+      simulateChild = undefined;
+    }
+  }, 30000);
   it("uses the owner's project and independently chosen Session settings without a managed worker or file grants", async () => {
     const role = await db.role.findFirstOrThrow({
       where: { workspaceId, key: "employee-test" },
@@ -8954,6 +9045,448 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       },
     };
   }
+  it("shares two media slots across dispatchers, releases a failed start and delivers five posters once", async () => {
+    const { steps, cleanup } = await posterBatch();
+    const originalReview = reviewResponse;
+    const render = simulateChild!;
+    const before = starts.length;
+    const service = app.get(SessionsService);
+    const replica = new SessionsService(
+      db,
+      app.get(ProboxAiRunner),
+      app.get(SessionEventsService),
+      app.get(ModelCatalogService),
+      undefined,
+      app.get(LibrarySessions),
+    );
+    // Commit the entire batch before allowing either process to claim it.
+    const schedule = jest
+      .spyOn(
+        service as unknown as { scheduleCreationDispatch(): void },
+        "scheduleCreationDispatch",
+      )
+      .mockImplementation(() => {});
+    let unblock!: () => void, fail!: () => void;
+    const held = new Promise<void>((ok) => (unblock = ok));
+    const first = new Promise<void>((ok) => (fail = ok));
+    let active = 0,
+      peak = 0;
+    try {
+      plan = { steps };
+      reviewResponse = {
+        outcome: "allow",
+        reason: "authorized",
+        authorization: "explicit",
+        risk: "low",
+      };
+      simulateChild = async (opts, emit) => {
+        peak = Math.max(peak, ++active);
+        try {
+          if (starts.length === before + 1) {
+            await first;
+            throw new WorkerStartupError("MEDIA_WORKER_PROCESS_LIMIT");
+          }
+          await held;
+          return await render(opts, emit);
+        } finally {
+          active--;
+        }
+      };
+      const run = await workBrief(
+        "Export five synthetic posters for a carousel",
+      );
+      await drain();
+      const posters = () =>
+        db.employeeWork.findMany({
+          where: { runId: run.runId, kind: "session" },
+        });
+      const work = await posters();
+      expect(work).toHaveLength(5);
+      const ids = work.map((w) => w.artifactId!);
+      const sessions = () =>
+        db.proboxAiSession.findMany({
+          where: { id: { in: ids } },
+          include: { turns: true },
+          orderBy: { createdAt: "asc" },
+        });
+      expect((await sessions()).map((s) => s.status)).toEqual(
+        Array(5).fill("QUEUED"),
+      );
+      schedule.mockRestore();
+      await Promise.all([
+        service.dispatchPendingCreations(),
+        replica.dispatchPendingCreations(),
+      ]);
+      for (let i = 0; i < 100 && active !== 2; i++) await delay(25);
+      expect(active).toBe(2);
+      const initial = await sessions();
+      expect(initial.filter((s) => s.status === "RUNNING")).toHaveLength(2);
+      expect(initial.filter((s) => s.status === "QUEUED")).toHaveLength(3);
+      const firstTurn = starts[before]!;
+      const read = async () =>
+        (
+          await api()
+            .get(root + "/messages/" + run.messageId)
+            .expect(200)
+        ).body.runs.find((r: any) => r.id === run.runId);
+      expect(
+        (await read()).work.filter(
+          (w: any) => w.result === "MEDIA_SESSION_QUEUED",
+        ),
+      ).toHaveLength(3);
+      fail();
+      for (let i = 0; i < 100 && starts.length < before + 3; i++)
+        await delay(25);
+      expect(starts).toHaveLength(before + 3);
+      const retry = (await sessions()).find(
+        (s) => s.id === firstTurn.sessionId,
+      )!;
+      expect(retry).toMatchObject({
+        status: "QUEUED",
+        startupRetries: 1,
+        runOwner: null,
+        runLeaseExpiresAt: null,
+        recoveryReason: "MEDIA_WORKER_PROCESS_LIMIT",
+        stopConfirmation: "NOT_STARTED",
+        turns: [
+          { id: firstTurn.turnId, status: "QUEUED", executionStartedAt: null },
+        ],
+      });
+      expect(retry.startupRetryAt!.getTime()).toBeGreaterThan(Date.now());
+      const queued = await read();
+      expect(
+        queued.work.find((w: any) => w.id === retry.employeeWorkId),
+      ).toMatchObject({
+        state: "queued",
+        retryAt: retry.startupRetryAt!.toISOString(),
+        result: "MEDIA_WORKER_PROCESS_LIMIT",
+      });
+      expect(queued.activity).toContainEqual(
+        expect.objectContaining({
+          event: "retry",
+          workId: retry.employeeWorkId,
+          reason: "MEDIA_WORKER_PROCESS_LIMIT",
+        }),
+      );
+      await replica.reconcileExpiredRuns();
+      expect(starts).toHaveLength(before + 3);
+      unblock();
+      for (
+        let i = 0;
+        i < 100 &&
+        (await sessions()).filter((s) => s.status === "COMPLETED").length < 4;
+        i++
+      )
+        await delay(25);
+      expect(starts).toHaveLength(before + 5);
+      // Simulate recovery by a new process after the persisted delay.
+      await db.proboxAiSession.update({
+        where: { id: retry.id },
+        data: { startupRetryAt: new Date(0) },
+      });
+      await Promise.all([
+        replica.reconcileExpiredRuns(),
+        service.dispatchPendingCreations(),
+      ]);
+      for (let i = 0; i < 80; i++) {
+        await drain();
+        if ((await posters()).every((w) => w.state === "done")) break;
+        await delay(50);
+      }
+      expect(peak).toBe(2);
+      expect(starts).toHaveLength(before + 6);
+      expect(starts.at(-1)).toMatchObject({
+        sessionId: retry.id,
+        turnId: firstTurn.turnId,
+      });
+      expect(
+        (await sessions()).every(
+          (s) =>
+            s.status === "COMPLETED" &&
+            !s.recoveryReason &&
+            s.turns.length === 1,
+        ),
+      ).toBe(true);
+      expect((await posters()).map((w) => w.state)).toEqual(
+        Array(5).fill("done"),
+      );
+      expect(
+        await db.libraryRevision.count({ where: { sessionId: { in: ids } } }),
+      ).toBe(5);
+    } finally {
+      fail();
+      unblock();
+      schedule.mockRestore();
+      replica.onModuleDestroy();
+      reviewResponse = originalReview;
+      await cleanup();
+    }
+  }, 30000);
+
+  it("bounds startup retries and links a failed automatic follow-up to the actual media failure", async () => {
+    const { steps, cleanup } = await posterBatch();
+    const before = starts.length;
+    const originalReview = reviewResponse;
+    const service = app.get(SessionsService);
+    try {
+      plan = { steps: steps.slice(0, 1) };
+      reviewResponse = {
+        outcome: "allow",
+        reason: "authorized",
+        authorization: "explicit",
+        risk: "low",
+      };
+      simulateChild = async () => {
+        if (starts.length === before + 1)
+          throw new ImageEditorStartupError({
+            code: "IMAGE_EDITOR_STARTUP_TIMED_OUT",
+            stage: "tools_error",
+          });
+        throw new WorkerStartupError("MEDIA_WORKER_PROCESS_LIMIT");
+      };
+      const subject = "Export one synthetic poster for a print campaign";
+      const run = await workBrief(subject);
+      await drain();
+      const step = await db.employeeWork.findFirstOrThrow({
+        where: { runId: run.runId, kind: "session" },
+      });
+      const where = { id: step.artifactId! };
+      const read = () => db.proboxAiSession.findUniqueOrThrow({ where });
+      for (const expected of [1, 2]) {
+        for (
+          let i = 0;
+          i < 100 && (await read()).startupRetries !== expected;
+          i++
+        )
+          await delay(25);
+        const pending = await read();
+        expect(pending).toMatchObject({
+          status: "QUEUED",
+          startupRetries: expected,
+          dispatchAttempts: expected,
+        });
+        expect(+pending.startupRetryAt! - +pending.updatedAt).toBeGreaterThan(
+          expected === 1 ? 3500 : 13500,
+        );
+        await service.reconcileExpiredRuns();
+        expect(starts).toHaveLength(before + expected);
+        await db.proboxAiSession.update({
+          where,
+          data: { startupRetryAt: new Date(0) },
+        });
+        await service.dispatchPendingCreations();
+      }
+      for (let i = 0; i < 100 && (await read()).status !== "FAILED"; i++)
+        await delay(25);
+      await drain();
+      expect(await read()).toMatchObject({
+        status: "FAILED",
+        startupRetries: 2,
+        startupRetryAt: null,
+        dispatchAttempts: 3,
+        recoveryReason: "MEDIA_WORKER_PROCESS_LIMIT",
+      });
+      const errors = await db.sessionEvent.findMany({
+        where: { sessionId: where.id, type: "runner.error" },
+      });
+      expect(errors).toHaveLength(1);
+      expect(errors[0]!.rawPayload).toEqual({
+        projectionVersion: 1,
+        code: "MEDIA_WORKER_PROCESS_LIMIT",
+      });
+      expect(
+        await db.employeeWork.findUnique({ where: { id: step.id } }),
+      ).toMatchObject({
+        state: "blocked",
+        result: "MEDIA_WORKER_PROCESS_LIMIT",
+      });
+      const text = "Finish the blocked print campaign poster";
+      route(text, "revise", subject, { stepKey: step.key });
+      const reply = await brief(text);
+      await drain();
+      const inbox = (await api().get(root).expect(200)).body;
+      for (const id of [run.runId, reply.runId]) {
+        const blocked = inbox.runs
+          .find((r: any) => r.id === id)
+          .work.find((w: any) => w.state === "blocked");
+        expect(blocked).toMatchObject({
+          result: "MEDIA_WORKER_PROCESS_LIMIT",
+          href: expect.stringContaining(where.id),
+        });
+      }
+      await service.reconcileExpiredRuns();
+      expect(starts).toHaveLength(before + 3);
+      expect(
+        await db.libraryRevision.count({ where: { sessionId: where.id } }),
+      ).toBe(0);
+    } finally {
+      reviewResponse = originalReview;
+      await cleanup();
+    }
+  }, 30000);
+
+  it("never replays ambiguous, started, unconfirmed, partially written or misconfigured media work", async () => {
+    const { steps, cleanup } = await posterBatch();
+    const before = starts.length;
+    const originalReview = reviewResponse;
+    let unconfirmed: string | undefined;
+    const observation = jest
+      .spyOn(runner, "stopObservation")
+      .mockImplementation((...args: unknown[]) =>
+        args[0] === unconfirmed ? "STOP_UNCONFIRMED" : "LOCAL_EXIT_OBSERVED",
+      );
+    try {
+      plan = { steps };
+      reviewResponse = {
+        outcome: "allow",
+        reason: "authorized",
+        authorization: "explicit",
+        risk: "low",
+      };
+      simulateChild = async (opts, emit) => {
+        switch (starts.length - before) {
+          case 1:
+            // Neither stderr-looking prose nor the public fallback is proof.
+            throw new Error(
+              "fork/exec private data: resource temporarily unavailable",
+            );
+          case 2:
+            await emit({
+              type: "turn.started",
+              payload: { codexTurnId: uuid() },
+              rawLine: "",
+            });
+            break;
+          case 3:
+            await writeFile(join(opts.cwd, "partial.png"), png);
+            break;
+          case 4:
+            unconfirmed = opts.sessionId;
+            break;
+          case 5:
+            throw new ImageEditorStartupError({
+              code: "IMAGE_EDITOR_TOOLS_UNAVAILABLE",
+              stage: "server_missing",
+            });
+        }
+        throw new WorkerStartupError("MEDIA_WORKER_PROCESS_LIMIT");
+      };
+      const run = await workBrief(
+        "Prepare five posters with distinct failure conditions",
+      );
+      const all = () =>
+        db.proboxAiSession.findMany({
+          where: { id: { in: starts.slice(before).map((s) => s.sessionId) } },
+        });
+      for (let i = 0; i < 80; i++) {
+        await drain();
+        if ((await all()).filter((s) => s.status === "FAILED").length === 5)
+          break;
+        await delay(50);
+      }
+      await app.get(SessionsService).reconcileExpiredRuns();
+      await drain();
+      const rows = await all();
+      expect(rows).toHaveLength(5);
+      expect(
+        rows.every(
+          (s) =>
+            s.status === "FAILED" &&
+            !s.startupRetryAt &&
+            s.startupRetries === 0,
+        ),
+      ).toBe(true);
+      expect(rows.find((s) => s.id === unconfirmed)?.stopConfirmation).toBe(
+        "STOP_UNCONFIRMED",
+      );
+      expect(starts).toHaveLength(before + 5);
+      const inbox = (
+        await api()
+          .get(root + "/messages/" + run.messageId)
+          .expect(200)
+      ).body;
+      expect(JSON.stringify(inbox)).not.toContain("private data");
+      const results = inbox.runs
+        .find((r: any) => r.id === run.runId)
+        .work.map((w: any) => w.result);
+      expect(results).toContain("MANAGED_RUNNER_UNAVAILABLE");
+      expect(results).toContain("IMAGE_EDITOR_TOOLS_UNAVAILABLE");
+    } finally {
+      observation.mockRestore();
+      reviewResponse = originalReview;
+      await cleanup();
+    }
+  }, 30000);
+
+  it("honors cancellation and revalidates the assignment before a delayed startup retry", async () => {
+    const { steps, cleanup } = await posterBatch();
+    const before = starts.length;
+    const originalReview = reviewResponse;
+    const service = app.get(SessionsService);
+    try {
+      plan = { steps: steps.slice(0, 2) };
+      reviewResponse = {
+        outcome: "allow",
+        reason: "authorized",
+        authorization: "explicit",
+        risk: "low",
+      };
+      simulateChild = async () => {
+        throw new WorkerStartupError("MEDIA_WORKER_PROCESS_LIMIT");
+      };
+      await workBrief(
+        "Create two posters for cancellation and permission checks",
+      );
+      const pending = () =>
+        db.proboxAiSession.findMany({
+          where: { id: { in: starts.slice(before).map((s) => s.sessionId) } },
+          orderBy: { createdAt: "asc" },
+        });
+      for (let i = 0; i < 80; i++) {
+        await drain();
+        if ((await pending()).filter((s) => s.startupRetryAt).length === 2)
+          break;
+        await delay(50);
+      }
+      const [cancelled, changed] = await pending();
+      expect(cancelled?.startupRetryAt).toBeInstanceOf(Date);
+      expect(changed?.startupRetryAt).toBeInstanceOf(Date);
+      await service.interrupt(
+        owner,
+        cancelled!.id,
+        cancelled!.creationInitialTurnId!,
+      );
+      await db.employeeWork.update({
+        where: { id: changed!.employeeWorkId! },
+        data: { digest: "changed" },
+      });
+      await db.proboxAiSession.update({
+        where: { id: changed!.id },
+        data: { startupRetryAt: new Date(0) },
+      });
+      await service.reconcileExpiredRuns();
+      for (let i = 0; i < 100 && (await pending())[1]?.status !== "FAILED"; i++)
+        await delay(25);
+      expect(await pending()).toMatchObject([
+        {
+          status: "INTERRUPTED",
+          startupRetryAt: null,
+          stopConfirmation: "NOT_STARTED",
+        },
+        {
+          status: "FAILED",
+          startupRetryAt: null,
+          recoveryReason: "AUTHORIZATION_LOST",
+        },
+      ]);
+      await drain();
+      expect(starts).toHaveLength(before + 2);
+    } finally {
+      reviewResponse = originalReview;
+      await cleanup();
+    }
+  }, 30000);
+
   it("persists an input access failure before a turn and blocks the linked work without retrying", async () => {
     const { steps, cleanup } = await posterBatch();
     const before = starts.length;

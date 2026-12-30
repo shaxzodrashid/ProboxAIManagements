@@ -4,6 +4,15 @@ import { mediaFile, type Delegation } from "../employees/employee-tools";
 import { inspectMedia } from "../employees/employee-output";
 import { pluginProfileMismatch } from "../plugins/plugin-types";
 import { ManagedInputPermissionError } from "../plugins/worker-workspace";
+import { WorkerStartupError } from "../plugins/worker-startup";
+import { imageWorkerFailures } from "./session-failures";
+import { ImageEditorStartupError } from "./image-editor-readiness";
+import {
+  mediaConcurrency,
+  mediaSlotAvailable,
+  queueStartupRetry,
+  type StartupIssue,
+} from "./media-dispatch";
 import {
   captureInteraction,
   claimInteraction,
@@ -149,6 +158,11 @@ function turnInputs(session: {
   return modelInputs(session.providerId, model, entry?.inputModalities);
 }
 
+const dispatchableTurn = Prisma.sql`
+  t.status = 'QUEUED' AND t."executionStartedAt" IS NULL AND
+  (t."durableDispatch" OR
+    (s."creationRequestId" IS NOT NULL AND s."creationInitialTurnId" IS NOT NULL AND t.id = s."creationInitialTurnId"))`;
+
 @Injectable()
 export class SessionsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(SessionsService.name);
@@ -157,6 +171,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
   private recoveryBusy = false;
   private creationDispatchBusy = false;
   private creationDispatchRequested = false;
+  private readonly retryWakeups = new Set<NodeJS.Timeout>();
   constructor(
     private readonly prisma: PrismaService,
     private readonly runner: ProboxAiRunner,
@@ -757,6 +772,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           dto.mode,
           attachmentPrompt(dto.prompt, attachmentPaths),
         );
+        const immediate = start && !creation && !managedWorkspaceId;
         const session = await tx.proboxAiSession.create({
           data: {
             id: sessionId,
@@ -784,12 +800,12 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             sandbox,
             permissionMode: dto.permissionMode,
             ...sessionModelFields(selection),
-            status:
-              start && !creation ? SessionStatus.RUNNING : SessionStatus.QUEUED,
-            startedAt: start && !creation ? now : null,
-            runOwner: start && !creation ? this.owner : null,
-            runLeaseExpiresAt:
-              start && !creation ? new Date(now.getTime() + 60000) : null,
+            status: immediate ? SessionStatus.RUNNING : SessionStatus.QUEUED,
+            startedAt: immediate ? now : null,
+            runOwner: immediate ? this.owner : null,
+            runLeaseExpiresAt: immediate
+              ? new Date(now.getTime() + 60000)
+              : null,
             stopConfirmation: "NOT_STARTED",
           },
         });
@@ -815,6 +831,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
                 ...protectedInput!,
                 ...(attachmentPaths.length ? { attachmentPaths } : {}),
                 status: TurnStatus.QUEUED,
+                durableDispatch: !!managedWorkspaceId,
                 requestedById: actorId,
                 executionPermission: "sessions.create",
               },
@@ -846,9 +863,11 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       creation?.requestId,
       files,
     );
-    if (creation && accepted.created) this.scheduleCreationDispatch();
-    else if (!creation && accepted.turn)
-      this.launchAccepted(accepted.session.id, accepted.turn.id);
+    if (accepted.created && accepted.turn) {
+      if (creation || accepted.session.managedWorkspaceId)
+        this.scheduleCreationDispatch();
+      else this.launchAccepted(accepted.session.id, accepted.turn.id);
+    }
     return {
       ...sessionResponse(accepted.session, actorId),
       initialTurn: accepted.turn ? turnResponse(accepted.turn) : null,
@@ -869,82 +888,91 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       );
     });
   }
+  private dispatchCandidates(media: boolean) {
+    // Separate scans keep a full media queue from hiding regular Sessions.
+    // A retry rejoins at its due time. Follow-ups use the turn's enqueue time.
+    return this.prisma.$queryRaw<Array<{ id: string; turnId: string }>>`
+      SELECT s.id, t.id AS "turnId" FROM "ProboxAiSession" s
+      JOIN "ProboxAiTurn" t ON t."sessionId"=s.id
+      WHERE s.status='QUEUED' AND s."stopConfirmation"='NOT_STARTED'
+        AND s."interruptRequestedAt" IS NULL
+        AND (s."managedWorkspaceId" IS NOT NULL) = ${media}
+        AND (${process.env.PROBOXAI_EMPLOYEE_PROCESS_ONLY !== "true"} OR s."employeeWorkId" IS NOT NULL)
+        AND (s."runLeaseExpiresAt" IS NULL OR s."runLeaseExpiresAt" <= statement_timestamp())
+        AND (s."startupRetryAt" IS NULL OR s."startupRetryAt" <= statement_timestamp())
+        AND ${dispatchableTurn}
+      ORDER BY COALESCE(s."startupRetryAt", t."startedAt"), t.id
+      LIMIT ${media ? mediaConcurrency : 100}`;
+  }
+
   async dispatchPendingCreations() {
     // Also dispatches explicitly opted-in REST follow-ups after safe lease
     // recovery. Keep the existing method name for internal callers.
     if (this.creationDispatchBusy) return;
     this.creationDispatchBusy = true;
     try {
-      const rows = await this.prisma.proboxAiSession.findMany({
-        where: {
-          ...(process.env.PROBOXAI_EMPLOYEE_PROCESS_ONLY === "true"
-            ? { employeeWorkId: { not: null } }
-            : {}),
-          OR: [
-            {
-              creationRequestId: { not: null },
-              creationInitialTurnId: { not: null },
-            },
-            {
-              turns: {
-                some: {
-                  durableDispatch: true,
-                  status: "QUEUED",
-                  executionStartedAt: null,
-                },
+      const [media, ordinary] = await Promise.all([
+        this.dispatchCandidates(true),
+        this.dispatchCandidates(false),
+      ]);
+      for (const row of [...media, ...ordinary]) {
+        const claim = await this.prisma.$transaction(
+          async (tx) => {
+            await this.lockRun(tx, row.id);
+            const now = await this.databaseNow(tx);
+            const session = await tx.proboxAiSession.findUnique({
+              where: { id: row.id },
+            });
+            if (
+              !session ||
+              session.status !== "QUEUED" ||
+              session.stopConfirmation !== "NOT_STARTED" ||
+              session.interruptRequestedAt ||
+              (session.startupRetryAt && session.startupRetryAt > now) ||
+              (session.runLeaseExpiresAt && session.runLeaseExpiresAt > now)
+            )
+              return null;
+            const turn = await tx.proboxAiTurn.findFirst({
+              where: {
+                id: row.turnId,
+                sessionId: session.id,
+                status: "QUEUED",
+                executionStartedAt: null,
+                OR: [
+                  { durableDispatch: true },
+                  ...(session.creationRequestId && session.creationInitialTurnId
+                    ? [{ id: session.creationInitialTurnId }]
+                    : []),
+                ],
               },
-            },
-          ],
-          status: "QUEUED",
-          stopConfirmation: "NOT_STARTED",
-        },
-        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-        take: 100,
-        select: { id: true },
-      });
-      for (const row of rows) {
-        const claim = await this.prisma.$transaction(async (tx) => {
-          await this.lockRun(tx, row.id);
-          const now = await this.databaseNow(tx);
-          const session = await tx.proboxAiSession.findUnique({
-            where: { id: row.id },
-          });
-          if (
-            !session ||
-            session.status !== "QUEUED" ||
-            session.stopConfirmation !== "NOT_STARTED" ||
-            (session.runLeaseExpiresAt && session.runLeaseExpiresAt > now)
-          )
-            return null;
-          const turn = await tx.proboxAiTurn.findFirst({
-            where: {
+            });
+            if (!turn) return null;
+            if (session.managedWorkspaceId && !(await mediaSlotAvailable(tx)))
+              return null;
+            await tx.proboxAiSession.update({
+              where: { id: session.id },
+              data: {
+                status: "RUNNING",
+                startupRetryAt: null,
+                recoveryReason: null,
+                runOwner: this.owner,
+                runLeaseExpiresAt: new Date(now.getTime() + 60000),
+                startedAt: session.startedAt ?? now,
+                dispatchAttempts: { increment: 1 },
+                lastDispatchAt: now,
+              },
+            });
+            await this.stateEvent(tx, session.id, turn.id);
+            return {
               sessionId: session.id,
-              status: "QUEUED",
-              executionStartedAt: null,
-              OR: [
-                { durableDispatch: true },
-                ...(session.creationRequestId && session.creationInitialTurnId
-                  ? [{ id: session.creationInitialTurnId }]
-                  : []),
-              ],
-            },
-          });
-          if (!turn) return null;
-          await tx.proboxAiSession.update({
-            where: { id: session.id },
-            data: {
-              status: "RUNNING",
-              runOwner: this.owner,
-              runLeaseExpiresAt: new Date(now.getTime() + 60000),
-              startedAt: session.startedAt ?? now,
-              dispatchAttempts: { increment: 1 },
-              lastDispatchAt: now,
-            },
-          });
-          await this.stateEvent(tx, session.id, turn.id);
-          return { sessionId: session.id, turnId: turn.id };
-        });
-        if (claim) this.launchAccepted(claim.sessionId, claim.turnId);
+              turnId: turn.id,
+              media: !!session.managedWorkspaceId,
+            };
+          },
+          { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+        );
+        if (claim)
+          this.launchAccepted(claim.sessionId, claim.turnId, claim.media);
       }
     } finally {
       this.creationDispatchBusy = false;
@@ -955,12 +983,16 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private launchAccepted(sessionId: string, turnId: string) {
+  private launchAccepted(sessionId: string, turnId: string, media = false) {
     // The DB acceptance commits first. A duplicate request never enters this path.
     setImmediate(() => {
-      void this.runAcceptedTurn(sessionId, turnId).catch(() =>
-        this.logger.error(`Unable to finish accepted turn ${turnId}`),
-      );
+      void this.runAcceptedTurn(sessionId, turnId)
+        .catch(() =>
+          this.logger.error(`Unable to finish accepted turn ${turnId}`),
+        )
+        .finally(() => {
+          if (media) this.scheduleCreationDispatch();
+        });
     });
   }
 
@@ -1063,7 +1095,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     selection?: TurnSelection,
     attachments?: IncomingAttachment[],
   ) {
-    const accepted = await this.acceptTurn(
+    return this.acceptTurn(
       sessionId,
       prompt,
       actorId,
@@ -1073,8 +1105,6 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       selection,
       attachments,
     );
-    if (accepted.created) this.launchAccepted(sessionId, accepted.turn.id);
-    return acceptanceResponse(accepted.turn);
   }
 
   async acceptTelegramTurn(
@@ -1087,7 +1117,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     mode?: SessionTurnMode,
     attachments?: IncomingAttachment[],
   ) {
-    const accepted = await this.acceptTurn(
+    return this.acceptTurn(
       sessionId,
       prompt,
       actorId,
@@ -1097,8 +1127,6 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       undefined,
       attachments,
     );
-    if (accepted.created) this.launchAccepted(sessionId, accepted.turn.id);
-    return acceptanceResponse(accepted.turn);
   }
 
   async turnByRequest(actorId: string, sessionId: string, requestId: string) {
@@ -1189,7 +1217,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       hash.update(customMode ? JSON.stringify({ mode, prompt }) : prompt);
     }
     const inputHash = hash.digest("hex");
-    return this.transaction(
+    const accepted = await this.transaction(
       async (tx) => {
         await this.lockRun(tx, sessionId);
         const now = await this.databaseNow(tx);
@@ -1383,10 +1411,11 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           );
         }
         validateGoalObjective(mode, attachmentPrompt(prompt, attachmentPaths));
+        const queued = !!session.managedWorkspaceId;
         await tx.proboxAiSession.update({
           where: { id: sessionId },
           data: {
-            status: SessionStatus.RUNNING,
+            status: queued ? SessionStatus.QUEUED : SessionStatus.RUNNING,
             // Freeze the current input policy for this turn and its live edits,
             // even when the caller keeps the previous model and effort.
             ...(hasSelection
@@ -1398,9 +1427,11 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             ...(permissionMode === undefined ? {} : { permissionMode }),
             ...(sandbox === undefined ? {} : { sandbox: nextSandbox }),
             endedAt: null,
-            startedAt: session.startedAt ?? now,
-            runOwner: this.owner,
-            runLeaseExpiresAt: new Date(now.getTime() + 60000),
+            startedAt: session.startedAt ?? (queued ? null : now),
+            runOwner: queued ? null : this.owner,
+            runLeaseExpiresAt: queued ? null : new Date(now.getTime() + 60000),
+            startupRetries: 0,
+            startupRetryAt: null,
             stopConfirmation: "NOT_STARTED",
             recoveryReason: null,
             interruptRequestedAt: null,
@@ -1462,7 +1493,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
               ? "sessions.create"
               : "sessions.manage",
             status: TurnStatus.QUEUED,
-            durableDispatch: !telegram,
+            durableDispatch: queued || !telegram,
           },
         });
         await tx.task.update({
@@ -1485,11 +1516,16 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             },
           );
         await this.stateEvent(tx, sessionId, turn.id);
-        return { turn, created: true };
+        return { turn, created: true, queued };
       },
       requestId,
       files,
     );
+    if (accepted.created) {
+      if (accepted.queued) this.scheduleCreationDispatch();
+      else this.launchAccepted(sessionId, accepted.turn.id);
+    }
+    return acceptanceResponse(accepted.turn);
   }
 
   private async transaction<T>(
@@ -1698,6 +1734,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     const { session, turn, executionPrompt, mode, managedGeneration } = claimed;
     let managedCheckpoint: Prisma.InputJsonObject | undefined;
     let managedFailure: string | null = null;
+    let startup: StartupIssue | undefined;
+    let executionObserved = false;
     let failed = false;
     let code = -1;
     const heartbeat = setInterval(() => {
@@ -1863,6 +1901,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
               : undefined,
         },
         async (event) => {
+          if (event.type !== "runner.stderr") executionObserved = true;
           if (["turn.failed", "error", "runner.error"].includes(event.type))
             failed = true;
           await this.recordEvent(sessionId, turnId, event);
@@ -1897,34 +1936,55 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       failed = true;
       if (
         session.managedWorkspaceId &&
+        managedFailure === "MANAGED_RUNNER_UNAVAILABLE" &&
+        (failure instanceof WorkerStartupError ||
+          failure instanceof ImageEditorStartupError)
+      ) {
+        startup =
+          failure instanceof WorkerStartupError
+            ? { code: failure.code }
+            : failure.diagnostic;
+        // Keep an empty checkpoint for revalidation by the next generation.
+        // Failure to inspect the workspace always disables automatic replay.
+        if (
+          this.runner.stopObservation(sessionId, turnId) !== "STOP_UNCONFIRMED"
+        )
+          managedCheckpoint = await this.library!.snapshot(
+            session.managedWorkspaceId,
+          ).catch(() => undefined);
+        managedFailure =
+          failure instanceof WorkerStartupError ? failure.code : null;
+      } else if (
+        session.managedWorkspaceId &&
         failure instanceof ManagedInputPermissionError
       )
         managedFailure = "INPUT_PERMISSION_DENIED";
       else if (
         claimed.employeeTool?.tool === "image-editor" &&
         failure instanceof Error &&
-        /^IMAGE_(?:EDITOR|MODEL)_[A-Z_]+$/.test(failure.message)
+        imageWorkerFailures.has(failure.message)
       )
         managedFailure = failure.message;
-      await this.recordEvent(sessionId, turnId, {
-        type: "runner.error",
-        payload:
-          failure instanceof AstraRuntimeError
-            ? { code: "CODEX_ASTRA_RUNTIME_UNAVAILABLE" }
-            : failure instanceof GeminiRuntimeError
-              ? { code: "CODEX_GEMINI_MEDIA_UNAVAILABLE" }
-              : managedFailure === "INPUT_PERMISSION_DENIED" ||
-                  managedFailure?.startsWith("IMAGE_")
-                ? { code: managedFailure }
-                : failure instanceof RunnerRequestError && failure.failure
-                  ? { failure: failure.failure }
-                  : {},
-        rawLine: "",
-      }).catch(() => undefined);
+      if (!startup)
+        await this.recordEvent(sessionId, turnId, {
+          type: "runner.error",
+          payload:
+            failure instanceof AstraRuntimeError
+              ? { code: "CODEX_ASTRA_RUNTIME_UNAVAILABLE" }
+              : failure instanceof GeminiRuntimeError
+                ? { code: "CODEX_GEMINI_MEDIA_UNAVAILABLE" }
+                : managedFailure === "INPUT_PERMISSION_DENIED" ||
+                    managedFailure?.startsWith("IMAGE_")
+                  ? { code: managedFailure }
+                  : failure instanceof RunnerRequestError && failure.failure
+                    ? { failure: failure.failure }
+                    : {},
+          rawLine: "",
+        }).catch(() => undefined);
     } finally {
       clearInterval(heartbeat);
     }
-    await this.prisma.$transaction(async (tx) => {
+    const retryDelay = await this.prisma.$transaction(async (tx) => {
       await this.lockRun(tx, sessionId);
       const now = await this.databaseNow(tx);
       const current = await tx.proboxAiSession.findUnique({
@@ -1945,13 +2005,49 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       const observation =
         this.runner.stopObservation?.(sessionId, turnId) ??
         (code >= 0 ? "LOCAL_EXIT_OBSERVED" : "STOP_UNCONFIRMED");
-      if (managedCheckpoint)
-        await this.library!.finish(
+      const saved = managedCheckpoint
+        ? await this.library!.finish(
+            tx,
+            sessionId,
+            managedGeneration!,
+            managedCheckpoint,
+          )
+        : undefined;
+      if (startup) {
+        if (
+          !executionObserved &&
+          saved?.count === 1 &&
+          managedCheckpoint?.files === 0 &&
+          managedCheckpoint.bytes === 0
+        ) {
+          const delay = await queueStartupRetry(
+            tx,
+            current,
+            active,
+            startup.code,
+            observation,
+            now,
+          );
+          if (delay) {
+            await this.stateEvent(tx, sessionId, turnId);
+            return delay;
+          }
+        }
+        const event = { type: "runner.error", payload: startup, rawLine: "" };
+        const archived = archiveRunnerEvent(event);
+        await appendSessionEvent(
           tx,
           sessionId,
-          managedGeneration!,
-          managedCheckpoint,
+          turnId,
+          event.type,
+          safeRunnerEvent(event).payload,
+          {
+            payload: archived,
+            hash: archiveHash(archived),
+            policyVersion: SESSION_ARCHIVE_POLICY_VERSION,
+          },
         );
+      }
       await this.terminal(
         tx,
         current,
@@ -1966,6 +2062,14 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         now,
       );
     });
+    if (retryDelay) {
+      // This is only a wakeup. The DB is authoritative after a restart.
+      const timer = setTimeout(() => {
+        this.retryWakeups.delete(timer);
+        this.scheduleCreationDispatch();
+      }, retryDelay);
+      this.retryWakeups.add(timer.unref());
+    }
   }
 
   private async terminal(
@@ -1992,6 +2096,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       data: {
         status,
         endedAt: now,
+        startupRetryAt: null,
         runOwner: null,
         runLeaseExpiresAt: null,
         stopConfirmation,
@@ -2485,6 +2590,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         permissionMode: true,
         stopConfirmation: true,
         recoveryReason: true,
+        startupRetryAt: true,
+        startupRetries: true,
       },
     });
     const t = turnId
@@ -2501,6 +2608,12 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       ...(s.permissionMode ? { permissionMode: s.permissionMode } : {}),
       stopConfirmation: s.stopConfirmation,
       recoveryReason: s.recoveryReason,
+      ...(s.startupRetryAt
+        ? {
+            startupRetryAt: s.startupRetryAt.toISOString(),
+            startupRetries: s.startupRetries,
+          }
+        : {}),
     });
   }
   private async aggregateTask(tx: Prisma.TransactionClient, taskId: string) {
@@ -2881,6 +2994,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
   }
   onModuleDestroy() {
     if (this.recoveryTimer) clearInterval(this.recoveryTimer);
+    for (const timer of this.retryWakeups) clearTimeout(timer);
+    this.retryWakeups.clear();
   }
   async reconcileExpiredRuns() {
     if (this.recoveryBusy) return;
@@ -2888,7 +3003,15 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     try {
       const rows = await this.prisma.$queryRaw<
         Array<{ id: string }>
-      >`SELECT s.id FROM "ProboxAiSession" s WHERE (${process.env.PROBOXAI_EMPLOYEE_PROCESS_ONLY !== "true"} OR s."employeeWorkId" IS NOT NULL) AND s.status IN ('QUEUED','RUNNING') AND (s."runLeaseExpiresAt" IS NULL OR s."runLeaseExpiresAt" <= clock_timestamp()) AND (s.status = 'RUNNING' OR EXISTS (SELECT 1 FROM "ProboxAiTurn" t WHERE t."sessionId" = s.id AND t.status IN ('QUEUED','RUNNING'))) LIMIT 100`;
+      >`SELECT s.id FROM "ProboxAiSession" s
+        WHERE (${process.env.PROBOXAI_EMPLOYEE_PROCESS_ONLY !== "true"} OR s."employeeWorkId" IS NOT NULL)
+          AND s.status IN ('QUEUED','RUNNING')
+          AND (s."runLeaseExpiresAt" IS NULL OR s."runLeaseExpiresAt" <= clock_timestamp())
+          AND (s.status = 'RUNNING' OR EXISTS (
+            SELECT 1 FROM "ProboxAiTurn" t WHERE t."sessionId" = s.id
+              AND t.status IN ('QUEUED','RUNNING')
+              AND (s."stopConfirmation" <> 'NOT_STARTED' OR NOT (${dispatchableTurn}))
+          )) LIMIT 100`;
       for (const row of rows)
         await this.prisma.$transaction(async (tx) => {
           await this.lockRun(tx, row.id);
@@ -2918,6 +3041,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
               (s.creationRequestId &&
                 active[0]!.id === s.creationInitialTurnId))
           ) {
+            if (s.status === "QUEUED") return;
             await tx.proboxAiSession.update({
               where: { id: s.id },
               data: {
@@ -2928,8 +3052,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
                 recoveryReason: null,
               },
             });
-            if (s.status !== "QUEUED")
-              await this.stateEvent(tx, s.id, active[0]!.id);
+            await this.stateEvent(tx, s.id, active[0]!.id);
             return;
           }
           await this.terminal(

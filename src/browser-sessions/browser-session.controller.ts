@@ -132,10 +132,10 @@ const routes = {
     `${task}/(?:comments|audit|operations/${id}|shared-state|sharing|sharing-operations/${id}|shared-(?:content|comments|history))`,
     `${board}(?:/edit|/audit|/operations/${id})?`,
     `${deadline}(?:/edit|/audit|/operations/${id})?`,
-    `${employee}(?:/runs|/search|/messages/${id}|/attachments/${id}|/memories|/avatar/[a-f0-9]{64})?`,
+    `${employee}(?:/runs|/search|/messages/${id}|/attachments/${id}(?:/thumbnail)?|/memories|/avatar/[a-f0-9]{64})?`,
     `${project}/files(?:/download|/preview|/upload-configuration|/layer-inspection(?:/preview|/pick-map)?)?`,
     `${project}/(?:trash(?:/${id})?|file-operations/${id}|protected-file-types)`,
-    `${library}(?:/recovery|/choices|/entries(?:/${id})?|/operations/${id}|/revisions/${id}(?:/download|/preview|/notes|/inspection)?)?`,
+    `${library}(?:/recovery|/choices|/entries(?:/${id})?|/operations/${id}|/revisions/${id}(?:/download|/preview|/thumbnail|/notes|/inspection)?)?`,
     `${plugins}(?:/video/policy|/catalog(?:/[a-zA-Z0-9_.-]+(?:@|%40)[a-zA-Z0-9_.-]+)?|/${id}/capabilities|/attempts/${id})?`,
   ],
   HEAD: [`${project}/files/(?:download|preview)`],
@@ -435,12 +435,14 @@ export class BrowserSessionController {
         Authorization: `Bearer ${identity.accessToken}`,
         Accept: streaming
           ? "text/event-stream"
-          : path.startsWith("profiles/") ||
-              path.includes("/employee/avatar/") ||
-              (path.startsWith("users/me/avatar-uploads/") &&
-                path.endsWith("/content"))
-            ? "image/png"
-            : "application/json",
+          : path.endsWith("/thumbnail")
+            ? "image/webp"
+            : path.startsWith("profiles/") ||
+                path.includes("/employee/avatar/") ||
+                (path.startsWith("users/me/avatar-uploads/") &&
+                  path.endsWith("/content"))
+              ? "image/png"
+              : "application/json",
       };
       for (const key of ["if-match", "last-event-id"]) {
         const value = req.headers[key];

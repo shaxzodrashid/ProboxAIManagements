@@ -574,6 +574,38 @@ export class LibraryAssets {
       true,
     );
   }
+  async thumbnailSource(a: string, p: string, id: string) {
+    const r = await this.catalog.scope(a, p, (tx) =>
+      availableRevision(tx, p, id),
+    );
+    return {
+      name: r.requestedName,
+      size: r.size,
+      sha256: r.sha256,
+      open: () => this.storage.openStream(r.objectKey),
+      // Reuse the worker's small PNG on a cold cache. Old or still-pending
+      // revisions without one can be rendered from their verified source.
+      raster: async () => {
+        const preview = await this.catalog.db.libraryPreview.findUnique({
+          where: { revisionId: r.id },
+        });
+        const key = preview?.objectKey;
+        if (preview?.state !== "ready" || !key) return;
+        const digest = key.split("/").at(-1);
+        if (
+          !digest ||
+          !/^[a-f0-9]{64}$/.test(digest) ||
+          key !== `previews/${r.id}/${digest}`
+        )
+          return;
+        const length = (await this.storage.headObject(key)).ContentLength;
+        if (!length || length > 3 * 1024 ** 2 || length >= r.size) return;
+        const bytes = await this.storage.getObject(key);
+        if (bytes.length !== length || hash(bytes) !== digest) throw missing();
+        return bytes;
+      },
+    };
+  }
   async streamDownload(
     a: string,
     p: string,

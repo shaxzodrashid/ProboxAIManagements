@@ -149,7 +149,35 @@ Message and schedule keys are UUIDv4. Reusing a key with different input returns
 
 For both the inbox and an anchored message, request `view=conversation` or `view=settings`. Omit the view for the combined snapshot. Keep the returned `cursor` with its owner, project, view and anchor. The existing `sinceVersion` check remains available.
 
+For an initial `view=conversation` read, the API can reuse the recent messages, reply links, queue order and open count from [private Redis](redis-and-task-views.md). Each read checks membership and permissions in PostgreSQL first. The cache key includes the workspace, owner, project, agent and authorized conversation cursor, so a new revision takes effect immediately. Entries expire after 30 seconds. The API reads work results, evidence, attachment access and deadlines live. Anchored messages, deltas and timed refreshes bypass the cache. If Redis is disabled or unavailable, PostgreSQL serves the request.
+
 Use the [browser ticket and socket protocol](../README.md#always-on-agent-inbox-updates) to learn when to read again. Pass the last applied cursor as `after`. Apply a delta only when its `base` matches that cursor. Replace the snapshot on a full response, a missing local row in the new order or a change of scope. Recheck a timed run at `refreshAt` relative to `serverTime` by passing its ID in `refreshRuns`. See the [app2 upgrade procedure](release-0.9.0-rollout.md) for the migration and reverse proxy.
+
+On leaving the conversation, the browser keeps one unanchored snapshot in memory for up to 30 seconds. Returning to the same project sends its cursor and waits for an authorized response before displaying messages. A login or identity change clears that snapshot. Session, input revision and interaction checks for the current conversation run in batches within the same database transaction.
+
+## Inbox thumbnails and original files
+
+The inbox requests WebP images or video posters for galleries near the viewport. Each preview has a maximum edge of 512 pixels. Opening the viewer, playing a video or choosing **Download** uses the original file. A missing preview leaves the original available to authorized users.
+
+| Source         | Preview GET under `/projects/:projectId` | Original GET under `/projects/:projectId` |
+| -------------- | ---------------------------------------- | ----------------------------------------- |
+| Private upload | `/employee/attachments/:id/thumbnail`    | `/employee/attachments/:id`               |
+| Project File   | `/library/revisions/:id/thumbnail`       | `/library/revisions/:id/download`         |
+
+Deploy the API before the frontend. Video posters require FFmpeg with the `libwebp` encoder on the API host. Set `PROBOXAI_THUMBNAIL_FFMPEG` if the service cannot find `ffmpeg` on its path. With Redis configured, the API caches generated thumbnails for one hour, scoped by workspace, viewer, project, source and file digest. It checks access on each request. A cold request can read the original from storage to generate a preview. The browser receives only the WebP bytes for that request.
+
+### Local inbox measurements
+
+The local HTTP fixture used PostgreSQL, Redis, a test identity, 60 messages and ten visible completed sessions. Each session had a task, library job, checkpoint and one input revision. The table shows 31 alternating reads per variant after five warm-ups. These measurements exclude the browser, production networking and separate media requests.
+
+| Conversation read             |   Median |      p95 | SQL statements | Response bytes |
+| ----------------------------- | -------: | -------: | -------------: | -------------: |
+| Previous implementation       | 52.61 ms | 65.63 ms |            242 |         69,316 |
+| Batched reads, Redis disabled |  9.70 ms | 12.89 ms |             29 |         69,316 |
+| Batched reads, warm Redis     |  7.97 ms | 11.10 ms |             24 |         69,316 |
+| Unchanged cursor              |  1.87 ms |  3.32 ms |              7 |            159 |
+
+All full responses matched. Trashing one input changed the cursor and removed the affected result, source and link on both the first and second read. For troubleshooting, run `pnpm test:employee` with local PostgreSQL tools. Use a disposable Redis database with `TEST_REDIS_URL=redis://127.0.0.1:56381/6` and set `PROBOXAI_THUMBNAIL_FFMPEG` to a local FFmpeg executable for `pnpm exec jest --runInBand test/employee-inbox-cache.spec.ts test/media-thumbnail.http.spec.ts`.
 
 ## File attachments
 

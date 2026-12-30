@@ -46,7 +46,12 @@ export async function liveStages(
     : new Set<string>();
   // Reuse the exact source scope for current and completed work. A single
   // lookup also recovers the precise startup issue on older blocked jobs.
-  type Status = { id: string; status: string; issueCode: string | null };
+  type Status = {
+    id: string;
+    status: string;
+    issueCode: string | null;
+    startupRetryAt: Date | null;
+  };
   const statuses = new Map<string, Status>();
   if (sessions.length) {
     const visible = await allowedSources(
@@ -56,7 +61,7 @@ export async function liveStages(
       new Set(["session_status"]),
     );
     const rows = await tx.$queryRaw<Status[]>`
-      SELECT s.id, CASE WHEN s.status='RUNNING' AND
+      SELECT s.id, s."startupRetryAt", CASE WHEN s.status='RUNNING' AND
         (s."runLeaseExpiresAt" IS NULL OR s."runLeaseExpiresAt"<=${now})
         THEN 'unconfirmed' ELSE s.status::text END AS status, ${sessionIssueSql}
       FROM (${visible}) v JOIN "ProboxAiSession" s ON s.id=v.id
@@ -74,7 +79,14 @@ export async function liveStages(
         : undefined;
     const sessionStatus = session?.status;
     const issue = sessionIssue(session?.issueCode) ?? stepFailure(w);
-    const retryAt = state === "queued" ? nextRetry(w, now) : null;
+    const retryAt =
+      state === "queued"
+        ? sessionStatus === "QUEUED" &&
+          session?.startupRetryAt &&
+          session.startupRetryAt > now
+          ? session.startupRetryAt
+          : nextRetry(w, now)
+        : null;
     const wakeAt =
       state === "queued" && w.kind === "wait" && w.dueAt > now ? w.dueAt : null;
     const pendingInputs =

@@ -15,6 +15,16 @@ The name and icon belong to this project's one shared library. Existing Marketin
 
 Pending exports and inactive Session workspaces are retained for **seven days**. Every download, including an approved download, uses an authenticated proxy with a fresh access check. A future request after revocation is denied. Bytes already delivered cannot be recalled. An active managed runner renews its lease every ten seconds and is cancelled on loss of authority. A trashed destination permits the current turn to finish. It blocks new turns and shared saves. A selected export can be held privately for explicit recovery after restore.
 
+## Media Session queue
+
+The API and employee workers share two execution slots per PostgreSQL database for Sessions with a managed Project Files workspace. New jobs and follow-ups wait in the same durable queue. Eligible turns run in enqueue order, with retries rejoining at their scheduled time. A waiting turn has no runner lease. Regular project Sessions can still start while both slots are occupied.
+
+A verified process creation failure caused by resource exhaustion, or a failed or timed-out Image Editor readiness check before prompt submission, can retry after 5 seconds and then 15 seconds. Each attempt uses the original Session, turn and request IDs and rechecks access. The scheduler requires a confirmed exit or proof that no process started, a verified empty workspace and no native turn, usage, prior turn, save or revision. An uncertain stop, lost lease after execution began, cancellation or partial output prevents automatic replay.
+
+Work and evidence shows the queue, scheduled retry and a fixed public failure description. Follow-ups link to the original Session only while the viewer still has access. Worker stderr, private paths and command lines stay out of receipts. Historical failures retain the diagnosis available at the time.
+
+Apply `20261230010000_media_session_dispatch` before running the new binaries. Drain old dispatchers and update every API and employee process together. Older processes do not honor the shared limit or the retry deadline. The migration leaves existing terminal Sessions untouched.
+
 ## Contract
 
 All catalog routes sit under `/api/v1/projects/{projectId}/library`. The browser uses the same-origin browser-session gateway. It keeps its existing CSRF and cookie checks.

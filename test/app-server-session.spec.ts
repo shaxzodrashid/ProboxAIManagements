@@ -765,6 +765,34 @@ describe("Image Editor turn readiness", () => {
     },
   );
 
+  it("hands managed readiness timeouts to the dispatcher before submitting a turn", async () => {
+    const f = fixture({
+      "mcpServerStatus/list": {
+        data: [
+          { name: "image-editor", toolsError: "private connection timed out" },
+        ],
+      },
+    });
+    const save = jest.fn();
+    const run = new AppServerSession(
+      f.child as never,
+      {
+        ...options,
+        managedWorkspaceId: "managed",
+        imageEditor: { selected: true, installed: true },
+      },
+      save,
+      async (item) => item,
+    );
+    await expect(run.run()).resolves.toBe(1);
+    expect(run.startupFailure).toEqual({
+      code: "IMAGE_EDITOR_STARTUP_TIMED_OUT",
+      stage: "tools_error",
+    });
+    expect(save).not.toHaveBeenCalled();
+    expect(f.requests.some((r) => r.method === "turn/start")).toBe(false);
+  });
+
   it("does not wait for Image Editor on an unrelated request", async () => {
     const f = fixture({}, "mcpServerStatus/list");
     const run = new AppServerSession(

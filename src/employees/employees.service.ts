@@ -12,12 +12,8 @@ import {
   Injectable,
   Optional,
 } from "@nestjs/common";
-import {
-  EmployeeMessage,
-  EmployeeRun,
-  EmployeeWork,
-  ProjectEmployee,
-} from "@prisma/client";
+import { EmployeeRun, EmployeeWork, ProjectEmployee } from "@prisma/client";
+import { RedisCache } from "../cache/redis-cache";
 import { ModelCatalogService } from "../sessions/model-catalog.service";
 import { PrismaService } from "../prisma/prisma.service";
 import { LibraryAssets } from "../library/library-assets.service";
@@ -59,7 +55,14 @@ import {
   type SourceRef,
 } from "./employee-search";
 import { activityWindow, runIndex, type RunMessage } from "./employee-activity";
-import { messageWindow, runWindow } from "./employee-inbox-window";
+import {
+  type InboxMessage,
+  interactionWindow,
+  linkedRuns,
+  messageWindow,
+  runWindow,
+} from "./employee-inbox-window";
+import { conversationWindow } from "./employee-inbox-cache";
 import { inboxHead, type InboxView } from "./employee-inbox-cursor";
 import { EmployeeModelCatalog } from "./employee-model-catalog";
 import {
@@ -67,9 +70,11 @@ import {
   sessionReceipt,
   imageExecutor,
   employeeSessionAuthority,
+  inboxSessions,
+  type InboxSessions,
   sessionEvidence,
 } from "./employee-session-policy";
-import { imageEditorStartupFailure } from "./employee-session-follow-up";
+import { failedSessionIssue, sessionIssue } from "./employee-session-follow-up";
 import {
   interactionSummary,
   questionsOf,
@@ -104,6 +109,7 @@ import {
   fileRef,
   attachmentLimits,
   attachmentPath,
+  authorizedAttachment,
   downloadAttachment,
   prepareAttachments,
 } from "./employee-attachments";
@@ -121,31 +127,19 @@ function pendingImageReview(w: EmployeeWork) {
   );
 }
 
-const messageView = (m: EmployeeMessage, runId: string | null) => ({
+const messageView = (m: InboxMessage, runId: string | null) => ({
   runId,
   workId: null,
   id: m.id,
   topicId: m.topicId,
   sequence: m.sequence,
   role: m.role,
-  kind:
-    m.requestKey.includes(":attention:") ||
-    m.requestKey.endsWith(":routing-delay")
-      ? "attention"
-      : m.requestKey.endsWith(":ack")
-        ? "acknowledgement"
-        : m.requestKey.includes(":progress:")
-          ? "progress"
-          : m.requestKey.endsWith(":status")
-            ? "status"
-            : m.requestKey.includes(":question")
-              ? "question"
-              : "message",
+  kind: m.kind,
   authorName: m.authorName,
   text: m.text,
   ...(m.reaction ? { reaction: m.reaction } : {}),
   replyToId: m.replyToId,
-  createdAt: m.createdAt,
+  createdAt: new Date(m.createdAt),
 });
 @Injectable()
 export class EmployeesService {
@@ -154,6 +148,7 @@ export class EmployeesService {
     private readonly sessionCatalog: ModelCatalogService,
     @Optional() private readonly assets?: LibraryAssets,
     @Optional() private readonly plugins?: ProjectPlugins,
+    @Optional() private readonly cache?: RedisCache,
   ) {}
   private async projectRuns(
     tx: Tx,
@@ -161,6 +156,7 @@ export class EmployeesService {
     grants: Set<string>,
     runs: (EmployeeRun & { work: EmployeeWork[]; message: RunMessage })[],
     resolve: (refs: SourceRef[]) => SearchHit[],
+    sessions: InboxSessions,
   ) {
     const now = new Date();
     const activity = await activityWindow(
@@ -183,6 +179,16 @@ export class EmployeesService {
         createdAt: true,
       },
     });
+    const sessionWork = grants.has("sessions.manage")
+      ? runs.flatMap((r) =>
+          r.work.flatMap((w) =>
+            w.kind === "session" && w.artifactId && sessions.has(w.artifactId)
+              ? [w.id]
+              : [],
+          ),
+        )
+      : [];
+    const prompts = await interactionWindow(tx, sessionWork);
     return Promise.all(
       runs.map(async (r) => {
         const deadlines: number[] = [];
@@ -198,21 +204,14 @@ export class EmployeesService {
                 sources = resolve(refs);
               const session =
                 w.kind === "session" && w.artifactId
-                  ? await sessionEvidence(tx, e, w.artifactId)
+                  ? sessions.get(w.artifactId)
                   : null;
               const readable =
                 refs.length === sources.length &&
                 (w.kind !== "task_check" ||
                   e.capabilities.includes("search")) &&
                 !(w.kind === "session" && w.artifactId && !session);
-              const interactions =
-                session && grants.has("sessions.manage")
-                  ? await tx.employeeInteraction.findMany({
-                      where: { workId: w.id },
-                      orderBy: { expiresAt: "desc" },
-                      take: 32,
-                    })
-                  : [];
+              const interactions = prompts.get(w.id) ?? [];
               const state =
                 w.state === "queued" &&
                 session?.status === "RUNNING" &&
@@ -220,18 +219,50 @@ export class EmployeesService {
                 session.runLeaseExpiresAt > now
                   ? "working"
                   : activeState(w, now);
-              const startupIssue =
+              const queuedMedia =
                 readable &&
-                state === "blocked" &&
-                w.result === "SESSION_NEEDS_VERIFICATION" &&
-                session?.status === "FAILED" &&
-                session.employeeWorkId === w.id
-                  ? await imageEditorStartupFailure(
-                      tx,
-                      session.id,
-                      session.creationInitialTurnId,
-                    )
+                state === "queued" &&
+                session?.status === "QUEUED" &&
+                session.employeeWorkId === w.id &&
+                !!session.managedWorkspaceId;
+              const retryAt =
+                queuedMedia &&
+                session.startupRetryAt &&
+                session.startupRetryAt > now
+                  ? session.startupRetryAt
                   : null;
+              let result = w.result;
+              let blockedSessionId: string | undefined;
+              if (queuedMedia) {
+                result =
+                  (retryAt && sessionIssue(session.recoveryReason)) ||
+                  "MEDIA_SESSION_QUEUED";
+                if (retryAt) deadlines.push(+retryAt);
+              } else if (readable && state === "blocked") {
+                if (
+                  result === "SESSION_NEEDS_VERIFICATION" &&
+                  session?.employeeWorkId === w.id
+                )
+                  result = (await failedSessionIssue(tx, session)) ?? result;
+                if (
+                  w.kind === "route" &&
+                  result === "SESSION_FOLLOW_UP_UNAVAILABLE" &&
+                  w.target &&
+                  typeof w.target === "object" &&
+                  !Array.isArray(w.target) &&
+                  typeof w.target.blockedSessionId === "string"
+                ) {
+                  const original = await sessionEvidence(
+                    tx,
+                    e,
+                    w.target.blockedSessionId,
+                  );
+                  if (original?.employeeWorkId) {
+                    blockedSessionId = original.id;
+                    result = (await failedSessionIssue(tx, original)) ?? result;
+                  }
+                }
+              }
               if (readable) {
                 if (w.state === "leased" && w.leaseUntil)
                   deadlines.push(+w.leaseUntil);
@@ -253,6 +284,8 @@ export class EmployeesService {
               }
               const project = "/projects/" + e.projectId;
               let href: string | null = null;
+              if (blockedSessionId && grants.has("sessions.read"))
+                href = project + "/sessions?sessionId=" + blockedSessionId;
               if (w.artifactId && readable) {
                 if (w.kind === "task")
                   href = project + "/tasks?task=" + w.artifactId;
@@ -289,9 +322,7 @@ export class EmployeesService {
                 inputTokens: readable ? w.inputTokens : null,
                 outputTokens: readable ? w.outputTokens : null,
                 model: readable ? w.model : null,
-                result: readable
-                  ? (startupIssue ?? w.result)
-                  : "SOURCE_CHANGED",
+                result: readable ? result : "SOURCE_CHANGED",
                 question:
                   readable && w.kind === "question"
                     ? {
@@ -309,7 +340,9 @@ export class EmployeesService {
                   ? { wakeAt: w.dueAt }
                   : {}),
                 retryAt:
-                  readable && state === "queued" ? nextRetry(w, now) : null,
+                  readable && state === "queued"
+                    ? (retryAt ?? nextRetry(w, now))
+                    : null,
                 target: readable && w.kind === "session" ? w.target : null,
                 destination:
                   readable &&
@@ -463,16 +496,26 @@ export class EmployeesService {
           : null;
         if (anchor && !found) throw unavailable();
         const topic = { topic: { employeeId: e.id } };
+        const conversation =
+          this.cache &&
+          view === "conversation" &&
+          !anchor &&
+          after === undefined &&
+          refreshRuns === undefined
+            ? await conversationWindow(this.cache, tx, e, cursor)
+            : undefined;
         const [
           { messages, messageIds },
           { runs, runIds, openWorkCount },
           schedules,
         ] = await Promise.all([
-          readMessages
-            ? messageWindow(tx, e.id, found, delta?.messageIds)
-            : { messages: [], messageIds: [] },
+          conversation
+            ? { messages: conversation.messages, messageIds: [] }
+            : readMessages
+              ? messageWindow(tx, e.id, found, delta?.messageIds)
+              : { messages: [], messageIds: [] },
           readRuns
-            ? runWindow(tx, e.id, found, delta?.runIds)
+            ? runWindow(tx, e.id, found, delta?.runIds, conversation)
             : { runs: [], runIds: [], openWorkCount: undefined },
           !readSchedules
             ? []
@@ -546,44 +589,41 @@ export class EmployeesService {
               select: attachmentFields,
               orderBy: { position: "asc" },
             });
-        const resolve = await resolveSources(tx, e, grants, [
+        const workSources = [
           ...results.values(),
           { sourceRefs: files.filter((f) => f.libraryRevisionId).map(fileRef) },
+        ];
+        const sessions = await inboxSessions(tx, e, grants, [
+          ...runs.flatMap((r) =>
+            r.work.flatMap((w) =>
+              w.kind === "session" && w.artifactId ? [w.artifactId] : [],
+            ),
+          ),
+          ...workSources.flatMap((w) =>
+            sourceRefs(w.sourceRefs).flatMap((ref) =>
+              ref.type === "session" ? [ref.id] : [],
+            ),
+          ),
         ]);
-        // Resolve reply links even when their run has left the live work window.
-        // Never trust a request-key prefix or accept a foreign message id.
-        const replyIds = messages.flatMap((m) =>
-          m.role === "employee" && m.replyToId ? [m.replyToId] : [],
+        const resolve = await resolveSources(
+          tx,
+          e,
+          grants,
+          workSources,
+          sessions,
         );
-        const lastIds = schedules.flatMap((s) =>
-          s.lastRunId ? [s.lastRunId] : [],
-        );
-        const links =
-          replyIds.length || lastIds.length
-            ? await tx.employeeRun.findMany({
-                where: {
-                  ...topic,
-                  OR: [
-                    {
-                      messageId: { in: replyIds },
-                      OR: [
-                        { lane: "work" },
-                        { work: { some: { kind: "task_check" } } },
-                      ],
-                    },
-                    { id: { in: lastIds } },
-                  ],
-                },
-                select: {
-                  messageId: true,
-                  id: true,
-                  status: true,
-                  createdAt: true,
-                },
-              })
-            : [];
+        const links = conversation
+          ? []
+          : await linkedRuns(
+              tx,
+              e.id,
+              messages,
+              schedules.flatMap((s) => (s.lastRunId ? [s.lastRunId] : [])),
+            );
         const reports = new Map(links.map((l) => [l.id, l]));
-        const replies = new Map(links.map((l) => [l.messageId, l.id]));
+        const replies = new Map<string, string>(
+          conversation?.replies ?? links.map((l) => [l.messageId, l.id]),
+        );
         const projectedSchedules = schedules.map((s) => {
           const last = s.lastRunId ? reports.get(s.lastRunId) : undefined;
           return {
@@ -594,7 +634,7 @@ export class EmployeesService {
           };
         });
         const projectedRuns = runs.length
-          ? await this.projectRuns(tx, e, grants, runs, resolve)
+          ? await this.projectRuns(tx, e, grants, runs, resolve, sessions)
           : [];
         // Explicit answers are separate owner messages addressed to the brief.
         // Rebuild the full server receipt key from readable questions only.
@@ -610,18 +650,16 @@ export class EmployeesService {
               work.decision === "answer" &&
               work.reviewedAt
             )
-              answers.set(run.id + ":decision:" + work.id, {
+              answers.set(fingerprint([run.id + ":decision:" + work.id]), {
                 topicId: run.topicId,
                 messageId: run.messageId,
                 workId: work.id,
               });
         // Document replies share the file key but have native attachments.
         const isMediaNotice = (
-          m: EmployeeMessage,
+          m: InboxMessage,
           work: Pick<EmployeeWork, "kind">,
-        ) =>
-          work.kind === "session" &&
-          m.requestKey.endsWith(":file:" + m.resultWorkId);
+        ) => work.kind === "session" && m.fileNotice;
         const mediaNotices = new Map<
           string,
           Pick<EmployeeWork, "sourceRefs">
@@ -659,7 +697,8 @@ export class EmployeesService {
             )
             .map(attachmentView);
           if (!m.resultWorkId) {
-            const answer = m.role === "decision" && answers.get(m.requestKey);
+            const answer =
+              m.role === "decision" && m.answerKey && answers.get(m.answerKey);
             return {
               ...message,
               workId:
@@ -1103,6 +1142,21 @@ export class EmployeesService {
         return receipt;
       },
       { timeout: 20000 },
+    );
+  }
+  attachmentInfo(actor: Scope, p: string, id: string) {
+    return this.db.$transaction(
+      async (tx) => {
+        const { employee, grants } = await ownedEmployee(tx, actor, p);
+        const { name, size, sha256 } = await authorizedAttachment(
+          tx,
+          employee,
+          grants,
+          id,
+        );
+        return { name, size, sha256 };
+      },
+      { isolationLevel: "RepeatableRead" },
     );
   }
   download(actor: Scope, p: string, id: string) {

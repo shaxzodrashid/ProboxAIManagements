@@ -528,6 +528,14 @@ export async function admit(
 
 export type PriorRun = EmployeeRun & { work: EmployeeWork[] };
 
+// The attempted revision rolls back. Carry only the server-selected ID so
+// the inbox can recheck access before showing the original Session issue.
+export class BlockedSessionFollowUp extends ConflictException {
+  constructor(readonly sessionId: string) {
+    super("SESSION_FOLLOW_UP_UNAVAILABLE");
+  }
+}
+
 export async function queueBrief(
   tx: Tx,
   e: ProjectEmployee,
@@ -561,12 +569,13 @@ export async function queueBrief(
   const followUp = selectedSession?.artifactId
     ? await sessionFollowUp(tx, e, selectedSession, selectedSession.artifactId)
     : null;
+  if (automatic && selectedSession?.artifactId && !followUp)
+    throw new BlockedSessionFollowUp(selectedSession.artifactId);
   if (
-    (followUpSessionId &&
-      (followUpSessionId !== selectedSession?.artifactId ||
-        !followUp ||
-        options.expectedFollowUpMode !== followUp)) ||
-    (automatic && selectedSession?.artifactId && !followUp)
+    followUpSessionId &&
+    (followUpSessionId !== selectedSession?.artifactId ||
+      !followUp ||
+      options.expectedFollowUpMode !== followUp)
   )
     throw new ConflictException("SESSION_FOLLOW_UP_UNAVAILABLE");
   const freshSession = followUp === "restart" || followUp === "continue";

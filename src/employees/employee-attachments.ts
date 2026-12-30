@@ -314,28 +314,46 @@ export async function attach(
   }
   return refs;
 }
-export async function downloadAttachment(
+// Check ownership and source visibility even for a cached thumbnail. Avoid
+// fetching the original bytea column when only the immutable digest is needed.
+export async function authorizedAttachment(
   tx: Tx,
   e: ProjectEmployee,
   grants: Set<string>,
   id: string,
+  includeBytes = false,
 ) {
   const row = await tx.employeeAttachment.findFirst({
-    where: { id, message: { topic: { employeeId: e.id } } },
+    where: {
+      id,
+      bytes: { not: null },
+      message: { topic: { employeeId: e.id } },
+    },
     select: {
       name: true,
-      bytes: true,
+      size: true,
+      bytes: includeBytes,
       sha256: true,
       message: { select: { resultWork: { select: { sourceRefs: true } } } },
     },
   });
-  if (!row?.bytes || digest(row.bytes) !== row.sha256) throw unavailable();
+  if (!row) throw unavailable();
   const refs = sourceRefs(row.message.resultWork?.sourceRefs);
   if (
     refs.length &&
     (await searchSources(tx, e, grants, { q: "" }, refs)).length !== refs.length
   )
     throw unavailable();
+  return row;
+}
+export async function downloadAttachment(
+  tx: Tx,
+  e: ProjectEmployee,
+  grants: Set<string>,
+  id: string,
+) {
+  const row = await authorizedAttachment(tx, e, grants, id, true);
+  if (!row.bytes || digest(row.bytes) !== row.sha256) throw unavailable();
   return { name: row.name, bytes: Buffer.from(row.bytes) };
 }
 

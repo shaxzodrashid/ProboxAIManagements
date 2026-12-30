@@ -3,6 +3,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import type { PluginWorker } from "../plugins/plugin-worker";
 import { managedGoogleFonts } from "../plugins/plugin-settings";
 import { prepareEditorWorkspace } from "../plugins/worker-workspace";
+import { observeWorkerStartup, spawnFailure } from "../plugins/worker-startup";
 import { providerKey } from "./employee-model-catalog";
 import { readPayload } from "./employee-model";
 import {
@@ -230,17 +231,27 @@ export async function startImageEditor(
     imageEditorWorkspace: true,
     imageEditorFonts: options.imageEditorFonts,
   });
-  const child = spawn(command.bin, command.args, {
-    env: command.env,
-    stdio: "pipe",
-    windowsHide: true,
-    shell: false,
-  });
+  let child: ChildProcessWithoutNullStreams;
+  try {
+    child = spawn(command.bin, command.args, {
+      env: command.env,
+      stdio: "pipe",
+      windowsHide: true,
+      shell: false,
+    });
+  } catch (error) {
+    throw spawnFailure(error) ?? error;
+  }
+  const startup = command.container ? observeWorkerStartup(child) : undefined;
   const stop = () => {
     if (command.container) worker.stopContainer(command.container);
     child.kill();
   };
-  return editorProcess(child, signal, stop);
+  return {
+    ...editorProcess(child, signal, stop),
+    startup,
+    spawned: !!child.pid,
+  };
 }
 
 export function editorProcess(
@@ -323,7 +334,7 @@ export async function runImageSession(
     },
     signal,
   );
-  observe("STOP_UNCONFIRMED");
+  if (editor.spawned) observe("STOP_UNCONFIRMED");
   let usage;
   try {
     const workspace = new ImageWorkspace(editor.rpc, {
@@ -345,6 +356,8 @@ export async function runImageSession(
       emit,
       prior,
     );
+  } catch (error) {
+    throw (await editor.startup?.()) ?? error;
   } finally {
     const code = await editor.finish();
     if (code !== null) observe("LOCAL_EXIT_OBSERVED");

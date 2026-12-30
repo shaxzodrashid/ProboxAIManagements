@@ -1679,6 +1679,8 @@ model ProboxAiSession {
   runtimeProvenance         Json?
   dispatchAttempts          Int               @default(0)
   lastDispatchAt            DateTime?
+  startupRetries            Int               @default(0)
+  startupRetryAt            DateTime?
   selectedProjectId         String?
   interruptTurnId           String?
   runOwner                  String?

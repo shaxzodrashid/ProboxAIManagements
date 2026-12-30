@@ -1,12 +1,16 @@
 import { spawn } from "node:child_process";
 import { resolve } from "node:path";
-export function thumbnail(bytes: Buffer): Promise<Buffer | null> {
+export function thumbnail(
+  bytes: Buffer,
+  format: "png" | "webp" = "png",
+): Promise<Buffer | null> {
   return new Promise((ok, fail) => {
     const child = spawn(
       process.execPath,
       [
         "--max-old-space-size=128",
         resolve(__dirname, "../../scripts/library-preview.cjs"),
+        format,
       ],
       {
         windowsHide: true,
@@ -17,7 +21,7 @@ export function thumbnail(bytes: Buffer): Promise<Buffer | null> {
     );
     const chunks: Buffer[] = [];
     let size = 0;
-    const timer = setTimeout(() => child.kill(), 20000);
+    const timer = setTimeout(() => child.kill("SIGKILL"), 20000);
     timer.unref();
     child.once("error", (e) => {
       clearTimeout(timer);

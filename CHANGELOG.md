@@ -1,5 +1,20 @@
 # Backend changelog
 
+## 0.23.0 — Media Session queue and agent inbox previews
+
+- [Managed media Sessions](Docs/managed-project-library.md#media-session-queue)
+  share two execution slots across the API and agent workers. Eligible
+  startup failures can retry after 5 and 15 seconds if the model has not
+  started and the workspace is empty. Work and evidence shows pending
+  retries and the reason a job stopped.
+- The [agent inbox](Docs/project-employee.md#inbox-thumbnails-and-original-files)
+  loads small image and video previews and fetches originals on demand.
+  Conversation reads batch database queries and can reuse recent snapshots
+  in Redis after checking access.
+- Follow the [app2 rollout](Docs/release-0.23.0-rollout.md) to check FFmpeg,
+  verify a database backup and migrate the API and workers together.
+  Publish the matching frontend after API verification.
+
 ## 0.22.0 — Personal memory, project plugins and language preferences
 
 - Search [personal notes](Docs/project-employee.md#personal-memory) by category

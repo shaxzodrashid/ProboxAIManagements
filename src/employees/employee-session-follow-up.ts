@@ -10,6 +10,7 @@ import {
   type ImageEditorFailure,
 } from "../sessions/image-editor-readiness";
 import { employeeAccess, ownerOf, type Tx } from "./employee-access";
+import { sessionFailures } from "./employee-failures";
 import { sessionProposal } from "./employee-delegation";
 import { mediaVersion } from "./employee-revisions";
 import { searchSources, sourceRefs } from "./employee-search";
@@ -31,31 +32,26 @@ export type SessionFollowUp = {
 // For an authorized Session relation aliased as s, read one diagnostic
 // without loading a transcript. Startup can fail before any assistant reply.
 export const sessionIssueSql = Prisma.sql`
-  CASE WHEN s.status='FAILED' THEN
-    CASE WHEN s."recoveryReason" IN ('SESSION_OUTPUT_MISSING', 'INPUT_PERMISSION_DENIED') THEN s."recoveryReason"
-    ELSE (
+  CASE WHEN s.status='QUEUED' AND s."startupRetryAt" IS NOT NULL THEN s."recoveryReason"
+  WHEN s.status='INTERRUPTED' AND s."recoveryReason" IN ('OWNER_LOST','AUTHORIZATION_LOST') THEN s."recoveryReason"
+  WHEN s.status='FAILED' THEN
+    COALESCE(NULLIF(s."recoveryReason", 'MANAGED_RUNNER_UNAVAILABLE'), (
       SELECT ev."rawPayload"->>'code' FROM "SessionEvent" ev
       WHERE ev."sessionId"=s.id AND ev."turnId"=s."creationInitialTurnId"
         AND ev.type='runner.error' ORDER BY ev.sequence LIMIT 1
-    ) END
+    ), s."recoveryReason")
   END AS "issueCode"`;
 
 export function sessionIssue(code: unknown) {
-  return isImageEditorFailure(code) ||
-    code === "SESSION_OUTPUT_MISSING" ||
-    code === "INPUT_PERMISSION_DENIED"
+  return typeof code === "string" && sessionFailures.has(code)
     ? code
     : undefined;
 }
 
 // Read only the public runner projection. A transcript or model-generated
 // error message is never evidence that the runner failed before turn/start.
-export async function imageEditorStartupFailure(
-  tx: Tx,
-  sessionId: string,
-  turnId: string | null,
-): Promise<ImageEditorFailure | null> {
-  if (!turnId) return null;
+async function runnerIssue(tx: Tx, sessionId: string, turnId: string | null) {
+  if (!turnId) return;
   const event = await tx.sessionEvent.findFirst({
     where: { sessionId, turnId, type: "runner.error" },
     orderBy: { sequence: "asc" },
@@ -66,6 +62,35 @@ export async function imageEditorStartupFailure(
     payload && typeof payload === "object" && !Array.isArray(payload)
       ? payload.code
       : null;
+  return sessionIssue(code);
+}
+
+// For presentation only. Never authorize a restart from a display code.
+export async function failedSessionIssue(
+  tx: Tx,
+  s: Pick<
+    ProboxAiSession,
+    "id" | "creationInitialTurnId" | "status" | "recoveryReason"
+  >,
+) {
+  if (
+    s.status === "INTERRUPTED" &&
+    (s.recoveryReason === "OWNER_LOST" ||
+      s.recoveryReason === "AUTHORIZATION_LOST")
+  )
+    return s.recoveryReason;
+  if (s.status !== "FAILED") return;
+  const reason = sessionIssue(s.recoveryReason);
+  if (reason && reason !== "MANAGED_RUNNER_UNAVAILABLE") return reason;
+  return (await runnerIssue(tx, s.id, s.creationInitialTurnId)) ?? reason;
+}
+
+export async function imageEditorStartupFailure(
+  tx: Tx,
+  sessionId: string,
+  turnId: string | null,
+): Promise<ImageEditorFailure | null> {
+  const code = await runnerIssue(tx, sessionId, turnId);
   return isImageEditorFailure(code) ? code : null;
 }
 

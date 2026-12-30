@@ -1,4 +1,3 @@
-import { operationError } from "../openapi/operation-errors";
 import { Injectable } from "@nestjs/common";
 import { spawn, ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -6,14 +5,12 @@ import { isAbsolute, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { PluginActor, profileId, RuntimeSettings } from "./plugin-types";
 import { sessionCodexBundle } from "../sessions/codex-runtime";
-
-export const workerUnavailable = () =>
-  operationError(
-    503,
-    "PLUGIN_WORKER_UNAVAILABLE",
-    "Codex plugin worker unavailable",
-    "runPluginWorker",
-  );
+import {
+  observeWorkerStartup,
+  spawnFailure,
+  workerUnavailable,
+} from "./worker-startup";
+export { workerUnavailable };
 // App2 provisions its rootless daemon at the service account's runtime socket.
 // Other worker images continue to use their own launcher unless opted in.
 export function useWorkerProcfsProbe(
@@ -349,7 +346,15 @@ export class PluginWorker {
     args: string[],
     options?: LaunchOptions,
   ): Promise<string> {
-    const child = this.launch(actor, args, options);
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = this.launch(actor, args, options);
+    } catch (error) {
+      throw spawnFailure(error) ?? error;
+    }
+    // A managed start also runs package list and inspection before the
+    // workspace probes. All three invoke the same isolated launcher.
+    const startup = observeWorkerStartup(child);
     child.stdin.on("error", () => undefined);
     child.stdin.end();
     child.stderr.resume();
@@ -374,7 +379,7 @@ export class PluginWorker {
       if (exit !== 0) throw workerUnavailable();
       return Buffer.concat(chunks).toString("utf8");
     } catch {
-      throw workerUnavailable();
+      throw (await startup()) ?? workerUnavailable();
     } finally {
       clearTimeout(timer);
     }

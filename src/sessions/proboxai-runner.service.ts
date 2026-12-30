@@ -23,6 +23,7 @@ import {
 import { stageWorkerInput } from "../plugins/worker-input";
 import { workspacePaths } from "../library/library-workspace";
 import { prepareEditorWorkspace } from "../plugins/worker-workspace";
+import { observeWorkerStartup, spawnFailure } from "../plugins/worker-startup";
 import type { PluginActor } from "../plugins/plugin-types";
 import {
   ChildProcessWithoutNullStreams,
@@ -48,6 +49,7 @@ import {
   type ImageEditorPilotActor,
 } from "./image-editor-pilot";
 import {
+  ImageEditorStartupError,
   imageEditorSelector,
   requestsImageEditor,
 } from "./image-editor-readiness";
@@ -510,6 +512,8 @@ export class ProboxAiRunner implements OnModuleDestroy {
         windowsHide: true,
         cwd: options.cwd,
       });
+    } catch (error) {
+      throw (managed && command?.container && spawnFailure(error)) || error;
     } finally {
       if (!child) {
         await contextBroker?.stop();
@@ -540,16 +544,19 @@ export class ProboxAiRunner implements OnModuleDestroy {
         "STOP_UNCONFIRMED",
       );
     child.once("close", () => {
+      // A failed spawn can report close after the no-PID cleanup. A retry
+      // owns the same turn ID, so only its own child may confirm its exit.
+      if (this.processes.get(options.sessionId) !== child) return;
       this.observations.set(
         `${options.sessionId}:${options.turnId ?? ""}`,
         "LOCAL_EXIT_OBSERVED",
       );
-      if (this.processes.get(options.sessionId) === child) {
-        this.processes.delete(options.sessionId);
-        this.connections.delete(options.sessionId);
-        this.generations.delete(options.sessionId);
-      }
+      this.processes.delete(options.sessionId);
+      this.connections.delete(options.sessionId);
+      this.generations.delete(options.sessionId);
     });
+    const startup =
+      managed && command?.container ? observeWorkerStartup(child) : undefined;
     const connection = new AppServerSession(
       child,
       {
@@ -612,9 +619,9 @@ export class ProboxAiRunner implements OnModuleDestroy {
     );
     this.connections.set(options.sessionId, connection);
     const consume = connection.run(openaiApiKey);
-    if (profile || openaiApiKey) child.stderr.resume();
+    if (profile || openaiApiKey || managed) child.stderr.resume();
     const stderr =
-      profile || openaiApiKey
+      profile || openaiApiKey || managed
         ? Promise.resolve()
         : this.consumeStderr(child, archivePath, onEvent);
     const exit = new Promise<number>((resolveExit, reject) => {
@@ -631,11 +638,13 @@ export class ProboxAiRunner implements OnModuleDestroy {
         consume,
         stderr,
       ]);
+      if (connection.startupFailure)
+        throw new ImageEditorStartupError(connection.startupFailure);
       await this.captureFinalDiff(options, archivePath, onEvent);
       return processCode === 0 ? turnCode : 1;
     } catch (error) {
       if (this.processes.get(options.sessionId) === child) connection.close();
-      throw error;
+      throw (await startup?.()) ?? error;
     } finally {
       // A rejection or kill request is not proof of close. Keep an unclosed child tracked.
       if (

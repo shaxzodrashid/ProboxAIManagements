@@ -1,3 +1,14 @@
+import { sessionRecoveryReasons } from "../sessions/session-failures";
+
+export const sessionFailures: ReadonlySet<string> = new Set([
+  ...sessionRecoveryReasons,
+  "CODEX_PROJECT_LOGIN_REQUIRED",
+  "CODEX_ASTRA_RUNTIME_UNAVAILABLE",
+  "CODEX_GEMINI_MEDIA_UNAVAILABLE",
+  "SESSION_RUN_TIME_LIMIT",
+  "SESSION_RUN_IDLE_TIMEOUT",
+]);
+
 // Only expose known status codes to model context. A work result may
 // contain private evidence, a draft or a rejected proposal.
 const reasons = new Set([
@@ -30,11 +41,7 @@ const reasons = new Set([
   "SESSION_ASSIGNMENT_CHANGED",
   "SESSION_STOP_UNCONFIRMED",
   "SESSION_NEEDS_VERIFICATION",
-  "SESSION_OUTPUT_MISSING",
-  "INPUT_PERMISSION_DENIED",
-  "IMAGE_EDITOR_STARTUP_FAILED",
-  "IMAGE_EDITOR_STARTUP_TIMED_OUT",
-  "IMAGE_EDITOR_TOOLS_UNAVAILABLE",
+  ...sessionFailures,
   "SESSION_FOLLOW_UP_UNAVAILABLE",
   "VERIFY_SESSION_CHECKPOINT",
   "PRIOR_EFFECT_REQUIRES_RECONCILIATION",

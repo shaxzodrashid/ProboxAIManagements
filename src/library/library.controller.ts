@@ -4,6 +4,7 @@ import {
   Controller,
   Get,
   Header,
+  Optional,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -15,7 +16,14 @@ import {
   UseInterceptors,
 } from "@nestjs/common";
 import { LibraryUploadInterceptor } from "./library-upload.interceptor";
-import { ApiBearerAuth, ApiConsumes, ApiTags } from "@nestjs/swagger";
+import {
+  ApiBearerAuth,
+  ApiConsumes,
+  ApiOkResponse,
+  ApiTags,
+} from "@nestjs/swagger";
+import { RedisCache } from "../cache/redis-cache";
+import { mediaThumbnail } from "./media-thumbnail";
 import type { Response } from "express";
 import { CurrentUser, RequirePermissions } from "../auth/auth.decorator";
 import { JwtAuthGuard, PermissionsGuard } from "../auth/auth.guards";
@@ -62,6 +70,7 @@ export class LibraryController {
     private catalog: LibraryCatalog,
     private assets: LibraryAssets,
     private sessions: LibrarySessions,
+    @Optional() private readonly cache?: RedisCache,
   ) {}
   @Get() root(@CurrentUser() a: AuthenticatedUser, @P() p: string) {
     return this.catalog.root(a.id, p);
@@ -243,6 +252,21 @@ export class LibraryController {
         .setHeader("Content-Length", file.size);
       await pipeline(createReadStream(file.path), res);
     });
+  }
+  @Get("revisions/:id/thumbnail")
+  @Header("Cache-Control", "private, no-store")
+  @Header("X-Content-Type-Options", "nosniff")
+  @ApiOkResponse({
+    content: { "image/webp": { schema: { type: "string", format: "binary" } } },
+  })
+  thumbnail(
+    @CurrentUser() a: AuthenticatedUser,
+    @P() p: string,
+    @I() id: string,
+  ) {
+    return mediaThumbnail(this.cache, a, "revision", p, id, () =>
+      this.assets.thumbnailSource(a.id, p, id),
+    );
   }
   @Get("revisions/:id/preview")
   @Header("Cache-Control", "private, no-store")

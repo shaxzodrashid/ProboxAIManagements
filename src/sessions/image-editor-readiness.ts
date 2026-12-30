@@ -23,6 +23,13 @@ export type ImageEditorDiagnostic = {
   };
 }[ImageEditorFailure];
 
+// Issued by the managed App Server before submitting a prompt, after close.
+export class ImageEditorStartupError extends Error {
+  constructor(readonly diagnostic: ImageEditorDiagnostic) {
+    super(diagnostic.code);
+  }
+}
+
 export function isImageEditorFailure(
   code: unknown,
 ): code is ImageEditorFailure {

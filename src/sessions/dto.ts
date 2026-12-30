@@ -21,6 +21,7 @@ import {
 } from "@nestjs/swagger";
 import { SAFE_COMMAND_LABELS } from "./command-disclosure";
 import { MAX_SESSION_MINUTES } from "./session-run-limits";
+import { sessionRecoveryReasons } from "./session-failures";
 import { LayerAnnotationFields } from "./layer-annotations";
 import {
   PERMISSION_MODES,
@@ -324,7 +325,9 @@ export class SessionResponseDto {
   @ApiProperty({
     nullable: true,
     type: String,
-    enum: ["OWNER_LOST", "AUTHORIZATION_LOST", "DIRECTORY_INVALID"],
+    enum: sessionRecoveryReasons,
+    description:
+      "Recorded Session issue. While QUEUED a startup reason means an automatic retry is pending.",
   })
   recoveryReason!: string | null;
   @ApiProperty({
@@ -552,7 +555,20 @@ export class PersistedSessionEventDto {
       code: {
         type: "string",
         description:
-          "Optional public runner.error code. INPUT_PERMISSION_DENIED means the media worker could not read pinned inputs before the turn started. SESSION_RUN_TIME_LIMIT and SESSION_RUN_IDLE_TIMEOUT identify the total and inactivity limits on the failed turn.",
+          "Optional public runner.error code. MEDIA_WORKER_PROCESS_LIMIT identifies process creation denied by resource exhaustion. MEDIA_WORKER_START_FAILED identifies other failures creating the container task. INPUT_PERMISSION_DENIED means the media worker could not read pinned inputs before the turn started. SESSION_RUN_TIME_LIMIT and SESSION_RUN_IDLE_TIMEOUT identify the total and inactivity limits on the failed turn.",
+      },
+      startupRetryAt: {
+        type: "string",
+        format: "date-time",
+        description:
+          "Earliest automatic restart time on a queued session.state event.",
+      },
+      startupRetries: {
+        type: "integer",
+        minimum: 1,
+        maximum: 2,
+        description:
+          "Number of automatic startup retries scheduled for this turn, including the pending retry.",
       },
       limitMinutes: {
         type: "integer",

@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ServiceUnavailableException } from "@nestjs/common";
 import { sessionMaxMinutes } from "../sessions/session-run-limits";
 import type { Install, PluginActor } from "./plugin-types";
+import { dockerStartupFailure, spawnFailure } from "./worker-startup";
 
 const exec = promisify(execFile);
 export const videoSelector = "video@video-local";
@@ -132,8 +133,19 @@ export async function startVideoBroker(
       await delay(250);
     }
     throw new Error("readiness");
-  } catch {
+  } catch (error) {
     await stop();
+    if (inputs && error instanceof Error) {
+      const cause = error as Error & {
+        code?: unknown;
+        stderr?: unknown;
+        stdout?: unknown;
+      };
+      const startup =
+        spawnFailure(error) ??
+        dockerStartupFailure(cause.code, cause.stderr, cause.stdout);
+      if (startup) throw startup;
+    }
     throw new ServiceUnavailableException(
       "The isolated Video provider service could not start",
     );

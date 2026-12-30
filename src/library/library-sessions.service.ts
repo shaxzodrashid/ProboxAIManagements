@@ -235,7 +235,7 @@ export class LibrarySessions {
     generation: number,
     value: Prisma.InputJsonObject,
   ) {
-    await tx.libraryBinding.updateMany({
+    return tx.libraryBinding.updateMany({
       where: { sessionId: s, generation },
       data: { checkpoint: value, expiresAt: expiry() },
     });

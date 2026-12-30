@@ -4,6 +4,7 @@ import {
   Delete,
   Get,
   Header,
+  Optional,
   Param,
   ParseUUIDPipe,
   ParseIntPipe,
@@ -25,6 +26,9 @@ import {
   ApiExtraModels,
   getSchemaPath,
 } from "@nestjs/swagger";
+import { Readable } from "node:stream";
+import { RedisCache } from "../cache/redis-cache";
+import { mediaThumbnail } from "../library/media-thumbnail";
 import { inboxView, inboxViews } from "./employee-inbox-cursor";
 import { fingerprint } from "./employee-contract";
 import type { IncomingAttachment } from "../sessions/session-attachments";
@@ -117,7 +121,10 @@ async function conditionalInbox(
 @RequirePermissions("projects.read", "employees.manage-own")
 @Controller("projects/:projectId/employee")
 export class EmployeesController {
-  constructor(private readonly service: EmployeesService) {}
+  constructor(
+    private readonly service: EmployeesService,
+    @Optional() private readonly cache?: RedisCache,
+  ) {}
   @Get()
   @ApiQuery(versionQuery)
   @ApiQuery(cursorQuery)
@@ -223,6 +230,25 @@ export class EmployeesController {
           (c) => "%" + c.charCodeAt(0).toString(16),
         ),
     });
+  }
+  @Get("attachments/:id/thumbnail")
+  @Header("Cache-Control", "private, no-store")
+  @Header("X-Content-Type-Options", "nosniff")
+  @ApiOkResponse({
+    content: { "image/webp": { schema: { type: "string", format: "binary" } } },
+  })
+  thumbnail(
+    @CurrentUser() a: AuthenticatedUser,
+    @Param("projectId", uuid) projectId: string,
+    @Param("id", uuid) attachmentId: string,
+  ) {
+    const p = projectId.toLowerCase(),
+      id = attachmentId.toLowerCase();
+    return mediaThumbnail(this.cache, a, "attachment", p, id, async () => ({
+      ...(await this.service.attachmentInfo(a, p, id)),
+      open: async () =>
+        Readable.from((await this.service.download(a, p, id)).bytes),
+    }));
   }
   @Delete("attachments/:id")
   @ApiOkResponse({

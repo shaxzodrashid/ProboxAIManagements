@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.23.0",
+      "gitRef": "refs/tags/v0.23.0",
+      "channel": "production",
+      "deployment": "deployment-unverified"
+    },
+    {
       "version": "0.22.0",
       "gitRef": "refs/tags/v0.22.0",
       "channel": "production",
@@ -457,6 +463,20 @@
     }
   ],
   "features": [
+    {
+      "id": "managed-media-dispatch",
+      "title": "Shared media Session queue with two execution slots and bounded startup retries",
+      "since": "0.23.0",
+      "state": "supported",
+      "contract": "Docs/managed-project-library.md"
+    },
+    {
+      "id": "project-agent-inbox-previews",
+      "title": "Permission-checked inbox snapshots, image thumbnails and video posters",
+      "since": "0.23.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
     {
       "id": "account-interface-language",
       "title": "English, Russian and Uzbek interface preferences across signed-in devices",

@@ -381,10 +381,108 @@ export async function sessionEvidence(tx: Tx, e: SessionOwner, id: string) {
   }
 }
 
+// The inbox has already checked employeeAccess for this owner. Keep the
+// same task, library job and input fences as sessionEvidence, but resolve
+// the whole window once inside its repeatable-read transaction.
+export async function inboxSessions(
+  tx: Tx,
+  e: SessionOwner,
+  grants: Set<string>,
+  ids: string[],
+) {
+  const wanted = [...new Set(ids)];
+  const rows =
+    wanted.length && grants.has("sessions.read")
+      ? await tx.proboxAiSession.findMany({
+          where: {
+            id: { in: wanted },
+            workspaceId: e.workspaceId,
+            selectedProjectId: e.projectId,
+            creatorId: e.ownerId,
+            task: sessionTaskScope(e),
+            OR: [
+              {
+                managedWorkspaceId: null,
+                employeeWorkId: { not: null },
+                libraryBinding: null,
+              },
+              {
+                managedWorkspaceId: { not: null },
+                libraryBinding: {
+                  is: {
+                    projectId: e.projectId,
+                    job: { trashDepth: 0 },
+                    inputs: {
+                      every: {
+                        revision: {
+                          projectId: e.projectId,
+                          file: { trashDepth: 0 },
+                          OR: [{ jobId: null }, { job: { trashDepth: 0 } }],
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            ],
+          },
+          select: {
+            id: true,
+            status: true,
+            taskId: true,
+            employeeWorkId: true,
+            managedWorkspaceId: true,
+            stopConfirmation: true,
+            runnerExitedAt: true,
+            creationInitialTurnId: true,
+            creationInputHash: true,
+            lastSequence: true,
+            updatedAt: true,
+            runLeaseExpiresAt: true,
+            startupRetryAt: true,
+            recoveryReason: true,
+            libraryBinding: { select: { checkpoint: true } },
+          },
+        })
+      : [];
+  let managed = false;
+  if (
+    rows.some((s) => s.managedWorkspaceId) &&
+    grants.has("projects.files.read")
+  ) {
+    try {
+      managed = (await libraryAccess(tx, e.ownerId, e.projectId))
+        .canReadSessions;
+    } catch (err) {
+      if (!(
+        err instanceof HttpException &&
+        [403, 404, 409].includes(err.getStatus())
+      ))
+        throw err;
+    }
+  }
+  return new Map(
+    rows.filter((s) => !s.managedWorkspaceId || managed).map((s) => [s.id, s]),
+  );
+}
+export type InboxSessions = Awaited<ReturnType<typeof inboxSessions>>;
+
 // Project Sessions write directly to the owner's directory. Their evidence is
 // the stopped native turn, never a fabricated Project Files checkpoint.
 export function sessionReceipt(
-  s: NonNullable<Awaited<ReturnType<typeof sessionEvidence>>>,
+  s: Pick<
+    NonNullable<Awaited<ReturnType<typeof sessionEvidence>>>,
+    | "id"
+    | "managedWorkspaceId"
+    | "status"
+    | "stopConfirmation"
+    | "creationInitialTurnId"
+    | "creationInputHash"
+    | "lastSequence"
+    | "employeeWorkId"
+    | "taskId"
+    | "runnerExitedAt"
+  > & { libraryBinding: { checkpoint: unknown } | null },
 ) {
   const checkpoint = s.libraryBinding?.checkpoint;
   if (

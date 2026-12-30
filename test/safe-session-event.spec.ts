@@ -179,10 +179,22 @@ describe("bounded persisted session projection", () => {
 
   it.each([
     "IMAGE_EDITOR_STARTUP_FAILED",
+    "MEDIA_WORKER_PROCESS_LIMIT",
+    "MEDIA_WORKER_START_FAILED",
+    "MANAGED_RUNNER_UNAVAILABLE",
+    "IMAGE_EDITOR_RPC_FAILED",
+    "IMAGE_MODEL_INVALID_CALL",
     "CODEX_ASTRA_RUNTIME_UNAVAILABLE",
     "CODEX_GEMINI_MEDIA_UNAVAILABLE",
     "INPUT_PERMISSION_DENIED",
   ])("retains %s and leaves out process diagnostics", (code) => {
+    expect(
+      archiveRunnerEvent({
+        type: "runner.error",
+        payload: { code, stderr: "private", message: "private" },
+        rawLine: "private",
+      }).data,
+    ).toEqual({ code });
     expect(
       projectAppServerEvent({
         type: "runner.error",

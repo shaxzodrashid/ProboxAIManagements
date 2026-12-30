@@ -26,10 +26,7 @@ import { lockWorkspace } from "../prisma/workspace-lock";
 import { ModelCatalogService } from "../sessions/model-catalog.service";
 import { sessionOptions, validateSelection } from "./employee-session-options";
 import { SessionsService } from "../sessions/sessions.service";
-import {
-  imageEditorStartupFailure,
-  sessionIssue,
-} from "./employee-session-follow-up";
+import { failedSessionIssue, sessionIssue } from "./employee-session-follow-up";
 import { employeeAccess, ownerOf, Tx } from "./employee-access";
 import { EmployeeQueue, type Claim } from "./employee-queue";
 import type { TurnRead } from "./employee-turn-contract";
@@ -90,6 +87,7 @@ import {
 import { EmployeeModel, EmployeeModelError } from "./employee-model";
 import { EmployeeModelCatalog, ModelRoute } from "./employee-model-catalog";
 import {
+  BlockedSessionFollowUp,
   notice,
   reactToMessage,
   refreshRun,
@@ -854,19 +852,8 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           });
           return;
         }
-        if (
-          session.recoveryReason === "SESSION_OUTPUT_MISSING" ||
-          session.recoveryReason === "INPUT_PERMISSION_DENIED"
-        )
-          throw new ConflictException(session.recoveryReason);
-        if (target.plugin === "image-editor" && session.status === "FAILED") {
-          const failure = await imageEditorStartupFailure(
-            tx,
-            session.id,
-            session.creationInitialTurnId,
-          );
-          if (failure) throw new ConflictException(failure);
-        }
+        const issue = await failedSessionIssue(tx, session);
+        if (issue) throw new ConflictException(issue);
         const digest = sessionReceipt(session);
         if (!digest) throw new ConflictException("SESSION_NEEDS_VERIFICATION");
         const plugin = target.plugin;
@@ -2505,6 +2492,21 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           return;
         }
         const failure = safeFailure(err);
+        if (s.kind === "route" && err instanceof BlockedSessionFollowUp) {
+          await this.settle(tx, s, e, {
+            state: "blocked",
+            result: failure,
+            target: {
+              ...(s.target &&
+              typeof s.target === "object" &&
+              !Array.isArray(s.target)
+                ? s.target
+                : {}),
+              blockedSessionId: err.sessionId,
+            },
+          });
+          return;
+        }
         // Some catalog models are text-only. Retry a rejected binary request
         // once using its text evidence, on the same route. Never retry refusals.
         if (binaryRequest && failure === "MODEL_REQUEST_REJECTED") {

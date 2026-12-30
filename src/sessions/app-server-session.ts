@@ -281,6 +281,7 @@ export class AppServerSession {
   private startedTurn = false;
   private failureState?: "pending" | "reported";
   private waitingForImageEditor = false;
+  startupFailure?: ImageEditorDiagnostic;
   private geminiInputs = new Set<string>();
   private readonly steering = new Map<
     string,
@@ -522,7 +523,11 @@ export class AppServerSession {
           const failure = await this.imageEditorReadinessFailure();
           if (failure && !this.requestedStop) {
             this.code = 1;
-            await this.emit("runner.error", failure);
+            // No turn was sent. Let the managed dispatcher decide whether
+            // this is a retry or a final failure once the worker has exited.
+            if (this.options.managedWorkspaceId && !threadId)
+              this.startupFailure = failure;
+            else await this.emit("runner.error", failure);
             this.finish();
           }
         } finally {
@@ -1658,6 +1663,7 @@ export class AppServerSession {
     }
     if (this.code === undefined)
       throw new Error("Runner closed without a terminal turn event");
+    if (this.startupFailure) return;
     const byAgent = [...this.usage].map(([threadId, total]) => ({
       threadId,
       parentThreadId: this.agents.get(threadId) ?? null,

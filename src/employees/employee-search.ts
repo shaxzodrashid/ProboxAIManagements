@@ -10,7 +10,11 @@ import {
   recallsLastNight,
   validTimezone,
 } from "./employee-contract";
-import { sessionEvidence, sessionReceipt } from "./employee-session-policy";
+import {
+  type InboxSessions,
+  sessionEvidence,
+  sessionReceipt,
+} from "./employee-session-policy";
 import {
   allowedSources,
   sourceHref,
@@ -231,6 +235,7 @@ async function hydrate(
   e: ProjectEmployee,
   grants: Set<string>,
   refs: SourceRef[],
+  sessions?: InboxSessions,
 ) {
   const direct = refs.filter((r) => r.type !== "session");
   const byKey = new Map<string, SearchHit>();
@@ -252,7 +257,9 @@ async function hydrate(
     }
   }
   for (const ref of refs.filter((r) => r.type === "session")) {
-    const s = await sessionEvidence(tx, e, ref.id);
+    const s = sessions
+      ? sessions.get(ref.id)
+      : await sessionEvidence(tx, e, ref.id);
     if (!s || ref.version !== sessionReceipt(s)) continue;
     let excerpt = "Managed workspace checkpoint";
     if (!s.libraryBinding) {
@@ -294,6 +301,7 @@ export async function resolveSources(
   e: ProjectEmployee,
   grants: Set<string>,
   work: { sourceRefs: unknown }[],
+  sessions?: InboxSessions,
 ) {
   const all = [
     ...new Map(
@@ -304,13 +312,7 @@ export async function resolveSources(
   ];
   const live = new Map<string, SearchHit>();
   for (let i = 0; i < all.length; i += 40) {
-    const hits = await searchSources(
-      tx,
-      e,
-      grants,
-      { q: "" },
-      all.slice(i, i + 40),
-    );
+    const hits = await hydrate(tx, e, grants, all.slice(i, i + 40), sessions);
     for (const hit of hits) live.set(referenceKey(hit), hit);
   }
   return (refs: SourceRef[]) =>

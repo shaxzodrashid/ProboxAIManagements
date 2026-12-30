@@ -13,6 +13,7 @@ const migrations = [
   "20261229000000_telegram_project_agents",
   "20261229010000_user_locale",
   "20261230000000_employee_personal_memory",
+  "20261230010000_media_session_dispatch",
 ];
 const mode = process.argv[2] ?? "inspect";
 try {

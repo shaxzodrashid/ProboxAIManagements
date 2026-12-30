@@ -23,6 +23,7 @@ import { imageEditorPilotOverride } from "../src/sessions/image-editor-pilot";
 import { AppServerSession } from "../src/sessions/app-server-session";
 import { ProboxAiRunner } from "../src/sessions/proboxai-runner.service";
 import { prepareEditorWorkspace } from "../src/plugins/worker-workspace";
+import { WorkerStartupError } from "../src/plugins/worker-startup";
 
 jest.mock("node:child_process", () => ({
   ...jest.requireActual("node:child_process"),
@@ -281,6 +282,79 @@ describe("ProboxAiRunner start", () => {
     },
   );
 
+  it("classifies the Docker process limit even when stdout closes before the daemon diagnostic", async () => {
+    const home = process.env.PROBOXAI_ARCHIVE_DIR!;
+    jest.spyOn(os, "homedir").mockReturnValue(home);
+    const catalog = join(home, "models.json");
+    await writeFile(catalog, '{"models":[]}');
+    jest.replaceProperty(process, "env", {
+      ...process.env,
+      CODEX_PROVIDER_CATALOG: catalog,
+      PROBOXAI_MANAGED_WORKSPACE_ROOT: join(home, "managed"),
+      PROBOXAI_ALLOWED_WORKSPACE_ROOTS: join(home, "engineering"),
+    });
+    const key = randomUUID();
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      kill: jest.fn(),
+    });
+    spawnMock.mockImplementationOnce(() => {
+      setImmediate(() => {
+        child.stdout.end();
+        setImmediate(() => {
+          child.stderr.write(
+            "docker: Error response from daemon: failed to create task for container: failed to create shim task: ",
+          );
+          child.stderr.end(
+            "OCI runtime create failed: runc create failed: unable to start container process: fork/exec /private/process: resource temporarily unavailable\n",
+          );
+          child.emit("close", 125, null);
+        });
+      });
+      return child as never;
+    });
+    const plugins = {
+      worker: {
+        command: () => ({ bin: "docker", args: [], container: "fixture" }),
+        stopContainer: jest.fn(),
+      },
+      session: async () => ({
+        installs: [
+          { selector: imageEditorSelector, inventory: { dependencies: [] } },
+        ],
+        settings: { config: [], env: {} },
+      }),
+    };
+    const runner = new ProboxAiRunner({} as never, plugins as never);
+    const save = jest.fn();
+    const sessionId = randomUUID();
+    const result = runner.start(
+      {
+        sessionId,
+        turnId: "turn",
+        cwd: workspacePaths(key).work,
+        managedWorkspaceId: key,
+        archiveToDatabase: true,
+        pluginActor: { projectId: randomUUID(), userId: randomUUID() },
+        providerId: "openai",
+        sandbox: "workspace-write",
+        prompt: "Use Image Editor",
+      },
+      save,
+    );
+    await expect(result).rejects.toBeInstanceOf(WorkerStartupError);
+    await expect(result).rejects.toMatchObject({
+      code: "MEDIA_WORKER_PROCESS_LIMIT",
+      message: "Codex plugin worker unavailable",
+    });
+    expect(save).not.toHaveBeenCalled();
+    expect(runner.stopObservation(sessionId, "turn")).toBe(
+      "LOCAL_EXIT_OBSERVED",
+    );
+  });
+
   it("checks a separate legacy Video broker identity before starting a gateway turn", async () => {
     const image = "fixture/gateway@sha256:" + "1".repeat(64);
     const network = "employee-fixture";
@@ -344,6 +418,48 @@ describe("ProboxAiRunner start", () => {
     ]);
     expect(startVideoBroker).not.toHaveBeenCalled();
     expect(worker.command).not.toHaveBeenCalled();
+  });
+
+  it("reports a managed Video broker fork failure after cleaning up its container and socket volume", async () => {
+    jest.replaceProperty(process, "env", {
+      PROBOXAI_PLUGIN_IMAGE: "fixture",
+      PROBOXAI_VIDEO_DATABASE_URL: "fixture",
+    });
+    const { startVideoBroker } = jest.requireActual<
+      typeof import("../src/plugins/video-broker")
+    >("../src/plugins/video-broker");
+    const commands: string[][] = [];
+    execFileMock.mockImplementation(((...args: unknown[]) => {
+      const command = args[1] as string[];
+      commands.push(command);
+      const done = args.at(-1) as (error: Error | null) => void;
+      if (command[0] !== "run") return done(null);
+      done(
+        Object.assign(new Error("private diagnostic"), {
+          code: 125,
+          stderr:
+            "docker: Error response from daemon: failed to create task for container: runc create failed: fork/exec /private: resource temporarily unavailable",
+          stdout: "",
+        }),
+      );
+    }) as unknown as typeof execFile);
+    await expect(
+      startVideoBroker(
+        { projectId: "project", userId: "owner" },
+        "session",
+        { approvals: [] } as unknown as Install,
+        "/workspace",
+        true,
+        "/managed/inputs",
+      ),
+    ).rejects.toMatchObject({ code: "MEDIA_WORKER_PROCESS_LIMIT" });
+    expect(commands.map((c) => c.slice(0, 2))).toEqual([
+      ["volume", "create"],
+      ["run", "-d"],
+      ["rm", "-f"],
+      ["volume", "rm"],
+    ]);
+    expect(commands[3]!.at(-1)).toBe(commands[0]!.at(-1));
   });
 
   it("keeps the Video broker available for the entire configured run", async () => {
