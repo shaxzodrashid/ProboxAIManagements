@@ -23,7 +23,12 @@ import {
 } from "./library-policy";
 import { snapshot, type MediaFile } from "./library-stream";
 import { readFile } from "node:fs/promises";
-import { withOutput, workspacePaths } from "./library-workspace";
+import {
+  checkpointOutput,
+  isMediaCheckpoint,
+  withOutput,
+  workspacePaths,
+} from "./library-workspace";
 const stageKey = (id: string) => "staging/" + id;
 export const revisionKey = (id: string) => "revisions/" + id;
 const receipt = (i: LibraryIntent) => ({
@@ -216,9 +221,19 @@ export class LibraryAssets {
       "projects.files.write",
       true,
     );
+    const scoped = isMediaCheckpoint(f.checkpoint);
+    const expected = scoped
+      ? checkpointOutput(f.checkpoint, d.relativePath)
+      : null;
+    if (scoped && !expected) throw conflict("Select the verified media export");
     return withOutput(workspacePaths(f.key).work, d.relativePath, (stream) =>
       snapshot(stream, async (data) => {
         const digest = data.sha256;
+        if (
+          expected &&
+          (expected.sha256 !== digest || expected.size !== data.size)
+        )
+          throw conflict("The verified media export changed");
         const saved = await this.register(
           a,
           p,

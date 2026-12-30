@@ -26,6 +26,7 @@ import { TURN_SESSION_TOOLS, readTurnSessions } from "./employee-turn-sessions";
 import { TURN_FILE_TOOLS, searchTurnFiles } from "./employee-turn-files";
 import type { TurnRead } from "./employee-turn-contract";
 import { liveStages } from "./employee-stage";
+import { failureCode } from "./employee-failures";
 import { fingerprint, plain, workTitle } from "./employee-contract";
 import { attachmentFields, fileRef } from "./employee-attachments";
 import {
@@ -198,10 +199,49 @@ export async function turnContext(
       [...(focus ? [focus] : []), ...active, ...finished].map((r) => [r.id, r]),
     ).values(),
   ].sort((a, b) => score(b) - score(a));
+  // A rejected follow-up stays in the conversation lane. It is not a
+  // failed assignment, so goal.inspect cannot explain it. Expose only a
+  // known reason against a recent owner message or the exact quoted one.
+  const recentOwnerIds = previous
+    .filter((m) => m.role === "owner")
+    .slice(0, 3)
+    .map((m) => m.id);
+  if (message.replyToId) recentOwnerIds.push(message.replyToId);
+  const failedReplies =
+    s.kind === "route" && message.role === "owner" && recentOwnerIds.length
+      ? await tx.employeeWork.findMany({
+          where: {
+            kind: "route",
+            state: "blocked",
+            run: {
+              lane: "chat",
+              status: "blocked",
+              topic: { employeeId: e.id },
+              messageId: { in: recentOwnerIds },
+              message: { role: "owner", sequence: { lt: message.sequence } },
+            },
+          },
+          select: {
+            kind: true,
+            artifactId: true,
+            sourceRefs: true,
+            result: true,
+            updatedAt: true,
+            run: { select: { messageId: true } },
+          },
+        })
+      : [];
   const readable = await readableWork(tx, e, grants, [
     ...previous.flatMap((m) => (m.resultWork ? [m.resultWork] : [])),
     ...sorted.flatMap((goal) => goal.work),
+    ...failedReplies,
   ]);
+  const replyFailures = failedReplies.flatMap((w) => {
+    const reason = failureCode(w.result);
+    return reason && readable(w)
+      ? [{ messageId: w.run.messageId, reason, at: w.updatedAt }]
+      : [];
+  });
   const goals = fit(
     sorted.map(({ id, revision, status, updatedAt, message: brief, work }) => ({
       runId: id,
@@ -323,6 +363,7 @@ export async function turnContext(
     allowChanges,
     readTools,
     goals,
+    ...(replyFailures.length ? { replyFailures } : {}),
     relatedMessages: related.items.filter(
       (m) => !history.some((h) => h.id === m.id && h.text),
     ),
@@ -645,6 +686,7 @@ export async function readTurnContext(
               w.stage,
               w.sessionStatus,
               w.needsOwner,
+              w.guidance,
               w.issue,
               w.retryAt,
               w.wakeAt,

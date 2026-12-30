@@ -22,8 +22,8 @@ import {
   refsJson,
   type SourceRef,
 } from "./employee-search";
-import { authorizedAssignment, sessionTarget } from "./employee-session-policy";
-import { sessionFollowUp } from "./employee-session-follow-up";
+import { sessionTarget } from "./employee-session-policy";
+import { resolveSessionFollowUp } from "./employee-session-follow-up";
 import type { ModelCatalogService } from "../sessions/model-catalog.service";
 import { sessionRevision, type SessionChange } from "./employee-session-change";
 import { mergeEvidence } from "./employee-context-summary";
@@ -566,9 +566,15 @@ export async function queueBrief(
   const selectedSession = sessionKey
     ? prior?.work.find((w) => w.kind === "session" && w.key === sessionKey)
     : undefined;
-  const followUp = selectedSession?.artifactId
-    ? await sessionFollowUp(tx, e, selectedSession, selectedSession.artifactId)
+  const plan = selectedSession?.artifactId
+    ? await resolveSessionFollowUp(
+        tx,
+        e,
+        selectedSession,
+        selectedSession.artifactId,
+      )
     : null;
+  const followUp = plan?.mode;
   if (automatic && selectedSession?.artifactId && !followUp)
     throw new BlockedSessionFollowUp(selectedSession.artifactId);
   if (
@@ -766,35 +772,11 @@ export async function queueBrief(
         });
         continue;
       }
-      // Never broadcast a correction. A targeted change stays on one active turn.
-      const assignment =
-        s.kind === "session" && s.artifactId ? sessionTarget(s.target) : null;
+      // Keep the exact turn authorized before superseding the old run.
+      // Never rediscover a different live turn or broadcast a correction.
       const live =
-        s.kind === "session" &&
-        s.artifactId &&
-        authorizedAssignment(s, e) &&
-        impactKeys?.includes(s.key)
-          ? await tx.proboxAiTurn.findFirst({
-              where: {
-                sessionId: s.artifactId,
-                status: "RUNNING",
-                OR: [
-                  { codexTurnId: { not: null } },
-                  ...(assignment?.plugin === "image-editor" && !assignment.model
-                    ? [{ session: { providerId: "anthropic" } }]
-                    : []),
-                ],
-                session: {
-                  employeeWorkId: s.id,
-                  runLeaseExpiresAt: { gt: new Date() },
-                  interruptRequestedAt: null,
-                },
-              },
-              orderBy: { startedAt: "desc" },
-            })
-          : null;
+        plan?.mode === "steer" && selectedSession?.id === s.id ? plan : null;
       if (
-        (automatic || followUpSessionId) &&
         s.kind === "session" &&
         s.artifactId &&
         impactKeys?.includes(s.key) &&
@@ -855,9 +837,9 @@ export async function queueBrief(
             data: {
               id: randomUUID(),
               workId: s.id,
-              sessionId: live.sessionId,
-              turnId: live.id,
-              nativeTurnId: live.codexTurnId ?? "image:" + live.id,
+              sessionId: s.artifactId!,
+              turnId: live.turnId,
+              nativeTurnId: live.nativeTurnId,
               revision: run.revision,
               kind: "steer",
               questions: [],
@@ -865,8 +847,8 @@ export async function queueBrief(
               fingerprint: fingerprint([
                 run.id,
                 run.revision,
-                live.id,
-                live.codexTurnId,
+                live.turnId,
+                live.nativeTurnId,
                 text,
               ]),
               expiresAt: new Date(Date.now() + 600000),

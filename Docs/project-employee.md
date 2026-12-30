@@ -60,6 +60,8 @@ On writable turns, the primary decides what to keep in [personal memory](#person
 
 Ask where a task stands in the usual chat. Name it or reply to its message when several assignments are open. The primary can use `goal.list` to locate older work and `goal.inspect` to check the current assignment, including additional pages. It sees verified findings, live leases, pending decisions, retry times, prerequisites and Session state. An expired worker lease does not prove activity. If a checkpoint changes while a reply is being written, the model gets fresh observations before answering. The original assignment keeps running in its own execution slot.
 
+If a correction fails, you can ask what happened in the same chat. The agent can see the failure reason for a recent blocked request and check the original job separately. For active delegated Sessions, `session.search` and an unfocused `session.inspect` return status without the live transcript. New log entries leave that observation intact. Use `timeline: true`, a turn ID or an event ID with `session.inspect` to read versioned history.
+
 The manager releases its execution slot after handing off work. PostgreSQL stores worker assignments, dependencies and results. A running Session holds its own lease. A terminal Session or completed subagent releases eligible dependent work. The manager resumes for verification once all the required evidence is ready. A focused Session follow-up verifies the selected delivery even when another branch remains blocked.
 
 For a milestone within one assignment, give the owner’s intended date, time and timezone. A one-time `wait` step stores an absolute `target.until` and exposes `wakeAt` in the inbox. It consumes no model calls or worker slot until both the deadline and prerequisites are satisfied. The manager can plan another stage after release. This supports gaps of days or months across restarts. Keep a work consumer and the database available for timely delivery. Overdue work is picked up when a consumer returns. Pausing holds work and cancellation stops the remaining steps. Individual Sessions retain their execution and idle limits. Use scheduled briefs for distinct future or recurring assignments.
@@ -425,18 +427,20 @@ Open the Session as the agent owner or ask the agent to inspect it from chat. Wi
 
 An eligible Session exposes `employee.followUp` with the current run, revision, work key and mode. To send guidance, post `mode: "work"` with `requestId`, `text`, `reviseRunId`, `expectedRevision`, `impactKeys: [stepKey]`, `followUpSessionId` and `expectedFollowUpMode` to the project agent messages endpoint. Preserve the request key for an identical retry. A stale mode cannot silently turn a steering instruction into a new launch.
 
-- `steer` targets the active turn.
+- `steer` targets the original queued, starting or running turn.
 - `continue` starts a new assignment on the completed project task.
 - `revise` uses the verified previous media output.
 - `restart` requires a confirmed Image Editor startup failure or missing export, a verified local exit and no unresolved write. It preserves the task, job and pinned inputs.
 
-To steer a running Session, revise its brief and select the workstream. The worker binds the new instruction to the observed Session and native turn. It records the dispatch intent before contacting the runtime and reconciles its acknowledgement. The owner can review the outcome against the revised brief. An ambiguous attempt stays blocked for reconciliation.
+Send additional details in chat or select the Session and revise its brief. A correction during startup waits for the original turn. The worker sends consecutive instructions in revision order and records a receipt for each one. `goal.inspect` reports pending, acknowledged and unconfirmed counts. Acknowledgement confirms receipt only. The owner can review the result against the revised brief, and the original image approval may need renewal before export. Expired or unconfirmed instructions require review and are never replayed automatically.
 
 ### Managed media
 
 The primary receives installed tools through `sessionTools`. Image Editor and Video exports keep their Project Files job, pinned revisions and existing plugin requirements. To provision a new destination the agent can request a new task and job together. Selecting private attachments requires owner review. Project Files read and write grants and `sessions.manage` apply to media delivery. A changed installation or grant invalidates the assignment.
 
-The broker checks the assigned output name, verifies PNG or MP4 content and binds its size and digest to the managed workspace checkpoint. Project Files verifies the selected bytes and saves a keyed revision under the job. Unattended delivery still requires a verified export.
+After a successful local worker exit, the broker verifies the assigned PNG or MP4. It records the name, size and SHA-256 digest in a receipt for that file. Editor caches, previews and temporary files stay private and cannot block delivery. Project Files rechecks the assigned path and bytes before staging the export. The usual approval and access checks still apply.
+
+Revisions start in a fresh workspace with the saved revision pinned as an input. A media receipt cannot resume the old workspace or authorize a startup retry. If verification fails, the Session records a fixed error category without filenames or decoder messages. Only an absent assigned export qualifies for the missing-output restart flow.
 
 ### Previously queued managed jobs
 

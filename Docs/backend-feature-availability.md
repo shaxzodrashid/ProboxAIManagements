@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.23.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.24.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -81,6 +81,7 @@ Available since refers to the first tracked Git release containing this bounded 
 | In-place updates for a managed Image Editor Marketplace package                             | 0.4.15          | supported  | [Contract](../Docs/project-plugins.md)                         |
 | Shared media Session queue with two execution slots and bounded startup retries             | 0.23.0          | supported  | [Contract](../Docs/managed-project-library.md)                 |
 | Read-only pinned inputs and preflight diagnostics for Video and Image Editor Sessions       | 0.21.1          | supported  | [Contract](../Docs/managed-project-library.md)                 |
+| Single-file receipts and export verification for delegated Image Editor and Video work      | 0.24.0          | supported  | [Contract](../Docs/managed-project-library.md)                 |
 | Configured, supported and effective Session inputs per model                                | 0.10.0          | supported  | [Contract](../Docs/session-app-server.md)                      |
 | Project library, revision approvals and isolated job workspaces                             | 0.4.14          | supported  | [Contract](../Docs/managed-project-library.md)                 |
 | Installation-wide model and reasoning effort management with a shared Codex catalog         | 0.3.8           | supported  | [Contract](../Docs/MODEL_PROVIDER_SESSION_MANAGEMENT.md)       |
@@ -90,6 +91,7 @@ Available since refers to the first tracked Git release containing this bounded 
 | Self birthday and independently authorized date parts                                       | 0.2.0-dev.1     | foundation | [Contract](../Docs/profile-privacy-foundations.md)             |
 | Permission-checked inbox snapshots, image thumbnails and video posters                      | 0.23.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | One-time waits that resume an assignment after a deadline and its prerequisites             | 0.21.0          | supported  | [Contract](../Docs/project-employee.md)                        |
+| Ordered corrections to queued and running Sessions with per-instruction receipts            | 0.24.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Personal notes with authorship, categories and source access checks                         | 0.22.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Opt-in project plugin calls with member connections and single-call reviews                 | 0.22.0          | supported  | [Contract](../Docs/project-plugins.md)                         |
 | One primary model with private delegation, relevant memory and two work priorities          | 0.20.0          | supported  | [Contract](../Docs/project-employee.md)                        |
@@ -159,6 +161,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.24.0**: `refs/tags/v0.24.0`, production, deployment-unverified.
 - **0.23.0**: `refs/tags/v0.23.0`, production, deployment-unverified.
 - **0.22.0**: `refs/tags/v0.22.0`, production, deployment-unverified.
 - **0.21.1**: `refs/tags/v0.21.1`, production, deployment-unverified.

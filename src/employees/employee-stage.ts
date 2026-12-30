@@ -15,16 +15,21 @@ export async function liveStages(
 ) {
   const now = new Date();
   const sessions = work.filter((w) => w.kind === "session" && w.artifactId);
-  const pending =
+  const interactions =
     sessions.length && grants.has("sessions.manage")
       ? await tx.employeeInteraction.findMany({
           where: {
             workId: { in: sessions.map((w) => w.id) },
-            state: "pending",
-            expiresAt: { gt: now },
-            kind: { in: ["question", "command", "file", "mcp"] },
+            OR: [
+              {
+                state: "pending",
+                expiresAt: { gt: now },
+                kind: { in: ["question", "command", "file", "mcp"] },
+              },
+              { kind: "steer" },
+            ],
           },
-          select: { workId: true, kind: true },
+          select: { workId: true, kind: true, state: true, expiresAt: true },
         })
       : [];
   const needs = work.flatMap((w) =>
@@ -70,9 +75,18 @@ export async function liveStages(
   }
   return (w: EmployeeWork) => {
     const state = activeState(w, now);
+    const current = interactions.filter((i) => i.workId === w.id);
     const asks = [
-      ...new Set(pending.filter((i) => i.workId === w.id).map((i) => i.kind)),
+      ...new Set(current.filter((i) => i.kind !== "steer").map((i) => i.kind)),
     ].sort();
+    const steers = current.filter((i) => i.kind === "steer");
+    const acknowledged = steers.filter(
+      (i) => i.state === "acknowledged",
+    ).length;
+    const pending = steers.filter(
+      (i) =>
+        ["authorized", "dispatching"].includes(i.state) && i.expiresAt > now,
+    ).length;
     const session =
       w.kind === "session" && w.artifactId
         ? statuses.get(w.artifactId)
@@ -119,6 +133,15 @@ export async function liveStages(
       stage,
       ...(sessionStatus ? { sessionStatus } : {}),
       ...(asks.length ? { needsOwner: asks } : {}),
+      ...(steers.length
+        ? {
+            guidance: {
+              acknowledged,
+              pending,
+              unconfirmed: steers.length - acknowledged - pending,
+            },
+          }
+        : {}),
       ...(pendingInputs ? { pendingInputs } : {}),
       ...(retryAt ? { retryAt } : {}),
       ...(wakeAt ? { wakeAt } : {}),

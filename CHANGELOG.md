@@ -1,5 +1,19 @@
 # Backend changelog
 
+## 0.24.0 — Session corrections and verified media exports
+
+- Send [corrections](Docs/project-employee.md#delegated-ai-sessions) while
+  a Session is queued, starting or running. The worker sends them to the
+  original turn in order. Ask the agent which instructions were received
+  and which still need review.
+- Check a running Session's progress without loading the live transcript.
+  The agent can explain a failed correction separately from the original job.
+- [Image Editor and Video](Docs/project-employee.md#managed-media) now
+  verify the assigned export independently of temporary files. Project
+  Files checks the name, size and digest again before saving it.
+- Follow the [app2 rollout](Docs/release-0.24.0-rollout.md) to update the
+  API and both embedded worker lanes together. No migrations are required.
+
 ## 0.23.0 — Media Session queue and agent inbox previews
 
 - [Managed media Sessions](Docs/managed-project-library.md#media-session-queue)

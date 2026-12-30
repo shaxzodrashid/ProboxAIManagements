@@ -1,11 +1,15 @@
 import { LibrarySessions } from "../library/library-sessions.service";
-import { workspacePaths } from "../library/library-workspace";
+import {
+  mediaCheckpoint,
+  verificationStage,
+  workspacePaths,
+} from "../library/library-workspace";
 import { mediaFile, type Delegation } from "../employees/employee-tools";
 import { inspectMedia } from "../employees/employee-output";
 import { pluginProfileMismatch } from "../plugins/plugin-types";
 import { ManagedInputPermissionError } from "../plugins/worker-workspace";
 import { WorkerStartupError } from "../plugins/worker-startup";
-import { imageWorkerFailures } from "./session-failures";
+import { checkpointUnavailable, imageWorkerFailures } from "./session-failures";
 import { ImageEditorStartupError } from "./image-editor-readiness";
 import {
   mediaConcurrency,
@@ -26,7 +30,10 @@ import {
   employeeSessionAuthority,
 } from "../employees/employee-session-policy";
 import { validateSelection } from "../employees/employee-session-options";
-import { sessionFollowUpTarget } from "../employees/employee-session-follow-up";
+import {
+  pendingNativeTurn,
+  sessionFollowUpTarget,
+} from "../employees/employee-session-follow-up";
 import {
   BadRequestException,
   ConflictException,
@@ -1734,6 +1741,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     const { session, turn, executionPrompt, mode, managedGeneration } = claimed;
     let managedCheckpoint: Prisma.InputJsonObject | undefined;
     let managedFailure: string | null = null;
+    let verifyingOutput: string | undefined;
     let startup: StartupIssue | undefined;
     let executionObserved = false;
     let failed = false;
@@ -1912,29 +1920,49 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         this.runner.stopObservation?.(sessionId, turnId) ===
           "LOCAL_EXIT_OBSERVED"
       ) {
-        managedFailure = "CHECKPOINT_UNAVAILABLE_RESTART_FROM_PINNED_INPUTS";
-        managedCheckpoint = await this.library!.snapshot(
-          session.managedWorkspaceId,
-        );
+        managedFailure = checkpointUnavailable;
+        // Delegated media has one server-selected export. A scratch file
+        // cannot be delivered and isn't an input to a subsequent revision.
         if (
           claimed.employeeTool &&
           session.employeeWorkId &&
           code === 0 &&
           !failed
         ) {
-          managedFailure = "SESSION_OUTPUT_MISSING";
+          verifyingOutput = path.join(
+            session.cwd,
+            mediaFile(claimed.employeeTool.tool, session.employeeWorkId),
+          );
           const output = await inspectMedia(
             session.managedWorkspaceId,
             session.employeeWorkId,
             claimed.employeeTool.tool,
           );
-          managedCheckpoint = { ...managedCheckpoint, output };
+          managedCheckpoint = mediaCheckpoint(output);
+        } else {
+          managedCheckpoint = await this.library!.snapshot(
+            session.managedWorkspaceId,
+          );
         }
         managedFailure = null;
       }
     } catch (failure) {
       failed = true;
-      if (
+      let verification: { code: string; stage: string } | undefined;
+      if (managedFailure === checkpointUnavailable) {
+        const stage = verificationStage(failure, !!verifyingOutput);
+        // Offer a missing-output restart only when the initial lookup of
+        // the assigned file failed. The workspace itself may be missing.
+        const error = failure as NodeJS.ErrnoException;
+        if (
+          verifyingOutput &&
+          stage === "file_missing" &&
+          error.syscall === "lstat" &&
+          error.path === verifyingOutput
+        )
+          managedFailure = "SESSION_OUTPUT_MISSING";
+        verification = { code: managedFailure, stage };
+      } else if (
         session.managedWorkspaceId &&
         managedFailure === "MANAGED_RUNNER_UNAVAILABLE" &&
         (failure instanceof WorkerStartupError ||
@@ -1969,7 +1997,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         await this.recordEvent(sessionId, turnId, {
           type: "runner.error",
           payload:
-            failure instanceof AstraRuntimeError
+            verification ??
+            (failure instanceof AstraRuntimeError
               ? { code: "CODEX_ASTRA_RUNTIME_UNAVAILABLE" }
               : failure instanceof GeminiRuntimeError
                 ? { code: "CODEX_GEMINI_MEDIA_UNAVAILABLE" }
@@ -1978,7 +2007,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
                   ? { code: managedFailure }
                   : failure instanceof RunnerRequestError && failure.failure
                     ? { failure: failure.failure }
-                    : {},
+                    : {}),
           rawLine: "",
         }).catch(() => undefined);
     } finally {
@@ -2013,27 +2042,39 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
             managedCheckpoint,
           )
         : undefined;
-      if (startup) {
-        if (
-          !executionObserved &&
-          saved?.count === 1 &&
-          managedCheckpoint?.files === 0 &&
-          managedCheckpoint.bytes === 0
-        ) {
-          const delay = await queueStartupRetry(
-            tx,
-            current,
-            active,
-            startup.code,
-            observation,
-            now,
-          );
-          if (delay) {
-            await this.stateEvent(tx, sessionId, turnId);
-            return delay;
-          }
+      // The worker may have lost its workspace generation during verification.
+      // Never acknowledge a receipt that the binding did not accept.
+      const staleCheckpoint =
+        !failed && code === 0 && !!managedCheckpoint && saved?.count !== 1;
+      if (
+        startup &&
+        !executionObserved &&
+        saved?.count === 1 &&
+        managedCheckpoint?.files === 0 &&
+        managedCheckpoint.bytes === 0
+      ) {
+        const delay = await queueStartupRetry(
+          tx,
+          current,
+          active,
+          startup.code,
+          observation,
+          now,
+        );
+        if (delay) {
+          await this.stateEvent(tx, sessionId, turnId);
+          return delay;
         }
-        const event = { type: "runner.error", payload: startup, rawLine: "" };
+      }
+      if (startup || staleCheckpoint) {
+        const event = {
+          type: "runner.error",
+          payload: startup ?? {
+            code: checkpointUnavailable,
+            stage: "workspace_changed",
+          },
+          rawLine: "",
+        };
         const archived = archiveRunnerEvent(event);
         await appendSessionEvent(
           tx,
@@ -2054,11 +2095,11 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         turnId,
         current.interruptRequestedAt
           ? "INTERRUPTED"
-          : code === 0 && !failed
+          : code === 0 && !failed && !staleCheckpoint
             ? "COMPLETED"
             : "FAILED",
         observation,
-        managedFailure,
+        staleCheckpoint ? checkpointUnavailable : managedFailure,
         now,
       );
     });
@@ -2105,6 +2146,18 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       },
     });
     if (session.employeeWorkId) {
+      // A queued correction is bound to this turn only. Once it stops,
+      // keep any in-flight receipt intact and close undispatched guidance.
+      await tx.employeeInteraction.updateMany({
+        where: {
+          workId: session.employeeWorkId,
+          sessionId: session.id,
+          ...(turnId ? { turnId } : {}),
+          kind: "steer",
+          state: "authorized",
+        },
+        data: { state: "expired", version: { increment: 1 } },
+      });
       // The checkpoint, terminal state and wakeup become visible together.
       // A concurrent submission still owns its lease and does its own check.
       await tx.employeeWork.updateMany({
@@ -2767,8 +2820,8 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       }
     });
   }
-  private async renewLease(sessionId: string, turnId: string) {
-    const dispatch = await this.prisma.$transaction(async (tx) => {
+  private async renewAndClaim(sessionId: string, turnId: string) {
+    return this.prisma.$transaction(async (tx) => {
       await this.lockRun(tx, sessionId);
       const now = await this.databaseNow(tx);
       const s = await tx.proboxAiSession.findUnique({
@@ -2854,11 +2907,15 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       if (s.employeeWorkId)
         return claimInteraction(tx, s.employeeWorkId, sessionId, turnId);
     });
-    if (dispatch?.kind === "steer") {
+  }
+  private async renewLease(sessionId: string, turnId: string) {
+    let next = await this.renewAndClaim(sessionId, turnId);
+    while (next?.kind === "steer") {
+      const dispatch = next;
       // Commit dispatching first. A crash before the ACK leaves an uncertain intent, never a blind resend.
       const sent = await this.prisma.$transaction(async (tx) => {
         await this.lockRun(tx, sessionId);
-        const { step, grants } = await employeeSessionAuthority(
+        const { step, grants, e } = await employeeSessionAuthority(
           tx,
           dispatch.workId,
           sessionId,
@@ -2885,7 +2942,10 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           !connection ||
           !grants.has("sessions.manage") ||
           current?.state !== "dispatching" ||
-          step.run.revision !== dispatch.revision ||
+          // Further corrections can move the same work and turn to a
+          // later revision. Ordinary approvals remain revision-specific.
+          dispatch.actorId !== e.ownerId ||
+          step.run.revision < dispatch.revision ||
           !dispatch.summary ||
           dispatch.expiresAt <= new Date()
         )
@@ -2906,7 +2966,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           : null;
       });
       const acknowledged = sent ? await sent.receipt : false;
-      await this.prisma.employeeInteraction.updateMany({
+      const receipt = await this.prisma.employeeInteraction.updateMany({
         where: { id: dispatch.id, state: "dispatching" },
         data: {
           state: acknowledged
@@ -2917,8 +2977,13 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
           version: { increment: 1 },
         },
       });
-      return;
+      // Drain a burst in order without spending a heartbeat per message.
+      // Each claim takes a fresh lease and rechecks authority. A concurrent
+      // heartbeat may win the next claim, but cannot skip a pending ACK.
+      if (!acknowledged || !receipt.count) return;
+      next = await this.renewAndClaim(sessionId, turnId);
     }
+    const dispatch = next;
     if (dispatch)
       await this.prisma.$transaction(async (tx) => {
         await this.lockRun(tx, sessionId);
@@ -3112,6 +3177,7 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
     event: RunnerEvent,
   ) {
     const projected = safeRunnerEvent(event);
+    let guidanceReady = false;
     const committed = await this.prisma.$transaction(async (tx) => {
       // Admission/interruption take workspace and task before session. Runner
       // writes must share that order rather than hold session ahead of them.
@@ -3195,11 +3261,26 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
         event.type === "turn.started" &&
         !t.codexTurnId &&
         typeof event.payload.codexTurnId === "string"
-      )
+      ) {
         await tx.proboxAiTurn.update({
           where: { id: turnId },
           data: { codexTurnId: event.payload.codexTurnId },
         });
+        if (s.employeeWorkId) {
+          const bound = await tx.employeeInteraction.updateMany({
+            where: {
+              workId: s.employeeWorkId,
+              sessionId,
+              turnId,
+              nativeTurnId: pendingNativeTurn(turnId),
+              kind: "steer",
+              state: "authorized",
+            },
+            data: { nativeTurnId: event.payload.codexTurnId },
+          });
+          guidanceReady = bound.count > 0;
+        }
+      }
       if (
         turnId &&
         ["turn.completed", "turn.failed", "turn.interrupted"].includes(
@@ -3248,6 +3329,12 @@ export class SessionsService implements OnModuleInit, OnModuleDestroy {
       type: committed.type,
       data: null,
     });
+    // Do not wait for the next heartbeat, or block the event reader on
+    // a steer acknowledgement that needs that same reader to progress.
+    if (guidanceReady && turnId)
+      void this.renewLease(sessionId, turnId).catch(() =>
+        this.logger.warn("Pending Session guidance could not be dispatched"),
+      );
   }
 
   async eventDetail(

@@ -3,7 +3,11 @@ import type { Prisma } from "@prisma/client";
 import { open } from "node:fs/promises";
 const sharp: typeof import("sharp").default = require("sharp");
 import { snapshot } from "../library/library-stream";
-import { withOutput, workspacePaths } from "../library/library-workspace";
+import {
+  checkpointOutput,
+  withOutput,
+  workspacePaths,
+} from "../library/library-workspace";
 import { mediaFile, type MediaTool } from "./employee-tools";
 
 // The application chooses the filename. A model message or an arbitrary
@@ -59,20 +63,7 @@ export function checkedMedia(
   workId: string,
   tool: MediaTool,
 ) {
-  const output =
-    checkpoint && typeof checkpoint === "object" && !Array.isArray(checkpoint)
-      ? checkpoint.output
-      : null;
-  if (
-    !output ||
-    typeof output !== "object" ||
-    Array.isArray(output) ||
-    output.name !== mediaFile(tool, workId) ||
-    typeof output.size !== "number" ||
-    output.size <= 0 ||
-    typeof output.sha256 !== "string" ||
-    !/^[a-f0-9]{64}$/.test(output.sha256)
-  )
-    throw new ConflictException("SESSION_OUTPUT_MISSING");
-  return { name: output.name, size: output.size, sha256: output.sha256 };
+  const output = checkpointOutput(checkpoint, mediaFile(tool, workId));
+  if (!output) throw new ConflictException("SESSION_OUTPUT_MISSING");
+  return output;
 }

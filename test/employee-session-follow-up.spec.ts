@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { EmployeeWork, ProjectEmployee } from "@prisma/client";
 import type { Tx } from "../src/employees/employee-access";
+import { sessionProposal } from "../src/employees/employee-delegation";
 import { employeeSessionAuthority } from "../src/employees/employee-session-policy";
 import {
   sessionFollowUp,
@@ -72,6 +73,7 @@ function failedImage() {
     rawPayload: { code: "IMAGE_EDITOR_STARTUP_FAILED", message: "private" },
   });
   const intent = jest.fn().mockResolvedValue(null);
+  const conflict = jest.fn().mockResolvedValue(null);
   const findSession = jest.fn().mockResolvedValue(session);
   const findTask = jest.fn().mockResolvedValue(null);
   const tx = {
@@ -84,6 +86,7 @@ function failedImage() {
       }),
     },
     proboxAiSession: { findFirst: findSession },
+    employeeInteraction: { findFirst: conflict },
     task: { findFirst: findTask },
     proboxAiTurn: { findMany: async () => [turn] },
     project: {
@@ -133,11 +136,63 @@ function failedImage() {
     check,
     event,
     intent,
+    conflict,
     findSession,
     findTask,
+    permissions,
     tx,
   };
 }
+
+it("only queues guidance for the authorized, original turn during handoff", async () => {
+  const { tx, e, step, session, turn, check, permissions } = failedImage();
+  step.state = "queued";
+  step.instruction = "Export one story";
+  step.digest = (
+    await sessionProposal(tx, e, step, new Set(permissions))
+  ).digest;
+  const live = Object.assign(session, {
+    status: "QUEUED",
+    creationRequestId: step.id,
+    stopConfirmation: "NOT_STARTED",
+    runOwner: null as string | null,
+    runLeaseExpiresAt: null as Date | null,
+    interruptRequestedAt: null as Date | null,
+  });
+  turn.status = "QUEUED";
+  expect(await check()).toBe("steer");
+  live.creationRequestId = randomUUID();
+  expect(await check()).toBeNull();
+  live.creationRequestId = step.id;
+  live.status = "RUNNING";
+  expect(await check()).toBeNull();
+  live.runOwner = "local-worker";
+  live.runLeaseExpiresAt = new Date(Date.now() + 60000);
+  expect(await check()).toBe("steer");
+  Object.assign(turn, { status: "RUNNING", executionStartedAt: new Date() });
+  live.stopConfirmation = "STOP_UNCONFIRMED";
+  expect(await check()).toBe("steer");
+  live.interruptRequestedAt = new Date();
+  expect(await check()).toBeNull();
+  live.interruptRequestedAt = null;
+  live.runLeaseExpiresAt = new Date(0);
+  expect(await check()).toBeNull();
+  live.runLeaseExpiresAt = new Date(Date.now() + 60000);
+  step.steeringClosed = true;
+  expect(await check()).toBeNull();
+  step.steeringClosed = false;
+  step.instruction = "Changed since approval";
+  expect(await check()).toBeNull();
+  step.instruction = "Export one story";
+  permissions.splice(permissions.indexOf("sessions.manage"), 1);
+  expect(await check()).toBeNull();
+});
+
+it("keeps an uncertain correction from authorizing a second attempt", async () => {
+  const { conflict, check } = failedImage();
+  conflict.mockResolvedValueOnce({ id: randomUUID() });
+  expect(await check()).toBeNull();
+});
 
 it("requires an active task both to offer a follow-up and to launch an approved assignment", async () => {
   const { step, session, check, findSession, findTask, tx } = failedImage();

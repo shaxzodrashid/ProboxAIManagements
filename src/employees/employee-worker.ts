@@ -834,12 +834,15 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         if (!session || session.employeeWorkId !== s.id)
           throw new ConflictException("SESSION_NEEDS_VERIFICATION");
         const steer = await tx.employeeInteraction.findFirst({
-          where: { workId: s.id, kind: "steer", revision: s.run.revision },
-          orderBy: { expiresAt: "desc" },
+          where: {
+            workId: s.id,
+            kind: "steer",
+            state: { not: "acknowledged" },
+          },
+          orderBy: { revision: "asc" },
         });
         if (
           steer &&
-          steer.state !== "acknowledged" &&
           (!["QUEUED", "RUNNING"].includes(session.status) ||
             steer.expiresAt <= new Date() ||
             ["expired", "needs_verification"].includes(steer.state))
@@ -1818,8 +1821,33 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             !value.goal &&
             !value.memory &&
             inspected.size > 0;
-          if (report && !clarifying) {
-            for (const prior of inspected.values()) {
+          // A Session can be linked while the model is choosing how to
+          // revise an unstarted step. Re-observe that same step before
+          // acting instead of applying a pre-launch decision to live work.
+          const edit = "answer" in value ? value.goal : undefined;
+          const launching =
+            edit?.action === "revise" &&
+            edit.stepKey &&
+            !edit.sessionChange &&
+            observed
+              .get(edit.runId)
+              ?.steps.some(
+                (w) => w.key === edit.stepKey && w.session?.created === false,
+              )
+              ? edit
+              : undefined;
+          if ((report || launching) && !clarifying) {
+            const pages = launching
+              ? [
+                  {
+                    read: { tool: "goal.inspect", runId: launching.runId },
+                    version: "",
+                  },
+                ]
+              : inspected.values();
+            for (const prior of pages) {
+              // Keep the original fences unless this exact step became live.
+              const snapshot = launching ? new Map(observed) : observed;
               const fresh = await readTurnContext(
                 tx,
                 e,
@@ -1827,18 +1855,37 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
                 s,
                 prior.read,
                 deliveries,
-                observed,
+                snapshot,
               );
               if (!fresh.checkpoint)
                 throw new ConflictException("GOAL_CHANGED");
+              if (launching) {
+                const goal = snapshot.get(launching.runId);
+                const step = goal?.steps.find(
+                  (w) => w.key === launching.stepKey,
+                );
+                if (
+                  goal?.revision !== launching.revision ||
+                  !["queued", "running", "waiting"].includes(goal.status) ||
+                  !step?.session?.created ||
+                  !["queued", "leased"].includes(step.state)
+                )
+                  continue;
+                observed.set(goal.runId, goal);
+                inspected.set(goal.runId + ":0", {
+                  read: prior.read,
+                  ...fresh.checkpoint,
+                });
+              }
               if (fresh.checkpoint.version === prior.version) continue;
               prior.version = fresh.checkpoint.version;
               mergeEvidence(refs, fresh.refs);
               await validateEvidence(tx, e, g, refs);
               if (!reads.append(prior.read, fresh.result))
                 throw new ConflictException("MODEL_NO_PROGRESS");
-              job.context.correction =
-                "The inspected assignment changed while you were writing. Use the latest observations to answer the owner's question.";
+              job.context.correction = launching
+                ? "The selected Session was linked while you were replying. Send any correction to that same step without starting a new job."
+                : "The inspected assignment changed while you were writing. Use the latest observations to answer the owner's question.";
               await this.reserveCall(tx, s);
               return "refresh";
             }

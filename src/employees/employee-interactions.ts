@@ -4,6 +4,7 @@ import { Tx } from "./employee-access";
 import { notifyAgentOwner } from "./employee-notifications";
 import { queueAgentReview } from "./employee-channels";
 import { fingerprint } from "./employee-contract";
+import { pendingNativeTurn } from "./employee-session-follow-up";
 import type { Interaction } from "../sessions/app-server-session";
 import {
   protectSessionPrompt,
@@ -214,17 +215,40 @@ export async function claimInteraction(
 ) {
   const { grants } = await employeeSessionAuthority(tx, workId, sessionId);
   if (!grants.has("sessions.manage")) return null;
-  const row = await tx.employeeInteraction.findFirst({
-    where: {
-      workId,
-      sessionId,
-      turnId,
-      state: "authorized",
-      NOT: { nativeTurnId: { startsWith: "image:" } },
-      expiresAt: { gt: new Date() },
-    },
-    orderBy: { expiresAt: "asc" },
+  const where = {
+    workId,
+    sessionId,
+    turnId,
+    state: "authorized",
+    NOT: [
+      { nativeTurnId: { startsWith: "image:" } },
+      { nativeTurnId: pendingNativeTurn(turnId) },
+    ],
+    expiresAt: { gt: new Date() },
+  };
+  let row = await tx.employeeInteraction.findFirst({
+    where,
+    orderBy: [{ revision: "asc" }, { expiresAt: "asc" }],
   });
+  // A lease renewal may overlap the previous RPC. Never overtake an
+  // in-flight correction or send past a lost acknowledgement. A question
+  // or permission request from the worker can still need an answer.
+  if (
+    row?.kind === "steer" &&
+    (await tx.employeeInteraction.findFirst({
+      where: {
+        workId,
+        kind: "steer",
+        revision: { lt: row.revision },
+        state: { not: "acknowledged" },
+      },
+      select: { id: true },
+    }))
+  )
+    row = await tx.employeeInteraction.findFirst({
+      where: { ...where, kind: { not: "steer" } },
+      orderBy: { expiresAt: "asc" },
+    });
   if (!row) return null;
   const changed = await tx.employeeInteraction.updateMany({
     where: { id: row.id, state: "authorized" },

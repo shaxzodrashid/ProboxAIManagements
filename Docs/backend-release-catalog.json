@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.24.0",
+      "gitRef": "refs/tags/v0.24.0",
+      "channel": "production",
+      "deployment": "deployment-unverified"
+    },
+    {
       "version": "0.23.0",
       "gitRef": "refs/tags/v0.23.0",
       "channel": "production",
@@ -463,6 +469,20 @@
     }
   ],
   "features": [
+    {
+      "id": "project-agent-ordered-corrections",
+      "title": "Ordered corrections to queued and running Sessions with per-instruction receipts",
+      "since": "0.24.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "managed-media-output-receipts",
+      "title": "Single-file receipts and export verification for delegated Image Editor and Video work",
+      "since": "0.24.0",
+      "state": "supported",
+      "contract": "Docs/managed-project-library.md"
+    },
     {
       "id": "managed-media-dispatch",
       "title": "Shared media Session queue with two execution slots and bounded startup retries",

@@ -16,6 +16,19 @@ export const imageWorkerFailures: ReadonlySet<string> = new Set([
   "IMAGE_MODEL_INVALID_CALL",
 ]);
 
+export const checkpointUnavailable =
+  "CHECKPOINT_UNAVAILABLE_RESTART_FROM_PINNED_INPUTS";
+export const verificationStages: ReadonlySet<string> = new Set([
+  "access_denied",
+  "file_missing",
+  "unsafe_entry",
+  "unsupported_entry",
+  "workspace_limit",
+  "workspace_changed",
+  "media_validation",
+  "read_failed",
+]);
+
 export const sessionRecoveryReasons = [
   "OWNER_LOST",
   "AUTHORIZATION_LOST",
@@ -30,6 +43,6 @@ export const sessionRecoveryReasons = [
   "MANAGED_RUNNER_UNAVAILABLE",
   "MANAGED_DESTINATION_UNAVAILABLE",
   "WORKSPACE_UNAVAILABLE_RESTART_FROM_PINNED_INPUTS",
-  "CHECKPOINT_UNAVAILABLE_RESTART_FROM_PINNED_INPUTS",
+  checkpointUnavailable,
   ...imageWorkerFailures,
 ];

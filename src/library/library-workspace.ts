@@ -3,6 +3,7 @@ import {
   ConflictException,
   ServiceUnavailableException,
 } from "@nestjs/common";
+import type { Prisma } from "@prisma/client";
 import { link } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { measure } from "./library-stream";
@@ -27,10 +28,30 @@ import {
 } from "../storage/workspace-path-policy.service";
 import { MAX_BYTES } from "./library.dto";
 import { hash, label } from "./library-policy";
-const invalid = () =>
-  new ConflictException(
-    "Workspace checkpoint unavailable or changed. Restart a new session from pinned inputs.",
-  );
+class WorkspaceCheckpointError extends ConflictException {
+  constructor(
+    readonly stage: "unsafe_entry" | "workspace_limit" | "workspace_changed",
+  ) {
+    super(
+      "Workspace checkpoint unavailable or changed. Restart a new session from pinned inputs.",
+    );
+  }
+}
+const invalid = (
+  stage: WorkspaceCheckpointError["stage"] = "workspace_changed",
+) => new WorkspaceCheckpointError(stage);
+
+// Pass only fixed categories to Session history. Native errors may contain
+// absolute paths, private filenames or decoder output.
+export function verificationStage(error: unknown, media: boolean) {
+  if (error instanceof WorkspaceCheckpointError) return error.stage;
+  if (error instanceof BadRequestException) return "unsupported_entry";
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (code === "EACCES" || code === "EPERM") return "access_denied";
+  if (code === "ENOENT") return "file_missing";
+  if (code === "ELOOP") return "unsafe_entry";
+  return media && !code ? "media_validation" : "read_failed";
+}
 export function workspacePaths(id: string) {
   if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id))
     throw invalid();
@@ -56,7 +77,7 @@ export function workspacePaths(id: string) {
 }
 async function exact(p: string) {
   const real = await realpath(p);
-  if (path.relative(real, p) !== "") throw invalid();
+  if (path.relative(real, p) !== "") throw invalid("unsafe_entry");
   return real;
 }
 export async function withOutput<T>(
@@ -81,7 +102,7 @@ export async function withOutput<T>(
   let target = root;
   for (const part of parts) {
     target = path.join(target, part);
-    if ((await lstat(target)).isSymbolicLink()) throw invalid();
+    if ((await lstat(target)).isSymbolicLink()) throw invalid("unsafe_entry");
   }
   await exact(target);
   const st = await lstat(target);
@@ -118,6 +139,48 @@ export async function readOutput(root: string, relative: string) {
     return Buffer.concat(parts);
   });
 }
+
+// A delegated media revision starts in a fresh workspace with a pinned
+// export. This receipt cannot substitute for a directory hash on resume.
+export function mediaCheckpoint(output: {
+  name: string;
+  size: number;
+  sha256: string;
+}) {
+  return { schema: 2, scope: "media-output", output } as const;
+}
+
+// Schema 1 can also include a media export from an older worker.
+export function checkpointOutput(value: Prisma.JsonValue, name: string) {
+  const output =
+    value && typeof value === "object" && !Array.isArray(value)
+      ? value.output
+      : null;
+  if (
+    !output ||
+    typeof output !== "object" ||
+    Array.isArray(output) ||
+    output.name !== name ||
+    typeof output.size !== "number" ||
+    !Number.isSafeInteger(output.size) ||
+    output.size <= 0 ||
+    output.size > MAX_BYTES ||
+    typeof output.sha256 !== "string" ||
+    !/^[a-f0-9]{64}$/.test(output.sha256)
+  )
+    return null;
+  return { name, size: output.size, sha256: output.sha256 };
+}
+
+export function isMediaCheckpoint(value: unknown) {
+  return (
+    !!value &&
+    typeof value === "object" &&
+    (("scope" in value && value.scope === "media-output") ||
+      ("schema" in value && value.schema === 2))
+  );
+}
+
 export async function checkpoint(root: string) {
   await exact(root);
   const dig = createHash("sha256");
@@ -125,24 +188,25 @@ export async function checkpoint(root: string) {
     bytes = 0,
     entries = 0;
   async function walk(prefix: string, depth: number) {
-    if (depth > 48) throw invalid();
+    if (depth > 48) throw invalid("workspace_limit");
     const names = await readdir(path.join(root, prefix), {
       withFileTypes: true,
     });
     names.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const f of names) {
-      if (++entries > 4096) throw invalid();
+      if (++entries > 4096) throw invalid("workspace_limit");
       const rel = prefix ? prefix + "/" + f.name : f.name;
       if (rel === "inputs") continue;
-      if (f.isSymbolicLink()) throw invalid();
+      if (f.isSymbolicLink()) throw invalid("unsafe_entry");
       if (f.isDirectory()) {
         dig.update(JSON.stringify(["dir", rel]));
         await walk(rel, depth + 1);
         continue;
       }
-      if (!f.isFile()) throw invalid();
+      if (!f.isFile()) throw invalid("unsafe_entry");
       const size = (await lstat(path.join(root, rel))).size;
-      if (size > MAX_BYTES || bytes + size > 4 * 1024 ** 3) throw invalid();
+      if (size > MAX_BYTES || bytes + size > 4 * 1024 ** 3)
+        throw invalid("workspace_limit");
       const measured = await withOutput(root, rel, (stream) => measure(stream));
       if (measured.size !== size) throw invalid();
       files++;
@@ -224,7 +288,12 @@ export async function prepareWorkspace(
     await mkdir(home, { mode: 0o700 });
     await mkdir(work, { mode: 0o700 });
   } else {
-    if (!previous || typeof previous !== "object" || !("sha256" in previous))
+    if (
+      !previous ||
+      typeof previous !== "object" ||
+      isMediaCheckpoint(previous) ||
+      !("sha256" in previous)
+    )
       throw invalid();
     if ((await checkpoint(work)).sha256 !== previous.sha256) throw invalid();
   }

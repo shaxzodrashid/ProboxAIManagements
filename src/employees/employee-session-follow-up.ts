@@ -29,6 +29,13 @@ export type SessionFollowUp = {
   mode: SessionFollowUpMode;
 };
 
+// A queued assignment already owns its one durable turn. Only the runner
+// processing turn.started for that turn may bind a pending native ID.
+export const pendingNativeTurn = (turnId: string) => "pending:" + turnId;
+type FollowUpPlan =
+  | { mode: "steer"; turnId: string; nativeTurnId: string }
+  | { mode: Exclude<SessionFollowUpMode, "steer"> };
+
 // For an authorized Session relation aliased as s, read one diagnostic
 // without loading a transcript. Startup can fail before any assistant reply.
 export const sessionIssueSql = Prisma.sql`
@@ -99,7 +106,7 @@ async function eligible(
   e: ProjectEmployee,
   step: EmployeeWork,
   sessionId: string,
-): Promise<SessionFollowUpMode | null> {
+): Promise<FollowUpPlan | null> {
   let target;
   try {
     target = sessionTarget(step.target);
@@ -124,14 +131,19 @@ async function eligible(
   const [turn, extra] = await tx.proboxAiTurn.findMany({
     where: { sessionId },
     take: 2,
-    select: { id: true, status: true, requestedById: true, codexTurnId: true },
+    select: {
+      id: true,
+      status: true,
+      requestedById: true,
+      codexTurnId: true,
+      executionStartedAt: true,
+    },
   });
   if (
     extra ||
     !turn ||
     turn.id !== session.creationInitialTurnId ||
-    turn.requestedById !== e.ownerId ||
-    turn.status !== session.status
+    turn.requestedById !== e.ownerId
   )
     return null;
 
@@ -143,24 +155,42 @@ async function eligible(
     (await searchSources(tx, e, grants, { q: "" }, refs)).length !== refs.length
   )
     return null;
-  if (session.status === "RUNNING") {
+  if (session.status === "QUEUED" || session.status === "RUNNING") {
+    // Dispatch claims the Session before the runner claims its turn. Both
+    // transitions can race a correction, including an empty startup retry.
+    const waiting =
+      turn.status === "QUEUED" &&
+      !turn.executionStartedAt &&
+      !turn.codexTurnId &&
+      session.stopConfirmation === "NOT_STARTED";
+    const active =
+      session.status === "QUEUED"
+        ? waiting && !session.runOwner && !session.runLeaseExpiresAt
+        : (waiting || (turn.status === "RUNNING" && turn.executionStartedAt)) &&
+          session.runOwner &&
+          session.runLeaseExpiresAt &&
+          session.runLeaseExpiresAt > new Date();
+    if (
+      !active ||
+      (!turn.codexTurnId && session.creationRequestId !== step.id) ||
+      !grants.has("sessions.manage") ||
+      !["queued", "leased"].includes(step.state) ||
+      step.steeringClosed ||
+      step.digest !== proposal.digest
+    )
+      return null;
     const legacyImage =
       target.plugin === "image-editor" &&
       !target.model &&
       session.providerId === "anthropic";
-    return grants.has("sessions.manage") &&
-      ["queued", "leased"].includes(step.state) &&
-      !step.steeringClosed &&
-      step.digest === proposal.digest &&
-      session.runOwner &&
-      session.runLeaseExpiresAt &&
-      session.runLeaseExpiresAt > new Date() &&
-      (turn.codexTurnId || legacyImage)
-      ? "steer"
-      : null;
+    const nativeTurnId =
+      turn.codexTurnId ??
+      (legacyImage ? "image:" + turn.id : pendingNativeTurn(turn.id));
+    return { mode: "steer", turnId: turn.id, nativeTurnId };
   }
 
   if (
+    turn.status !== session.status ||
     session.stopConfirmation !== "LOCAL_EXIT_OBSERVED" ||
     !session.runnerExitedAt ||
     session.runOwner ||
@@ -178,9 +208,9 @@ async function eligible(
       )
     )
       return null;
-    if (!target.plugin) return target.jobId ? null : "continue";
+    if (!target.plugin) return target.jobId ? null : { mode: "continue" };
     await mediaVersion(tx, e, step);
-    return "revise";
+    return { mode: "revise" };
   }
 
   // A failed video can already have incurred a charge. For images, require
@@ -203,24 +233,26 @@ async function eligible(
   )
     return null;
   if (session.recoveryReason === "SESSION_OUTPUT_MISSING")
-    return step.result === "SESSION_OUTPUT_MISSING" ? "restart" : null;
+    return step.result === "SESSION_OUTPUT_MISSING"
+      ? { mode: "restart" }
+      : null;
   if (session.recoveryReason || turn.codexTurnId || session.codexThreadId)
     return null;
   const failure = await imageEditorStartupFailure(tx, sessionId, turn.id);
   return failure &&
     (step.result === failure || step.result === "SESSION_NEEDS_VERIFICATION")
-    ? "restart"
+    ? { mode: "restart" }
     : null;
 }
 
 // Both callers operate on current work loaded in this transaction. Admission
 // already fenced the prior revision before inserting its successor.
-export async function sessionFollowUp(
+export async function resolveSessionFollowUp(
   tx: Tx,
   e: ProjectEmployee,
   step: EmployeeWork,
   sessionId: string,
-): Promise<SessionFollowUpMode | null> {
+): Promise<FollowUpPlan | null> {
   if (
     e.paused ||
     !e.capabilities.includes("session") ||
@@ -236,9 +268,6 @@ export async function sessionFollowUp(
         fence: step.fence,
         state: step.state,
         artifactId: sessionId,
-        interactions: {
-          none: { kind: "steer", state: { not: "acknowledged" } },
-        },
         run: {
           lane: "work",
           ...(step.state === "done" ? {} : { policyRevision: e.revision }),
@@ -266,7 +295,32 @@ export async function sessionFollowUp(
   )
     return null;
   try {
-    return await eligible(tx, e, step, sessionId);
+    const plan = await eligible(tx, e, step, sessionId);
+    if (!plan) return null;
+    // Further corrections can queue only behind unexpired guidance to the
+    // same turn. An uncertain dispatch still prevents any replay or relaunch.
+    const conflict = await tx.employeeInteraction.findFirst({
+      where: {
+        workId: step.id,
+        kind: "steer",
+        state: { not: "acknowledged" },
+        ...(plan.mode === "steer"
+          ? {
+              OR: [
+                { state: { notIn: ["authorized", "dispatching"] } },
+                { expiresAt: { lte: new Date() } },
+                { actorId: null },
+                { actorId: { not: e.ownerId } },
+                { sessionId: { not: sessionId } },
+                { turnId: { not: plan.turnId } },
+                { nativeTurnId: { not: plan.nativeTurnId } },
+              ],
+            }
+          : {}),
+      },
+      select: { id: true },
+    });
+    return conflict ? null : plan;
   } catch (error) {
     // Losing access to the agent or its sources removes the action, while
     // separately authorized Session history remains readable.
@@ -277,6 +331,15 @@ export async function sessionFollowUp(
       return null;
     throw error;
   }
+}
+
+export async function sessionFollowUp(
+  tx: Tx,
+  e: ProjectEmployee,
+  step: EmployeeWork,
+  sessionId: string,
+): Promise<SessionFollowUpMode | null> {
+  return (await resolveSessionFollowUp(tx, e, step, sessionId))?.mode ?? null;
 }
 
 export async function sessionFollowUpTarget(

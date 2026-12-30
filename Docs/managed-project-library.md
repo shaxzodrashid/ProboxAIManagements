@@ -44,7 +44,9 @@ All catalog routes sit under `/api/v1/projects/{projectId}/library`. The browser
 
 Writes lock the authorization workspace in shared mode and then the project row. Project membership and role changes take the existing exclusive workspace lock. Session metadata shares the existing task and Session fencing protocol. Blob I/O and rendering happen outside those transactions. Folder descendants carry ancestor IDs and an effective Trash depth updated atomically with each move. Labels, breadcrumbs and physical paths are never foreign keys.
 
-Saving inserts a new immutable revision, the operation receipt, and an audit/outbox event in one transaction. Session generations fence stale exports. Follow-up turns compare a SHA-256 checkpoint of the retained working directory and stage only pinned revisions. A missing or mismatched checkpoint requires a new Session from the inputs. The file cap is 64 MiB, with up to 512 MiB and 4,096 entries in a checkpoint. The worker mounts input bytes read-only and never recursively publishes its work directory.
+Saving inserts a new immutable revision, the operation receipt, and an audit/outbox event in one transaction. Session generations fence stale exports. Follow-up turns compare a SHA-256 checkpoint of the retained working directory and stage only pinned revisions. A missing or mismatched checkpoint requires a new Session from the inputs. A full checkpoint allows up to 1 GiB per file, 4 GiB in total and 4,096 entries. The worker mounts input bytes read-only and never recursively publishes its work directory.
+
+Successful agent assignments that specify Image Editor or Video use a single-file receipt (`schema: 2`, `scope: "media-output"`). Only the designated regular file can be selected, and its length and SHA-256 must still match. Temporary files do not enter the receipt. A later edit starts from a pinned Project Files revision. Full directory checkpoints (`schema: 1`) remain required for workspace reuse and empty-workspace startup retries. Existing checkpoints with a verified media output remain readable.
 
 ### Input access for managed media Sessions
 

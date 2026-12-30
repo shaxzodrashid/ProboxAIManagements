@@ -6,8 +6,42 @@ import {
 } from "../src/sessions/safe-session-event";
 import { runnerFailure } from "../src/sessions/runner-failure";
 import { archiveRunnerEvent } from "../src/sessions/session-history";
+import { checkpointUnavailable } from "../src/sessions/session-failures";
 
 describe("bounded persisted session projection", () => {
+  it.each([
+    [checkpointUnavailable, "access_denied"],
+    ["SESSION_OUTPUT_MISSING", "file_missing"],
+  ])(
+    "preserves only safe file checks for %s in the archive and live history",
+    (code, stage) => {
+      const event = {
+        type: "runner.error",
+        payload: { code, stage, message: "private", path: "/private/filename" },
+        rawLine: "private",
+      };
+      expect(archiveRunnerEvent(event).data).toEqual({ code, stage });
+      expect(projectAppServerEvent(event).payload).toEqual({
+        projectionVersion: 1,
+        code,
+        stage,
+      });
+      expect(
+        eventResponse({
+          id: "e",
+          type: event.type,
+          projectionVersion: 1,
+          rawPayload: event.payload,
+        } as never).data,
+      ).toEqual({ projectionVersion: 1, code, stage });
+      expect(
+        archiveRunnerEvent({
+          ...event,
+          payload: { ...event.payload, stage: "/private/filename" },
+        }).data,
+      ).toEqual({ code });
+    },
+  );
   it.each(["SESSION_RUN_TIME_LIMIT", "SESSION_RUN_IDLE_TIMEOUT"])(
     "retains only the public duration for %s in live, archived, and replayed diagnostics",
     (code) => {

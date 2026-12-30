@@ -5,7 +5,11 @@ import {
   imageEditorFailureStage,
   isImageEditorFailure,
 } from "./image-editor-readiness";
-import { imageWorkerFailures } from "./session-failures";
+import {
+  checkpointUnavailable,
+  imageWorkerFailures,
+  verificationStages,
+} from "./session-failures";
 import { storedRunnerFailure } from "./runner-failure";
 import { MAX_SESSION_MINUTES } from "./session-run-limits";
 import { RunnerEvent } from "./proboxai-runner.service";
@@ -160,6 +164,12 @@ export function runnerErrorPayload(payload: Record<string, unknown>) {
   if (isImageEditorFailure(code)) {
     const stage = imageEditorFailureStage(code, payload.stage);
     return stage ? { code, stage } : { code };
+  }
+  if (code === checkpointUnavailable || code === "SESSION_OUTPUT_MISSING") {
+    const stage = payload.stage;
+    return typeof stage === "string" && verificationStages.has(stage)
+      ? { code, stage }
+      : { code };
   }
   if (
     code === "INPUT_PERMISSION_DENIED" ||

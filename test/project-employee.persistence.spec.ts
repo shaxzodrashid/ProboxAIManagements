@@ -17,8 +17,13 @@ import {
   RunnerOptions,
   RunnerEvent,
 } from "../src/sessions/proboxai-runner.service";
-import { mkdir, writeFile, readFile, readdir } from "node:fs/promises";
-import { workspacePaths } from "../src/library/library-workspace";
+import { mkdir, writeFile, readFile, readdir, symlink } from "node:fs/promises";
+import {
+  checkpoint,
+  prepareWorkspace,
+  workspacePaths,
+} from "../src/library/library-workspace";
+import { LibraryAssets } from "../src/library/library-assets.service";
 import { ManagedInputPermissionError } from "../src/plugins/worker-workspace";
 import { WorkerStartupError } from "../src/plugins/worker-startup";
 import { ImageEditorStartupError } from "../src/sessions/image-editor-readiness";
@@ -51,6 +56,7 @@ import {
 } from "../src/employees/employee-model";
 import { EmployeeWorker } from "../src/employees/employee-worker";
 import { SessionsService } from "../src/sessions/sessions.service";
+import { checkpointUnavailable } from "../src/sessions/session-failures";
 import type { Interaction } from "../src/sessions/app-server-session";
 import { validatePlan } from "../src/employees/employee-contract";
 import { designTarget } from "../src/employees/employee-design-review";
@@ -9045,6 +9051,509 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       },
     };
   }
+  function pauseDispatch(service: SessionsService) {
+    return jest
+      .spyOn(
+        service as unknown as { scheduleCreationDispatch(): void },
+        "scheduleCreationDispatch",
+      )
+      .mockImplementation(() => {});
+  }
+  it("delivers only the assigned, verified Story PNG when the worker's font is unreadable", async () => {
+    const { steps, cleanup } = await posterBatch();
+    const originalReview = reviewResponse;
+    try {
+      const sharp = sharpModule as unknown as typeof sharpModule.default;
+      const story = await sharp({
+        create: {
+          width: 1080,
+          height: 1920,
+          channels: 3,
+          background: "#ededed",
+        },
+      })
+        .png()
+        .toBuffer();
+      const font = join("studio", "Geologica-Bold.ttf");
+      const unprivileged = !!process.geteuid?.();
+      const failures = [
+        "unsafe_entry",
+        "media_validation",
+        "workspace_changed",
+        ...(unprivileged ? ["access_denied"] : []),
+      ];
+      const count = 1 + failures.length;
+      plan = { steps: steps.slice(0, count) };
+      reviewResponse = {
+        outcome: "allow",
+        reason: "authorized",
+        authorization: "explicit",
+        risk: "low",
+      };
+      simulateChild = async (opts) => {
+        const name = opts.prompt.match(/deliverable-[a-f0-9-]+\.png/)![0];
+        const studio = join(opts.cwd, "studio");
+        await mkdir(studio);
+        // The production worker and service run under separate UIDs. Mode
+        // 000 reproduces the service's EACCES in this single-user fixture.
+        await writeFile(join(opts.cwd, font), "worker-only font", {
+          mode: 0o000,
+        });
+        await writeFile(join(studio, "preview.png"), story);
+        if (!unprivileged)
+          await symlink("preview.png", join(studio, "current"));
+        const output = join(opts.cwd, name);
+        if (opts.prompt.includes("Export poster 1"))
+          return symlink("studio/preview.png", output);
+        if (opts.prompt.includes("Export poster 2"))
+          return writeFile(output, "invalid");
+        if (opts.prompt.includes("Export poster 4"))
+          return writeFile(output, story, { mode: 0o000 });
+        await writeFile(output, story);
+        if (opts.prompt.includes("Export poster 3"))
+          await db.libraryBinding.update({
+            where: { sessionId: opts.sessionId },
+            data: { generation: { increment: 1 } },
+          });
+      };
+      const job = await workBrief("Create story images for the holiday");
+      const jobs = () =>
+        db.employeeWork.findMany({
+          where: { runId: job.runId, kind: "session" },
+          orderBy: { key: "asc" },
+        });
+      for (let i = 0; i < 80; i++) {
+        await drain();
+        const rows = await jobs();
+        if (
+          rows.length === count &&
+          rows.every((w) => ["done", "blocked"].includes(w.state))
+        )
+          break;
+        await delay(50);
+      }
+      const results = await jobs();
+      expect(results).toMatchObject([
+        { state: "done" },
+        ...failures.map(() => ({
+          state: "blocked",
+          result: checkpointUnavailable,
+        })),
+      ]);
+      for (const [index, stage] of failures.entries()) {
+        const id = results[index + 1]!.artifactId!;
+        const failure = await db.sessionEvent.findFirstOrThrow({
+          where: { sessionId: id, type: "runner.error" },
+        });
+        expect(failure.rawPayload).toEqual({
+          projectionVersion: 1,
+          code: checkpointUnavailable,
+          stage,
+        });
+        expect(
+          (await app.get(SessionsService).get(owner, id)).employee?.followUp,
+        ).toBeUndefined();
+      }
+      const work = results[0]!;
+      const sessionId = work.artifactId!;
+      const session = await db.proboxAiSession.findUniqueOrThrow({
+        where: { id: sessionId },
+        include: { libraryBinding: true },
+      });
+      const key = session.managedWorkspaceId!;
+      const dir = workspacePaths(key).work;
+      const { generation, checkpoint: receipt } = session.libraryBinding!;
+      const name = mediaFile("image-editor", work.id);
+      expect(receipt).toMatchObject({
+        scope: "media-output",
+        output: { name, size: story.length, sha256: digest(story) },
+      });
+      expect(receipt).not.toHaveProperty("sha256");
+      if (unprivileged)
+        await expect(checkpoint(dir)).rejects.toMatchObject({
+          code: "EACCES",
+          syscall: "open",
+          path: join(dir, font),
+        });
+      else await expect(checkpoint(dir)).rejects.toThrow(/checkpoint/);
+      await expect(
+        prepareWorkspace(key, receipt, generation + 1, []),
+      ).rejects.toThrow(/checkpoint/);
+      const select = (relativePath: string) =>
+        app.get(LibraryAssets).select(owner, p, sessionId, {
+          requestId: uuid(),
+          generation,
+          relativePath,
+        });
+      await expect(select("studio/preview.png")).rejects.toThrow(
+        "Select the verified media export",
+      );
+      await writeFile(join(dir, name), Buffer.from(story).fill(0));
+      await expect(select(name)).rejects.toThrow(
+        "The verified media export changed",
+      );
+      const sessions = results.map((w) => w.artifactId!);
+      expect(
+        await db.libraryRevision.findMany({
+          where: { sessionId: { in: sessions } },
+        }),
+      ).toMatchObject([
+        { sessionId, requestedName: name, sha256: digest(story) },
+      ]);
+      expect(
+        await db.libraryIntent.count({
+          where: { sessionId: { in: sessions } },
+        }),
+      ).toBe(1);
+    } finally {
+      reviewResponse = originalReview;
+      await cleanup();
+    }
+  });
+  it("handles a Session linking mid-reply and stops the queue on a lost receipt", async () => {
+    const { steps, cleanup } = await posterBatch();
+    const service = app.get(SessionsService);
+    const schedule = pauseDispatch(service);
+    const originalReview = reviewResponse;
+    const models = app.get(EmployeeModel);
+    const respond = models.respondToTurn.bind(models);
+    const hook = jest.spyOn(models, "respondToTurn");
+    try {
+      plan = { steps: steps.slice(0, 1) };
+      reviewResponse = {
+        outcome: "allow",
+        reason: "authorized",
+        authorization: "explicit",
+        risk: "low",
+      };
+      const subject = "Make a story for the holiday schedule";
+      const job = await brief(subject);
+      await worker.one();
+      const planned = await db.employeeWork.findFirstOrThrow({
+        where: { runId: job.runId, kind: "session" },
+      });
+      expect(planned.artifactId).toBeNull();
+      const text = "Centre all the copy";
+      route(text, "revise", subject, { stepKey: planned.key });
+      const reply = await brief(text);
+      hook.mockImplementationOnce(async (...args) => {
+        const answer = await respond(...args);
+        // Let an independent worker attach the Session before the reply commits.
+        await drain();
+        return answer;
+      });
+      await worker.one();
+      const current = () =>
+        db.employeeWork.findUniqueOrThrow({ where: { id: planned.id } });
+      const sessionId = (await current()).artifactId!;
+      expect(sessionId).toBeTruthy();
+      expect(captures.at(-1)).toMatchObject({
+        message: text,
+        observations: [
+          { tool: "goal.inspect", result: { runId: job.runId, revision: 1 } },
+        ],
+      });
+      expect((await current()).runId).toBe(reply.runId);
+      const instructions = () =>
+        db.employeeInteraction.findMany({
+          where: { workId: planned.id, kind: "steer" },
+          orderBy: { revision: "asc" },
+        });
+      expect(await instructions()).toMatchObject([
+        { sessionId, state: "authorized", summary: text },
+      ]);
+      await workBrief("Use one line for the hours", {
+        reviseRunId: reply.runId,
+        expectedRevision: 2,
+        impactKeys: [planned.key],
+        followUpSessionId: sessionId,
+        expectedFollowUpMode: "steer",
+      });
+      const sent: string[] = [];
+      const render = simulateChild!;
+      simulateChild = async (opts, publish) => {
+        connections.set(sessionId, {
+          getInteractions: () => [],
+          reply: () => false,
+          steer: async (body) => {
+            sent.push(body);
+            throw new Error("Receipt lost");
+          },
+        });
+        await publish({
+          type: "turn.started",
+          payload: { codexTurnId: uuid() },
+          rawLine: "",
+        });
+        for (
+          let i = 0;
+          i < 100 && (await instructions())[0]?.state !== "needs_verification";
+          i++
+        )
+          await delay(25);
+        await service["renewLease"](sessionId, opts.turnId!);
+        return render(opts, publish);
+      };
+      schedule.mockRestore();
+      await service.dispatchPendingCreations();
+      for (
+        let i = 0;
+        i < 100 && (await instructions())[1]?.state !== "expired";
+        i++
+      )
+        await delay(25);
+      await drain();
+      expect(sent).toEqual([text]);
+      expect(await instructions()).toMatchObject([
+        { state: "needs_verification" },
+        { state: "expired" },
+      ]);
+      expect(await current()).toMatchObject({
+        state: "blocked",
+        result: "SESSION_NEEDS_VERIFICATION",
+      });
+      expect(await db.libraryRevision.count({ where: { sessionId } })).toBe(0);
+    } finally {
+      hook.mockRestore();
+      connections.clear();
+      schedule.mockRestore();
+      reviewResponse = originalReview;
+      await cleanup();
+    }
+  });
+  it("keeps rapid owner corrections on one media turn through queueing, startup and live log updates", async () => {
+    const { steps, cleanup } = await posterBatch();
+    const service = app.get(SessionsService);
+    const render = simulateChild!;
+    const originalReview = reviewResponse;
+    const schedule = pauseDispatch(service);
+    const before = starts.length;
+    const native = uuid();
+    const steers: string[] = [];
+    let acknowledge!: () => void;
+    const firstReceipt = new Promise<void>(
+      (resolve) => (acknowledge = resolve),
+    );
+    let finish!: () => void;
+    const held = new Promise<void>((resolve) => (finish = resolve));
+    let emit!: (ev: RunnerEvent) => Promise<void>;
+    try {
+      plan = { steps: steps.slice(0, 1) };
+      reviewResponse = {
+        outcome: "allow",
+        reason: "authorized",
+        authorization: "explicit",
+        risk: "low",
+      };
+      simulateChild = async (opts, publish) => {
+        emit = publish;
+        connections.set(opts.sessionId, {
+          getInteractions: () => [],
+          reply: () => false,
+          steer: (text, _id, _files, expected) => {
+            if (expected !== native) return null;
+            steers.push(text);
+            return firstReceipt.then(() => ({}));
+          },
+        });
+        await held;
+        return render(opts, publish);
+      };
+      const subject = "Create an Instagram and Telegram story about our hours";
+      const job = await brief(subject);
+      await drain();
+      const step = await db.employeeWork.findFirstOrThrow({
+        where: { runId: job.runId, kind: "session" },
+      });
+      const sessionId = step.artifactId!;
+      const session = () =>
+        db.proboxAiSession.findUniqueOrThrow({ where: { id: sessionId } });
+      const turnId = (await session()).creationInitialTurnId!;
+      const guidance = () =>
+        db.employeeInteraction.findMany({
+          where: { workId: step.id, kind: "steer" },
+          orderBy: { revision: "asc" },
+        });
+      const first = "Use centred layout";
+      const second = "Keep the opening hours on one line";
+      expect((await session()).status).toBe("QUEUED");
+      expect(
+        (await service.get(owner, sessionId)).employee?.followUp,
+      ).toMatchObject({
+        runId: job.runId,
+        stepKey: step.key,
+        revision: 1,
+        mode: "steer",
+      });
+      route(first, "revise", subject, { stepKey: step.key });
+      turnAnswer = (ctx) =>
+        ctx.message === first && !ctx.observations.length
+          ? { tool: "goal.inspect", runId: job.runId }
+          : scriptedTurn(ctx);
+      const requestId = uuid();
+      const change = await brief(first, { requestId });
+      await drain();
+      expect(await brief(first, { requestId })).toEqual(change);
+      expect(await guidance()).toMatchObject([
+        { turnId, sessionId, summary: first, state: "authorized", revision: 2 },
+      ]);
+      schedule.mockRestore();
+      await service.dispatchPendingCreations();
+      for (let i = 0; i < 100 && !emit; i++) await delay(25);
+      expect((await session()).status).toBe("RUNNING");
+      route(second, "revise", first, { stepKey: step.key });
+      const latest = await brief(second);
+      await drain();
+      await service["renewLease"](sessionId, turnId);
+      expect(steers).toEqual([]);
+      expect(await guidance()).toMatchObject([
+        { state: "authorized", revision: 2 },
+        { state: "authorized", revision: 3 },
+      ]);
+      await emit({
+        type: "turn.started",
+        payload: { codexTurnId: native },
+        rawLine: "",
+      });
+      // A concurrent lease renewal must not overtake an in-flight RPC.
+      for (let i = 0; i < 100 && !steers.length; i++) await delay(25);
+      expect(steers).toEqual([first]);
+      await service["renewLease"](sessionId, turnId);
+      expect(steers).toEqual([first]);
+      acknowledge();
+      for (
+        let i = 0;
+        i < 100 && (await guidance())[1]?.state !== "acknowledged";
+        i++
+      )
+        await delay(25);
+      expect(steers).toEqual([first, second]);
+      expect(await guidance()).toMatchObject([
+        { state: "acknowledged", nativeTurnId: native, revision: 2 },
+        { state: "acknowledged", nativeTurnId: native, revision: 3 },
+      ]);
+      expect(
+        await db.employeeRun.findUnique({ where: { id: change.runId } }),
+      ).toMatchObject({ status: "superseded" });
+      const explain = await brief("Can you explain the failure?");
+      const advance = () =>
+        emit({
+          type: "item.completed",
+          payload: {
+            snapshot: true,
+            item: { id: uuid(), type: "agent_message", text: "Still drawing" },
+          },
+          rawLine: "",
+        });
+      const models = app.get(EmployeeModel);
+      const original = models.respondToTurn.bind(models);
+      const hook = jest.spyOn(models, "respondToTurn");
+      let count = 0;
+      hook.mockImplementation(async (...args) => {
+        const result = await original(...args);
+        if (++count === 3) await advance();
+        return result;
+      });
+      turnAnswer = (ctx) => {
+        if (!ctx.observations.length)
+          return { tool: "goal.inspect", runId: latest.runId };
+        if (ctx.observations.length === 1)
+          return { tool: "session.inspect", sessionId };
+        return { answer: "The story is still running." };
+      };
+      try {
+        await worker.one();
+      } finally {
+        hook.mockRestore();
+        turnAnswer = scriptedTurn;
+      }
+      expect(captures.at(-1)).toMatchObject({
+        observations: [
+          {
+            result: {
+              steps: expect.arrayContaining([
+                expect.objectContaining({
+                  key: step.key,
+                  guidance: { acknowledged: 2, pending: 0, unconfirmed: 0 },
+                }),
+              ]),
+            },
+          },
+          { result: { timelineAvailable: true } },
+        ],
+      });
+      const { employee, grants: access } = await ownedEmployee(
+        db,
+        { id: owner, workspaceId },
+        p,
+      );
+      const summary = await readTurnSessions(db, employee, access, {
+        tool: "session.search",
+        query: sessionId,
+      });
+      expect(summary.refs).toMatchObject([
+        { type: "session_status", id: sessionId },
+      ]);
+      const transcript = await readTurnSessions(db, employee, access, {
+        tool: "session.inspect",
+        sessionId,
+        timeline: true,
+      });
+      expect(transcript.refs).toMatchObject([
+        { type: "session_history", id: sessionId },
+      ]);
+      expect(JSON.stringify(transcript.result)).toContain("Still drawing");
+      await advance();
+      const recheck = (grants: Set<string>, refs: typeof summary.refs) =>
+        searchSources(db, employee, grants, { q: "" }, refs);
+      expect(await recheck(access, transcript.refs)).toHaveLength(0);
+      expect(await recheck(access, summary.refs)).toHaveLength(1);
+      const restricted = new Set(access);
+      restricted.delete("projects.files.read");
+      expect(await recheck(restricted, summary.refs)).toHaveLength(0);
+      expect((await api().get(root).expect(200)).body.messages).toContainEqual(
+        expect.objectContaining({
+          replyToId: explain.messageId,
+          text: "The story is still running.",
+        }),
+      );
+      finish();
+      for (let i = 0; i < 100 && (await session()).status === "RUNNING"; i++)
+        await delay(25);
+      await drain();
+      expect(starts).toHaveLength(before + 1);
+      expect(await db.proboxAiTurn.count({ where: { sessionId } })).toBe(1);
+      // The initial export approval cannot cover a changed brief.
+      const checkpoint = await db.employeeWork.findUniqueOrThrow({
+        where: { id: step.id },
+      });
+      expect(checkpoint).toMatchObject({
+        runId: latest.runId,
+        state: "review",
+        result: "VERIFY_SESSION_CHECKPOINT",
+      });
+      await api()
+        .post(root + "/work/" + step.id + "/decisions")
+        .send({
+          decision: "approve",
+          expectedRevision: 3,
+          expectedFence: checkpoint.fence,
+        })
+        .expect(201);
+      await drain();
+      expect(await db.libraryRevision.count({ where: { sessionId } })).toBe(1);
+      expect(
+        await db.employeeRun.findUnique({ where: { id: latest.runId } }),
+      ).toMatchObject({ revision: 3, status: "completed" });
+    } finally {
+      acknowledge();
+      finish();
+      schedule.mockRestore();
+      connections.clear();
+      reviewResponse = originalReview;
+      await cleanup();
+    }
+  }, 30000);
   it("shares two media slots across dispatchers, releases a failed start and delivers five posters once", async () => {
     const { steps, cleanup } = await posterBatch();
     const originalReview = reviewResponse;
@@ -9314,6 +9823,17 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
           href: expect.stringContaining(where.id),
         });
       }
+      turnAnswer = () => ({ answer: "That follow-up could not be accepted." });
+      await brief("Can you explain the failure?");
+      await drain();
+      expect(captures.at(-1)).toMatchObject({
+        replyFailures: expect.arrayContaining([
+          expect.objectContaining({
+            messageId: reply.messageId,
+            reason: "SESSION_FOLLOW_UP_UNAVAILABLE",
+          }),
+        ]),
+      });
       await service.reconcileExpiredRuns();
       expect(starts).toHaveLength(before + 3);
       expect(

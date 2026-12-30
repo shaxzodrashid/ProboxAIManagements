@@ -555,7 +555,12 @@ export class PersistedSessionEventDto {
       code: {
         type: "string",
         description:
-          "Optional public runner.error code. MEDIA_WORKER_PROCESS_LIMIT identifies process creation denied by resource exhaustion. MEDIA_WORKER_START_FAILED identifies other failures creating the container task. INPUT_PERMISSION_DENIED means the media worker could not read pinned inputs before the turn started. SESSION_RUN_TIME_LIMIT and SESSION_RUN_IDLE_TIMEOUT identify the total and inactivity limits on the failed turn.",
+          "Optional public runner.error code. MEDIA_WORKER_PROCESS_LIMIT identifies process creation denied by resource exhaustion. MEDIA_WORKER_START_FAILED identifies other failures creating the container task. INPUT_PERMISSION_DENIED means the media worker could not read pinned inputs before the turn started. SESSION_OUTPUT_MISSING means the assigned export was absent. CHECKPOINT_UNAVAILABLE_RESTART_FROM_PINNED_INPUTS means workspace or output verification failed. SESSION_RUN_TIME_LIMIT and SESSION_RUN_IDLE_TIMEOUT identify the total and inactivity limits on the failed turn.",
+      },
+      stage: {
+        type: "string",
+        description:
+          "Optional runner.error category for Image Editor startup or workspace and export verification. For example, file_missing, workspace_changed or media_validation. Excludes paths and decoder messages.",
       },
       startupRetryAt: {
         type: "string",
