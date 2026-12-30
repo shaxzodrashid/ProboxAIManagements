@@ -13,8 +13,14 @@ import type { InboxItem } from "./employee-conversation";
 import { fingerprint } from "./employee-contract";
 import { selectedChannel } from "./employee-channel-contract";
 import { waitTarget } from "./employee-calendar";
-import { saveMemory, forgetMemory, memoryVersion } from "./employee-memory";
+import {
+  saveMemory,
+  forgetMemory,
+  memoryVersion,
+  savePersonalNotes,
+} from "./employee-memory";
 import { EmployeeModelError } from "./employee-model";
+import { memoryVisibility } from "./employee-sources";
 import { planningRows } from "./employee-planning";
 import { replyAnswer } from "./employee-questions";
 import {
@@ -37,6 +43,11 @@ import {
   type TurnContext,
 } from "./employee-turn-context";
 import type { TurnReply, TurnResponse } from "./employee-turn-contract";
+import {
+  bindPlugin,
+  pluginTarget,
+  type PluginDiscoveries,
+} from "./employee-plugins";
 
 function invalid(): never {
   throw new EmployeeModelError("MODEL_PLAN_INVALID", true);
@@ -45,6 +56,7 @@ function invalid(): never {
 async function changeMemory(
   tx: Tx,
   e: ProjectEmployee,
+  grants: Set<string>,
   s: InboxItem,
   refs: SourceRef[],
   m: NonNullable<TurnReply["memory"]>,
@@ -86,25 +98,41 @@ async function changeMemory(
     const duplicate = old
       ? null
       : await tx.employeeMemory.findFirst({
-          where: { employeeId: e.id, category: m.category!, text, expiresAt },
+          where: {
+            ...(await memoryVisibility(tx, e, grants)).where,
+            category: m.category!,
+            text,
+            expiresAt,
+          },
           orderBy: [{ pinned: "desc" }, { updatedAt: "desc" }],
         });
+    const target = old ?? duplicate;
+    // An explicit request to keep an existing agent note makes it the
+    // owner's. Preserve one note and protect it from automatic corrections.
+    if (duplicate?.agentAuthored) {
+      const i = refs.findIndex(
+        (r) => r.type === "memory" && r.id === duplicate.id,
+      );
+      if (i >= 0) refs.splice(i, 1);
+    }
     const saved =
-      duplicate ??
-      (await saveMemory(
-        tx,
-        e,
-        old?.id ?? randomUUID(),
-        {
-          title: Array.from(text.split("\n")[0]!).slice(0, 90).join(""),
-          text,
-          category: m.category!,
-          pinned: old?.pinned ?? false,
-          expectedRevision: old?.revision ?? 0,
-          sourceMessageId: s.run.messageId,
-        },
-        expiresAt,
-      ));
+      duplicate && !duplicate.agentAuthored
+        ? duplicate
+        : await saveMemory(
+            tx,
+            e,
+            grants,
+            target?.id ?? randomUUID(),
+            {
+              title: Array.from(text.split("\n")[0]!).slice(0, 90).join(""),
+              text,
+              category: m.category!,
+              pinned: target?.pinned ?? false,
+              expectedRevision: target?.revision ?? 0,
+              sourceMessageId: s.run.messageId,
+            },
+            expiresAt,
+          );
     mergeEvidence(refs, [
       { type: "memory", id: saved.id, version: memoryVersion(saved) },
     ]);
@@ -304,6 +332,14 @@ function verifyDelivery(
     if (d.kind === "schedule" && (!d.artifactId || d.decision !== "approve"))
       invalid();
     if (d.kind === "question" && d.decision !== "answer") invalid();
+    if (
+      d.kind === "plugin" &&
+      (d.artifactId !== d.id ||
+        !d.digest ||
+        !d.result ||
+        !["approve", "delegated"].includes(d.decision ?? ""))
+    )
+      invalid();
   }
 }
 
@@ -319,6 +355,7 @@ export async function commitTurn(
   response: Exclude<TurnResponse, { tool: string }>,
   trace: string[],
   deliveries: DeliveryChoices = new Map(),
+  discoveries: PluginDiscoveries = new Map(),
 ) {
   await validateEvidence(tx, e, grants, refs);
   const previous = await tx.employeeWork.findMany({
@@ -339,6 +376,17 @@ export async function commitTurn(
     "channel" in response ? response.channel : undefined,
     context.delivery,
   );
+  if (context.allowNotes && response.notes?.length && !("memory" in response)) {
+    await savePersonalNotes(
+      tx,
+      e,
+      grants,
+      s.run.message,
+      refs,
+      response.notes,
+      "answer" in response && !response.goal && !response.blocked,
+    );
+  }
   if ("reaction" in response && response.reaction) {
     // The model chooses the emoji, never the recipient or message. Commit
     // it under the current lease in the same transaction as any new work.
@@ -351,6 +399,21 @@ export async function commitTurn(
     await reactToMessage(tx, e, run, response.reaction);
   }
   if ("steps" in response) {
+    const calls = new Set(
+      previous
+        .filter((w) => w.kind === "plugin")
+        .map((w) => {
+          const {
+            selector,
+            dependency,
+            tool,
+            arguments: args,
+          } = w.target as Prisma.JsonObject;
+          return JSON.stringify(
+            pluginTarget({ selector, dependency, tool, arguments: args }),
+          );
+        }),
+    );
     for (const step of response.steps) {
       if (
         context.readOnly &&
@@ -369,6 +432,11 @@ export async function commitTurn(
           Date.parse(waitTarget(step.target).until) <= Date.now())
       )
         invalid();
+      if (step.kind === "plugin") {
+        const id = JSON.stringify(pluginTarget(step.target));
+        if (!e.capabilities.includes("plugin") || calls.has(id)) invalid();
+        calls.add(id);
+      }
       if (step.kind === "session") {
         const t = sessionTarget(step.target, true);
         try {
@@ -433,6 +501,10 @@ export async function commitTurn(
       readOnly: context.readOnly,
     });
     if (!rows) invalid();
+    for (const row of rows) {
+      if (row.kind === "plugin")
+        row.target = bindPlugin(row.target, discoveries) ?? invalid();
+    }
     run = await tx.employeeRun.update({
       where: { id: s.runId },
       data: { lane: "work", ...(channel ? { deliveryChannel: channel } : {}) },
@@ -476,7 +548,8 @@ export async function commitTurn(
     const resent = response.resend
       ? await confirmResend(tx, e, grants, s, response.resend, deliveries)
       : undefined;
-    if (response.memory) await changeMemory(tx, e, s, refs, response.memory);
+    if (response.memory)
+      await changeMemory(tx, e, grants, s, refs, response.memory);
     if (response.goal)
       run =
         (await changeGoal(

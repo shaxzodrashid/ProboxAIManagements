@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.22.0",
+      "gitRef": "refs/tags/v0.22.0",
+      "channel": "production",
+      "deployment": "deployment-unverified"
+    },
+    {
       "version": "0.21.1",
       "gitRef": "refs/tags/v0.21.1",
       "channel": "production",
@@ -451,6 +457,27 @@
     }
   ],
   "features": [
+    {
+      "id": "account-interface-language",
+      "title": "English, Russian and Uzbek interface preferences across signed-in devices",
+      "since": "0.22.0",
+      "state": "supported",
+      "contract": "Docs/browser-auth-creation-transport.md"
+    },
+    {
+      "id": "project-agent-personal-memory",
+      "title": "Personal notes with authorship, categories and source access checks",
+      "since": "0.22.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "project-agent-plugins",
+      "title": "Opt-in project plugin calls with member connections and single-call reviews",
+      "since": "0.22.0",
+      "state": "supported",
+      "contract": "Docs/project-plugins.md"
+    },
     {
       "id": "managed-media-input-access",
       "title": "Read-only pinned inputs and preflight diagnostics for Video and Image Editor Sessions",

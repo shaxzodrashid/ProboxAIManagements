@@ -23,6 +23,7 @@ import {
 import type { Request, Response } from "express";
 import { Readable } from "node:stream";
 import { LoginDto } from "../auth/auth.dto";
+import { interfaceLocales } from "../accounts/accounts.dto";
 import {
   ReauthenticateDto,
   EmptyBrowserBodyDto,
@@ -42,6 +43,13 @@ export class BrowserUserDto {
   @ApiProperty() id!: string;
   @ApiProperty() workspaceId!: string;
   @ApiProperty() displayName!: string;
+  @ApiProperty({
+    type: String,
+    enum: interfaceLocales,
+    nullable: true,
+    description: "Null until the account has selected an interface language.",
+  })
+  locale!: (typeof interfaceLocales)[number] | null;
 }
 export class BrowserSessionResponseDto {
   @ApiProperty({
@@ -63,7 +71,7 @@ export class BrowserSessionResponseDto {
     required: false,
     type: BrowserUserDto,
   })
-  user?: { id: string; workspaceId: string; displayName: string };
+  user?: BrowserUserDto;
   @ApiProperty({ required: false, type: [String] }) permissions?: string[];
   @ApiProperty({ required: false, format: "date-time" }) idleExpiresAt?: string;
   @ApiProperty({ required: false, format: "date-time" })
@@ -159,6 +167,7 @@ const routes = {
     `${turn}/goal`,
     `${drafts}/${id}`,
     "users/me/model-preferences",
+    "users/me/locale",
     "users/me/profile/changes",
     contacts,
     `${task}/(?:assignees|workflow-status|shared-workflow-status|checklist/order|checklist/${id}/completion|shares/${id})`,

@@ -172,7 +172,11 @@ export function canDelegateSession(grants: Set<string>, jobId?: string) {
 
 // Archive and delete leave the board entry in place. Require the same active
 // task state as the agent's Session reads, even for a previously approved job.
-function sessionTaskScope(e: ProjectEmployee) {
+type SessionOwner = Pick<
+  ProjectEmployee,
+  "workspaceId" | "ownerId" | "projectId"
+>;
+function sessionTaskScope(e: SessionOwner) {
   return {
     workspaceId: e.workspaceId,
     managerId: e.ownerId,
@@ -339,7 +343,7 @@ export async function assignmentExecutor(
     : null;
 }
 
-export async function sessionEvidence(tx: Tx, e: ProjectEmployee, id: string) {
+export async function sessionEvidence(tx: Tx, e: SessionOwner, id: string) {
   const s = await tx.proboxAiSession.findFirst({
     where: {
       id,

@@ -20,6 +20,14 @@ import { BirthDateValidator } from "./profile-birthday";
 /** Profile content routes accept identity only from the path/current authentication. */
 export class ProfileQueryDto {}
 
+export const interfaceLocales = ["en", "ru", "uz"] as const;
+
+export class PutSelfLocaleDto {
+  @ApiProperty({ enum: interfaceLocales })
+  @IsIn(interfaceLocales)
+  locale!: (typeof interfaceLocales)[number];
+}
+
 export class CreateUserDto {
   @ApiProperty({
     required: false,

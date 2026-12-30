@@ -77,6 +77,8 @@ import {
 } from "./employee-interactions";
 import { EmployeeInteractionDto } from "./employee.dto";
 import { reviewTask } from "./employee-effects";
+import { pluginProposal } from "./employee-plugins";
+import { ProjectPlugins } from "../plugins/project-plugins.service";
 import { approveAssignment, isNewImage } from "./employee-delegation";
 import { matchesImageReview } from "./employee-image-review";
 import { employeeTools } from "./employee-tools";
@@ -151,6 +153,7 @@ export class EmployeesService {
     private readonly db: PrismaService,
     private readonly sessionCatalog: ModelCatalogService,
     @Optional() private readonly assets?: LibraryAssets,
+    @Optional() private readonly plugins?: ProjectPlugins,
   ) {}
   private async projectRuns(
     tx: Tx,
@@ -398,12 +401,8 @@ export class EmployeesService {
   ) {
     return this.db.$transaction(
       async (tx) => {
-        const { grants, e, catalog, cursor, changes } = await inboxHead(
-          tx,
-          actor,
-          p,
-          view,
-        );
+        const { grants, e, catalog, cursor, changes, pluginConnections } =
+          await inboxHead(tx, actor, p, view);
         const delta = changes(after, refreshRuns);
         const readMessages = view !== "settings" && (!delta || delta.messages);
         const readRuns = view !== "settings" && (!delta || delta.runs);
@@ -428,6 +427,8 @@ export class EmployeesService {
           alwaysOn: true,
           subAgents: true,
           browser: !!browserConfig(),
+          plugins: !!this.plugins?.worker.enabled,
+          pluginConnections,
           separateChat: true,
           semanticRouting: true,
           taskWatches: true,
@@ -1132,16 +1133,25 @@ export class EmployeesService {
       { isolationLevel: "RepeatableRead" },
     );
   }
-  memories(actor: Scope, p: string, q?: string, after?: string) {
-    return this.db.$transaction(async (tx) => {
-      const { employee } = await ownedEmployee(tx, actor, p);
-      return listMemories(tx, employee, q, after);
-    });
+  memories(
+    actor: Scope,
+    p: string,
+    q?: string,
+    after?: string,
+    category?: EmployeeMemoryDto["category"],
+  ) {
+    return this.db.$transaction(
+      async (tx) => {
+        const { employee, grants } = await ownedEmployee(tx, actor, p);
+        return listMemories(tx, employee, grants, q, after, category);
+      },
+      { isolationLevel: "RepeatableRead" },
+    );
   }
   remember(actor: Scope, p: string, id: string, dto: EmployeeMemoryDto) {
     return this.db.$transaction(async (tx) => {
-      const { employee } = await ownedEmployee(tx, actor, p, true);
-      return saveMemory(tx, employee, id, dto);
+      const { employee, grants } = await ownedEmployee(tx, actor, p, true);
+      return saveMemory(tx, employee, grants, id, dto);
     });
   }
   forget(actor: Scope, p: string, id: string, revision: number) {
@@ -1276,6 +1286,11 @@ export class EmployeesService {
         dto.decision === "answer"
           ? ownerAnswer(s, dto.answer, dto.option)
           : undefined;
+      if (s.kind === "plugin" && dto.decision === "approve") {
+        const proposal = await pluginProposal(tx, e, s);
+        if (s.digest !== proposal.digest || s.result !== proposal.disclosure)
+          throw new ConflictException("PLUGIN_CHANGED");
+      }
       if (s.kind === "schedule" && dto.decision === "approve") {
         const { rule, first } = s.target as { rule: unknown; first: string };
         const normalized = scheduleRule(rule);

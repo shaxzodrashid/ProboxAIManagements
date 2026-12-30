@@ -1,5 +1,21 @@
 # Backend changelog
 
+## 0.22.0 — Personal memory, project plugins and language preferences
+
+- Search [personal notes](Docs/project-employee.md#personal-memory) by category
+  and see who saved each one. The agent can record findings and lessons during
+  work. Existing notes stay under owner control. Editing an automatic note
+  protects it from further automatic changes.
+- [Enable project plugins](Docs/project-plugins.md#share-a-connection-with-a-project-agent)
+  for an agent to use your connections on requests and scheduled assignments.
+  Review the tool and arguments for each proposed call. Project denials and
+  prompts still apply.
+- Save the [interface language](Docs/browser-auth-creation-transport.md#interface-language)
+  across signed-in devices. English, Russian and Uzbek are supported.
+- Follow the [app2 rollout](Docs/release-0.22.0-rollout.md) to verify a
+  PostgreSQL backup and apply both migrations with the API stopped. Upgrade
+  the frontend after checking the API and before accepting new agent work.
+
 ## 0.21.1 — Read-only inputs for Video and Image Editor
 
 - Fixed managed Sessions where a private service umask prevented Video and

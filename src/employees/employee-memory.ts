@@ -1,30 +1,33 @@
 import { BadRequestException, ConflictException } from "@nestjs/common";
-import { EmployeeMemory, Prisma, ProjectEmployee } from "@prisma/client";
+import { randomUUID } from "node:crypto";
+import {
+  EmployeeMemory,
+  EmployeeMessage,
+  Prisma,
+  ProjectEmployee,
+} from "@prisma/client";
 import { historyText } from "../sessions/session-history";
 import { Tx, unavailable } from "./employee-access";
 import type { EmployeeMemoryDto } from "./employee.dto";
-
+import { mergeEvidence } from "./employee-context-summary";
 import { keywordsOf, synonymsFor } from "./employee-terms";
 import { dropVectors } from "./employee-vector-scan";
-import { fingerprint } from "./employee-contract";
-import { priorAnswers, type SourceRow } from "./employee-sources";
-
-export function memoryVersion(
-  m: Pick<EmployeeMemory, "revision" | "updatedAt" | "title" | "text">,
-) {
-  return fingerprint([
-    String(m.revision),
-    m.updatedAt.toISOString(),
-    m.title,
-    m.text,
-  ]);
-}
+import {
+  memoryVersion,
+  memoryVisibility,
+  priorAnswers,
+  type SourceRow,
+} from "./employee-sources";
+import type { PersonalNote } from "./employee-note-contract";
+import { sourceRefs, type SourceRef } from "./employee-search";
+export { memoryVersion } from "./employee-sources";
 
 const select = {
   id: true,
   title: true,
   text: true,
   category: true,
+  agentAuthored: true,
   pinned: true,
   revision: true,
   sourceMessageId: true,
@@ -34,13 +37,15 @@ const select = {
 export async function listMemories(
   tx: Tx,
   e: ProjectEmployee,
+  grants: Set<string>,
   query?: string,
   after?: string,
+  category?: EmployeeMemoryDto["category"],
 ) {
   const q = query?.trim().slice(0, 180);
   const where: Prisma.EmployeeMemoryWhereInput = {
-    employeeId: e.id,
-    AND: [{ OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] }],
+    ...(await memoryVisibility(tx, e, grants)).where,
+    category,
     ...(q
       ? {
           OR: [
@@ -74,6 +79,7 @@ export async function listMemories(
 export async function saveMemory(
   tx: Tx,
   e: ProjectEmployee,
+  grants: Set<string>,
   id: string,
   dto: EmployeeMemoryDto,
   expiresAt?: Date | null,
@@ -89,7 +95,7 @@ export async function saveMemory(
       where: {
         id: sourceMessageId,
         topic: { employeeId: e.id },
-        role: { in: ["owner", "decision"] },
+        role: { in: ["owner", "decision", "schedule"] },
       },
       select: { id: true },
     }))
@@ -99,12 +105,21 @@ export async function saveMemory(
     title,
     text,
     category: dto.category,
+    agentAuthored: false,
     pinned: dto.pinned,
     sourceMessageId,
     ...(expiresAt !== undefined ? { expiresAt } : {}),
   };
   const old = await tx.employeeMemory.findUnique({ where: { id } });
   if (old && old.employeeId !== e.id) throw unavailable();
+  if (
+    old?.sourceRefs &&
+    !(await tx.employeeMemory.findFirst({
+      where: { ...(await memoryVisibility(tx, e, grants)).where, id },
+      select: { id: true },
+    }))
+  )
+    throw unavailable();
   if (
     old &&
     old.revision === dto.expectedRevision + 1 &&
@@ -147,6 +162,103 @@ function clearMemoryIndex(tx: Tx, e: ProjectEmployee, id: string) {
   return tx.employeeSearchChunk.deleteMany({
     where: { employeeId: e.id, type: "memory", sourceId: id },
   });
+}
+
+// The workspace lock serializes writes from the owner, other assignments
+// and progress reviews. Use the existing turn transaction and its verified
+// receipts. Neither note text nor a copy of the request goes in work history.
+export async function savePersonalNotes(
+  tx: Tx,
+  e: ProjectEmployee,
+  grants: Set<string>,
+  message: EmployeeMessage,
+  refs: SourceRef[],
+  notes: PersonalNote[],
+  finalAnswer: boolean,
+) {
+  const scope = await memoryVisibility(tx, e, grants);
+  const created: string[] = [];
+  // Apply one correction first. New notes can then depend on the new
+  // version, and two corrections cannot depend on one another.
+  let amended = false;
+  for (const note of [...notes].sort(
+    (a, b) => Number(!!b.id) - Number(!!a.id),
+  )) {
+    const { category, title, text, id, revision } = note;
+    if (
+      category === "rule" &&
+      (message.role !== "owner" || !message.text.includes(text))
+    )
+      continue;
+    const ref = id
+      ? refs.find((r) => r.type === "memory" && r.id === id)
+      : undefined;
+    if (id && (amended || !finalAnswer || !ref)) continue;
+    // Exact repeats across concurrent turns and spelling/space variants
+    // need no new row. A matching title alone is not permission to amend.
+    const duplicate = await tx.$queryRaw<{ id: string }[]>`
+      SELECT id FROM "EmployeeMemory" WHERE ((${scope.sql}) OR id=ANY(${created}::text[]))
+        AND (employee_lexical_key(text)=employee_lexical_key(${text})
+          OR (category=${category} AND employee_lexical_key(title)=employee_lexical_key(${title})
+            AND id<>${id ?? ""}))
+      LIMIT 1`;
+    if (duplicate.length) continue;
+    const evidence = refs.filter((r) => r !== ref);
+    const old = id
+      ? await tx.employeeMemory.findFirst({
+          where: {
+            ...scope.where,
+            id,
+            agentAuthored: true,
+            pinned: false,
+            revision,
+          },
+        })
+      : null;
+    if (id && (!old || !ref || memoryVersion(old) !== ref.version)) continue;
+    // A later scheduled run cannot turn a standing rule into a casual note.
+    if (old?.category === "rule" && category !== "rule") continue;
+    if (old) mergeEvidence(evidence, sourceRefs(old.sourceRefs));
+    const fields = {
+      category,
+      title,
+      text,
+      sourceMessageId: message.id,
+      agentAuthored: true,
+      sourceRefs: evidence.length
+        ? evidence.map(({ type, id, version }) => ({ type, id, version }))
+        : Prisma.DbNull,
+    };
+    if (!old || !ref) {
+      const saved = await tx.employeeMemory.create({
+        data: { ...fields, id: randomUUID(), employeeId: e.id },
+        select: { id: true },
+      });
+      created.push(saved.id);
+      continue;
+    }
+    // Never invalidate another live assignment or create a dependency
+    // cycle by basing an amendment on a derivative of the old version.
+    const affected = scope.affectedBy(old.id);
+    if (evidence.some((r) => r.type === "memory" && affected.has(r.id)))
+      continue;
+    const [busy] = await tx.$queryRaw<{ id: string }[]>`
+      SELECT w.id FROM "EmployeeWork" w JOIN "EmployeeRun" r ON r.id=w."runId"
+      JOIN "EmployeeTopic" t ON t.id=r."topicId"
+      WHERE t."employeeId"=${e.id} AND r."messageId"<>${message.id}
+        AND r.status IN ('queued','running','waiting','needs_verification')
+        AND EXISTS (SELECT 1 FROM jsonb_array_elements(w."sourceRefs") dep
+          WHERE dep->>'type'='memory' AND dep->>'id'=ANY(${[...affected]}::text[]))
+      LIMIT 1`;
+    if (busy) continue;
+    await clearMemoryIndex(tx, e, old.id);
+    const saved = await tx.employeeMemory.update({
+      where: { id: old.id, employeeId: e.id, revision: old.revision },
+      data: { ...fields, revision: { increment: 1 } },
+    });
+    ref.version = memoryVersion(saved);
+    amended = true;
+  }
 }
 
 export async function recallAnswers(
@@ -198,7 +310,8 @@ export async function forgetMemory(
   return { id, forgotten: true };
 }
 
-// Deliberate owner entries, never inferred facts. Pinned notes always fit.
+// Pinned notes always fit. Prefer relevant notes and always consider rules
+// and preferences, preserving the author's identity in the model context.
 // Keep notes already used by the selected exchange and verified dependencies
 // in reach when an elliptical follow-up no longer names the subject.
 export async function recallMemories(
@@ -206,6 +319,7 @@ export async function recallMemories(
   e: ProjectEmployee,
   brief: string,
   linked: string[] = [],
+  grants: Set<string> = new Set(),
 ) {
   const terms = keywordsOf(brief)
     .filter((t) => t.length >= 3)
@@ -218,6 +332,7 @@ export async function recallMemories(
       | "text"
       | "pinned"
       | "category"
+      | "agentAuthored"
       | "id"
       | "revision"
       | "updatedAt"
@@ -226,16 +341,17 @@ export async function recallMemories(
     >[]
   >(Prisma.sql`
     WITH notes AS MATERIALIZED (
-      SELECT id,title,text,pinned,category,revision,"updatedAt","expiresAt","sourceMessageId",employee_lexical_key(title) AS heading,employee_lexical_key(text) AS body
-      FROM "EmployeeMemory" WHERE "employeeId"=${e.id} AND ("expiresAt" IS NULL OR "expiresAt">now())
+      SELECT id,title,text,pinned,category,"agentAuthored",revision,"updatedAt","expiresAt","sourceMessageId",employee_lexical_key(title) AS heading,employee_lexical_key(text) AS body
+      FROM "EmployeeMemory" WHERE ${(await memoryVisibility(tx, e, grants)).sql}
     )
-    SELECT id,title,text,pinned,category,revision,"updatedAt","expiresAt","sourceMessageId" FROM notes
+    SELECT id,title,text,pinned,category,"agentAuthored",revision,"updatedAt","expiresAt","sourceMessageId" FROM notes
     CROSS JOIN LATERAL (
       SELECT sum(weight * CASE WHEN strpos(heading,term)>0 THEN 4 WHEN strpos(body,term)>0 THEN 1 ELSE 0 END) AS score
       FROM (SELECT unnest(${terms}::text[]) AS term, 4 AS weight UNION ALL SELECT unnest(${related}::text[]),1) AS words
     ) ranks
-    WHERE pinned OR score>0 OR category='preference' OR id=ANY(${linked}::text[])
-    ORDER BY pinned DESC, (id=ANY(${linked}::text[])) DESC, score DESC NULLS LAST,"updatedAt" DESC,id LIMIT 12`);
+    WHERE pinned OR score>0 OR category IN ('preference','rule') OR id=ANY(${linked}::text[])
+    ORDER BY pinned DESC, (id=ANY(${linked}::text[])) DESC, score DESC NULLS LAST,
+      (category='rule') DESC, "agentAuthored", "updatedAt" DESC,id LIMIT 12`);
   return [
     ...rows.filter((r) => r.pinned),
     ...rows.filter((r) => !r.pinned).slice(0, 4),

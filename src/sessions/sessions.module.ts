@@ -43,6 +43,7 @@ import {
     ModelCatalogService,
   ],
   exports: [
+    ProjectPluginsModule,
     ProboxAiRunner,
     SessionsService,
     ModelCatalogService,

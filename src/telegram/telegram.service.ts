@@ -5,7 +5,7 @@ import {
   ServiceUnavailableException,
 } from "@nestjs/common";
 import { Bot, InputFile } from "grammy";
-import { InlineKeyboardMarkup } from "grammy/types";
+import { InlineKeyboardMarkup, ReactionTypeEmoji } from "grammy/types";
 import { AuthOtpPurpose } from "@prisma/client";
 import { AuthLocale } from "../auth/auth.dto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -296,6 +296,27 @@ export class TelegramService {
 
   // Only the durable relay retries rejections. Permission and receipt checks
   // must run after waiting for other messages to this private chat.
+  async setAgentReaction(
+    chatId: bigint,
+    messageId: number,
+    emoji: ReactionTypeEmoji["emoji"],
+    stillCurrent: () => Promise<boolean>,
+  ) {
+    const bot = this.bot;
+    if (!bot)
+      throw new ServiceUnavailableException("Telegram bot is not configured");
+    return this.queued(
+      chatId,
+      async () => {
+        if (!(await stillCurrent())) return false;
+        return bot.api.setMessageReaction(chatId.toString(), messageId, [
+          { type: "emoji", emoji },
+        ]);
+      },
+      0,
+    );
+  }
+
   async sendAgentPart(
     chatId: bigint,
     part: AgentPart,

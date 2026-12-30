@@ -1,5 +1,5 @@
 import type { TelegramAgentDelivery } from "@prisma/client";
-import type { InlineKeyboardMarkup } from "grammy/types";
+import type { InlineKeyboardMarkup, ReactionTypeEmoji } from "grammy/types";
 import type { AttachmentMeta } from "../employees/employee-attachments";
 import { fingerprint } from "../employees/employee-contract";
 import { splitMessage } from "./telegram-rendering";
@@ -64,6 +64,23 @@ export function reviewOf(d: TelegramAgentDelivery): AgentReview | undefined {
       revision: d.revision,
       version: d.version,
     };
+}
+
+// https://core.telegram.org/bots/api#reactiontypeemoji
+// The app accepts any single emoji. Telegram has a fixed set of base forms.
+// prettier-ignore
+const reactions: readonly ReactionTypeEmoji["emoji"][] = [
+  "👍", "👎", "❤", "🔥", "🥰", "👏", "😁", "🤔", "🤯", "😱", "🤬", "😢",
+  "🎉", "🤩", "🤮", "💩", "🙏", "👌", "🕊", "🤡", "🥱", "🥴", "😍", "🐳",
+  "❤‍🔥", "🌚", "🌭", "💯", "🤣", "⚡", "🍌", "🏆", "💔", "🤨", "😐", "🍓",
+  "🍾", "💋", "🖕", "😈", "😴", "😭", "🤓", "👻", "👨‍💻", "👀", "🎃", "🙈",
+  "😇", "😨", "🤝", "✍", "🤗", "🫡", "🎅", "🎄", "☃", "💅", "🤪", "🗿",
+  "🆒", "💘", "🙉", "🦄", "😘", "💊", "🙊", "😎", "👾", "🤷‍♂", "🤷", "🤷‍♀", "😡",
+];
+
+export function agentReaction(value: string) {
+  const base = value.replace(/[\uFE0E\uFE0F\p{Emoji_Modifier}]/gu, "");
+  return reactions.find((emoji) => emoji === base);
 }
 
 // Freeze what was actually shown across rate-limit retries and check it

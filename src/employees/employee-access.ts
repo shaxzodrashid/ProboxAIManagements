@@ -45,7 +45,9 @@ export async function employeeAccess(
     throw new ConflictException("Project is inactive");
   return grants;
 }
-export function ownerOf(e: ProjectEmployee): Scope {
+export function ownerOf(
+  e: Pick<ProjectEmployee, "ownerId" | "workspaceId">,
+): Scope {
   return { id: e.ownerId, workspaceId: e.workspaceId };
 }
 export async function ownedEmployee(

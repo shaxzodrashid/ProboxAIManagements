@@ -9,6 +9,7 @@ import {
   Param,
   Patch,
   Post,
+  Put,
   Query,
   UseGuards,
 } from "@nestjs/common";
@@ -17,6 +18,7 @@ import {
   ApiConflictResponse,
   ApiCreatedResponse,
   ApiHeader,
+  ApiNoContentResponse,
   ApiOkResponse,
   ApiOperation,
   ApiParam,
@@ -30,6 +32,7 @@ import { TelegramService } from "../telegram/telegram.service";
 import { TelegramBotService } from "../telegram/telegram-bot.service";
 import {
   CreateUserDto,
+  PutSelfLocaleDto,
   UserResponseDto,
   SelfProfileResponseDto,
   UpdateSelfProfileDto,
@@ -78,6 +81,26 @@ export class AccountsController {
     @Query() _query: ProfileQueryDto,
   ) {
     return this.accounts.self(user.workspaceId, user.id);
+  }
+
+  @Put("users/me/locale")
+  @HttpCode(204)
+  @Header("Cache-Control", "no-store")
+  @UseGuards(JwtAuthGuard)
+  @ApiAccessToken()
+  @ApiOperation({
+    summary: "Save your preferred interface language across devices",
+  })
+  @ApiNoContentResponse({ description: "Interface language saved." })
+  @ApiAuthenticationErrors()
+  @ApiResourceErrors()
+  @ApiValidationErrors()
+  updateLocale(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: PutSelfLocaleDto,
+    @Query() _query: ProfileQueryDto,
+  ) {
+    return this.accounts.updateLocale(user.workspaceId, user.id, dto.locale);
   }
 
   @Get("users/me/telegram-link")

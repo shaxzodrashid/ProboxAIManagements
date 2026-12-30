@@ -2,6 +2,7 @@ import { BadRequestException } from "@nestjs/common";
 import { employeeAccess, type Scope, type Tx } from "./employee-access";
 import { fingerprint } from "./employee-contract";
 import { EmployeeModelCatalog } from "./employee-model-catalog";
+import { pluginDirectory } from "./employee-plugins";
 
 export const inboxViews = ["all", "conversation", "settings"];
 export type InboxView = "all" | "conversation" | "settings";
@@ -25,6 +26,12 @@ export async function inboxHead(
     include: { inboxClock: true },
   });
   const catalog = await EmployeeModelCatalog.load(tx);
+  // Plugin changes do not write to the agent inbox clock. Scope the
+  // projection to Settings so ordinary conversation polling stays cheap.
+  const pluginConnections =
+    view === "settings"
+      ? await pluginDirectory(tx, { projectId, userId: actor.id })
+      : null;
   // Expiration changes the readable source set without a database write.
   const expiry = e
     ? await tx.employeeMemory.findFirst({
@@ -43,6 +50,8 @@ export async function inboxHead(
     e?.id,
     [...grants].sort(),
     catalog.runtime(null),
+    pluginConnections,
+    !!process.env.PROBOXAI_PLUGIN_IMAGE,
   ]);
   const clock = e?.inboxClock;
   const revision = clock
@@ -56,6 +65,7 @@ export async function inboxHead(
     grants,
     e,
     catalog,
+    pluginConnections,
     cursor: epoch + "." + revision,
     changes(after?: string, refreshRuns?: string) {
       if (

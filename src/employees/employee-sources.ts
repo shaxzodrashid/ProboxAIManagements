@@ -1,13 +1,15 @@
 import { HttpException } from "@nestjs/common";
-import { Prisma, ProjectEmployee } from "@prisma/client";
+import { EmployeeMemory, Prisma, ProjectEmployee } from "@prisma/client";
 import { decodePublishedForest } from "../articles/article-comparison";
 import { decodeForest } from "../articles/article-forest";
 import { validatePublishedVersion } from "../articles/article-version-validation";
 import { libraryAccess } from "../library/library-policy";
 import { historyText } from "../sessions/session-history";
-import { Tx } from "./employee-access";
+import { Tx, unavailable } from "./employee-access";
 import { fingerprint } from "./employee-contract";
 import { taskCheckRows } from "./employee-task-check";
+import { sessionEvidence, sessionReceipt } from "./employee-session-policy";
+import type { SourceRef } from "./employee-search";
 
 export type SourceRow = {
   type: string;
@@ -101,18 +103,143 @@ function sessionHistory(
       AND (s."managedWorkspaceId" IS NULL ${managed})`;
 }
 
-// All three routes (lexical, indexing and dense) use these live source joins.
+type SourceScope = Pick<
+  ProjectEmployee,
+  "ownerId" | "projectId" | "workspaceId"
+> & {
+  id?: string;
+  capabilities?: string[];
+};
+
+// Every memory reader, including the project index, uses the same scope.
+// Resolve the evidence of derived notes in a batch. A memory may itself
+// depend on another note, so a forgotten or stale ancestor must fail closed.
+export async function memoryVisibility(
+  tx: Tx,
+  e: SourceScope,
+  grants: Set<string>,
+) {
+  if (!e.id) throw unavailable();
+  const now = new Date();
+  const bound = await tx.$queryRaw<{ id: string; sourceRefs: SourceRef[] }[]>`
+    SELECT id,"sourceRefs" FROM "EmployeeMemory"
+    WHERE "employeeId"=${e.id} AND "sourceRefs" IS NOT NULL
+      AND ("expiresAt" IS NULL OR "expiresAt">${now})`;
+  const refs = bound.flatMap((m) => m.sourceRefs);
+  const canSearch = e.capabilities?.includes("search");
+  const direct = refs.filter(
+    (r) =>
+      r.type !== "memory" &&
+      r.type !== "session" &&
+      (canSearch || r.type === "attachment" || r.type === "message"),
+  );
+  const versions = new Map<string, string>();
+  if (direct.length) {
+    const scope = await allowedSources(
+      tx,
+      e,
+      grants,
+      new Set(direct.map((r) => r.type)),
+    );
+    const rows = await tx.$queryRaw<
+      SourceRow[]
+    >`SELECT * FROM (${scope}) s WHERE id=ANY(${[...new Set(direct.map((r) => r.id))]}::text[])`;
+    for (const row of await validatedRows(tx, e, rows))
+      versions.set(row.type + ":" + row.id, row.version);
+  }
+  for (const id of new Set(
+    refs.filter((r) => r.type === "session").map((r) => r.id),
+  )) {
+    const session =
+      grants.has("sessions.read") && canSearch
+        ? await sessionEvidence(tx, e, id)
+        : null;
+    const version = session && sessionReceipt(session);
+    if (version) versions.set("session:" + id, version);
+  }
+  const parents = [
+    ...new Set(refs.filter((r) => r.type === "memory").map((r) => r.id)),
+  ];
+  if (parents.length) {
+    const rows = await tx.employeeMemory.findMany({
+      where: {
+        employeeId: e.id,
+        id: { in: parents },
+        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+      },
+      select: {
+        id: true,
+        revision: true,
+        title: true,
+        text: true,
+        updatedAt: true,
+      },
+    });
+    for (const m of rows) versions.set("memory:" + m.id, memoryVersion(m));
+  }
+  const dependencies = new Map(bound.map((m) => [m.id, m.sourceRefs]));
+  const checked = new Map<string, boolean>();
+  function visible(id: string): boolean {
+    if (checked.has(id)) return checked.get(id)!;
+    checked.set(id, false);
+    const ok = (dependencies.get(id) ?? []).every(
+      (r) =>
+        versions.get(r.type + ":" + r.id) === r.version &&
+        (r.type !== "memory" || visible(r.id)),
+    );
+    checked.set(id, ok);
+    return ok;
+  }
+  const ids = bound.filter((m) => visible(m.id)).map((m) => m.id);
+  const where: Prisma.EmployeeMemoryWhereInput = {
+    employeeId: e.id,
+    AND: [
+      { OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
+      { OR: [{ sourceRefs: { equals: Prisma.DbNull } }, { id: { in: ids } }] },
+    ],
+  };
+  const sql = Prisma.sql`"employeeId"=${e.id} AND ("expiresAt" IS NULL OR "expiresAt">${now})
+    AND ("sourceRefs" IS NULL OR id=ANY(${ids}::text[]))`;
+  // Updating a note also invalidates material derived from its old version.
+  // Use the graph we already checked when protecting other assignments.
+  function affectedBy(id: string) {
+    const children = new Map<string, string[]>();
+    for (const child of ids) {
+      for (const r of dependencies.get(child)!) {
+        if (r.type !== "memory") continue;
+        const list = children.get(r.id) ?? [];
+        list.push(child);
+        children.set(r.id, list);
+      }
+    }
+    const affected = new Set([id]);
+    for (const current of affected)
+      for (const child of children.get(current) ?? []) affected.add(child);
+    return affected;
+  }
+  return { where, sql, affectedBy };
+}
+
+export function memoryVersion(
+  m: Pick<EmployeeMemory, "revision" | "updatedAt" | "title" | "text">,
+) {
+  return fingerprint([
+    String(m.revision),
+    m.updatedAt.toISOString(),
+    m.title,
+    m.text,
+  ]);
+}
+
+// Lexical search, indexing and dense ranking use these live source joins.
 // Never derive the allowed set from the shadow index or caller-supplied IDs.
 export async function allowedSources(
   tx: Tx,
-  e: Pick<ProjectEmployee, "ownerId" | "projectId" | "workspaceId"> & {
-    id?: string;
-    capabilities?: string[];
-  },
+  e: SourceScope,
   grants: Set<string>,
   types?: Set<string>,
   sessionId?: string,
-) {
+): Promise<Prisma.Sql> {
   const want = (type: string) => !types || types.has(type);
   const queries: Prisma.Sql[] = [];
   if (e.id && types?.has("experience") && e.capabilities?.includes("search"))
@@ -152,7 +279,7 @@ export async function allowedSources(
   if (e.id && want("memory"))
     queries.push(Prisma.sql`
     SELECT 'memory'::text AS type,m.id,m.title,m.text AS body,m."updatedAt" AS at,m.revision::text AS revision,m."sourceMessageId" AS parent,m.category AS role
-    FROM "EmployeeMemory" m WHERE m."employeeId"=${e.id} AND (m."expiresAt" IS NULL OR m."expiresAt">now())`);
+    FROM "EmployeeMemory" m WHERE ${(await memoryVisibility(tx, e, grants)).sql}`);
   // Human project tasks use current project membership. Execution metadata,
   // private audit entries and cross-project associations are excluded.
   if (types?.has("task_check") && e.capabilities?.includes("search"))

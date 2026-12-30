@@ -30,6 +30,13 @@ import {
   dependencySetup,
 } from "./plugin-settings";
 import { importPluginThread } from "./plugin-history";
+import {
+  agentConnection,
+  type AgentEndpoint,
+  type AgentInvocation,
+  inspectAgentTools,
+  invokeAgentTool,
+} from "./agent-plugins";
 type Tx = Prisma.TransactionClient;
 const installView = (row: ProjectPlugin) => row as unknown as Install;
 
@@ -453,6 +460,7 @@ export class ProjectPlugins {
     tx: Tx,
     a: PluginActor,
     connecting?: { pluginId: string; name: string },
+    only?: AgentEndpoint,
   ) {
     await this.retire(tx, a);
     const installs = (
@@ -465,10 +473,13 @@ export class ProjectPlugins {
       where: a,
     });
     const items = await this.packages.items(a);
-    const active = installs.filter((p) =>
-      items.some(
-        (i) => i.pluginId === p.selector && i.installPolicy !== "NOT_AVAILABLE",
-      ),
+    const active = installs.filter(
+      (p) =>
+        (!only || p.selector === only.selector) &&
+        items.some(
+          (i) =>
+            i.pluginId === p.selector && i.installPolicy !== "NOT_AVAILABLE",
+        ),
     );
     if (connecting && !active.some((p) => p.id === connecting.pluginId))
       throw operationError(
@@ -532,7 +543,11 @@ export class ProjectPlugins {
       await this.mark(tx, a, p, pkg);
     }
     const grants = await tx.projectPluginCredential.findMany({
-      where: { plugin: { projectId: a.projectId }, userId: a.userId },
+      where: {
+        plugin: { projectId: a.projectId, selector: only?.selector },
+        userId: a.userId,
+        dependency: only?.dependency,
+      },
     });
     const settings = settingsFor(
       a,
@@ -546,8 +561,41 @@ export class ProjectPlugins {
       ],
       connecting,
       installs,
+      only?.dependency,
     );
     return { settings, installs: active };
+  }
+  private async agentRuntime(a: PluginActor, endpoint: AgentEndpoint) {
+    if (!this.worker.enabled) throw new ConflictException("PLUGIN_UNAVAILABLE");
+    return this.locked(a, false, async (tx) => {
+      const connection = await agentConnection(tx, a, endpoint);
+      const { installs, settings } = await this.prepared(
+        tx,
+        a,
+        undefined,
+        endpoint,
+      );
+      if (!installs.some((p) => p.id === connection.id))
+        throw new ConflictException("PLUGIN_UNAVAILABLE");
+      return { connection, settings };
+    });
+  }
+  async agentTools(
+    a: PluginActor,
+    endpoint: AgentEndpoint,
+    signal: AbortSignal,
+  ) {
+    const runtime = await this.agentRuntime(a, endpoint);
+    return inspectAgentTools(this.worker, a, runtime, signal);
+  }
+  async agentCall(
+    a: PluginActor,
+    call: AgentInvocation,
+    authorize: () => Promise<void>,
+    signal: AbortSignal,
+  ) {
+    const runtime = await this.agentRuntime(a, call);
+    return invokeAgentTool(this.worker, a, runtime, call, authorize, signal);
   }
   private async require(tx: Tx, a: PluginActor, id: string) {
     const p = await tx.projectPlugin.findFirst({
@@ -623,8 +671,18 @@ export class ProjectPlugins {
           (current.runtimeStatus === "connected" ||
             Object.keys(current.tools ?? {}).length > 0)
         ) {
-          if (current.authStatus === "oAuth")
+          if (current.authStatus === "oAuth") {
+            // Recover an existing native sign-in when the owner explicitly
+            // checks the connection, without rotating a current grant.
+            if (
+              !(await tx.projectPluginCredential.findFirst({
+                where: { pluginId: id, userId: a.userId, dependency: name },
+                select: { pluginId: true },
+              }))
+            )
+              await this.storeGrant(tx, a, id, name, "native");
             return { kind: d.kind, status: "connected" };
+          }
           if (d.kind === "discover" && current.authStatus === "unsupported")
             return { kind: "none", status: "no_credentials_required" };
         }

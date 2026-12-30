@@ -2,6 +2,24 @@
 
 A project installs a complete Codex marketplace package. Membership and `projects.read` permit browsing and connecting. Installing, removing and editing tool policies also require `projects.update`. The existing `projects.manage-all` permission grants project scope inside the user's workspace. An installation pins the selected package version and content digest. Each user's Codex login, MCP OAuth store and native thread history live in a private runtime volume for that user and project. Fixed credentials are encrypted in PostgreSQL with the project, user, installation and dependency bound to the ciphertext.
 
+## Share a connection with a project agent
+
+1. In **Settings → Installation → Plugins**, select the project. Install the package once and connect your own account. If you already use this connection in AI Sessions, keep it.
+2. Choose **Agent settings** for the same project. Turn on **Use project plugins**, review the approval mode and choose **Save settings**. Open a connection in this section to set it up or verify its tools. This permission starts off for existing agents. Each member controls their own agent.
+3. Ask the agent to use the plugin, for example “Every Monday, find the latest launch brief in Docs and send me a private summary.” The usual schedule approval still applies. You can also ask for a single lookup.
+
+Both features use the same project installation, project tool rules and member profile. Use **Manage project plugins** in agent settings to connect, check, or disconnect. **Connection saved** means a grant exists. The worker checks the live tool before use. Hosted apps may still need upstream consent. Changing your connection never supplies credentials to another member.
+
+| Project rule               | Ask me or Approve for me | Run unattended                                      |
+| -------------------------- | ------------------------ | --------------------------------------------------- |
+| Prompt (the usual default) | Review each call         | Review each call                                    |
+| Approve                    | Review each call         | Can run without a prompt within the delegated scope |
+| Deny                       | Unavailable              | Unavailable                                         |
+
+Each approval covers one displayed tool and its exact arguments. A change in the connection, tool definition or effective policy can invalidate a proposal. If a call loses its response, check the connected service before repeating the action. Disconnecting affects subsequent calls and cannot undo an action already sent.
+
+Direct agent use covers callable MCP tools and hosted connectors. Package skills and hooks still run through Codex Sessions. Image Editor and Video keep their managed media workflows. The ProboxAI Context socket requires a live Session. See [project agent execution and setup](project-employee.md#project-plugin-access).
+
 ## ProboxAI Context
 
 In the selected project, open **Settings → Installation → Plugins → Marketplace → ProboxAI Context**. Install `proboxai@proboxai-local` and use **Check capabilities**. A project manager installs it once. Each member's next AI Session turn uses that member's access with no separate login. The four tools are read-only. Project approvals apply to this package just as they do to other project plugins.

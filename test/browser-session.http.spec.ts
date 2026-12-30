@@ -70,6 +70,16 @@ describe("browser boundary configuration", () => {
       false,
     );
   });
+  it("only exposes the owner's locale write through the browser proxy", () => {
+    for (const method of ["GET", "PATCH", "POST", "PUT", "DELETE"]) {
+      expect(browserProxyAllowed(method, "users/me/locale")).toBe(
+        method === "PUT",
+      );
+      expect(browserProxyAllowed(method, `users/${randomUUID()}/locale`)).toBe(
+        false,
+      );
+    }
+  });
   it("allows only the project Files methods used by the browser", () => {
     const project = `projects/${randomUUID()}`;
     const id = randomUUID();
@@ -196,6 +206,56 @@ integration("isolated browser cookie HTTP boundary", () => {
       ).status,
     ).toBe(401);
     expect((await c.call("/browser/api/auth/login")).status).toBe(404);
+  });
+  it("persists the private interface locale across visits and devices independently of profile edits", async () => {
+    const first = client();
+    const path = "/browser/api/users/me/locale";
+    const read = () =>
+      f.prisma.user.findUniqueOrThrow({
+        where: { id: f.manifest.userId },
+        select: { locale: true, profileRevision: true, updatedAt: true },
+      });
+    expect((await first.call("/browser/session")).value.user).toBeUndefined();
+    expect((await first.call(path, "PUT", { locale: "ru" })).status).toBe(401);
+    expect((await first.signIn()).value.user.locale).toBeNull();
+    const before = await read();
+    for (const body of [
+      {},
+      { locale: null },
+      { locale: "fr" },
+      { locale: "RU" },
+      { locale: "en", userId: randomUUID() },
+    ])
+      expect((await first.call(path, "PUT", body)).status).toBe(400);
+    expect(
+      (await first.call(path + "?owner=other", "PUT", { locale: "en" })).status,
+    ).toBe(400);
+    expect(
+      (await first.call(path, "PUT", { locale: "en" }, { "X-CSRF-Token": "" }))
+        .status,
+    ).toBe(403);
+    expect(await read()).toEqual(before);
+
+    const saved = await first.call(path, "PUT", { locale: "ru" });
+    expect(saved.status).toBe(204);
+    expect(saved.value).toBeNull();
+    const after = await read();
+    expect(after).toMatchObject({
+      locale: "ru",
+      profileRevision: before.profileRevision,
+    });
+    expect((await first.call("/browser/session")).value.user.locale).toBe("ru");
+    const second = client();
+    expect((await second.signIn()).value.user.locale).toBe("ru");
+    expect(await read()).toEqual(after);
+
+    for (const locale of ["uz", "en"]) {
+      expect((await second.call(path, "PUT", { locale })).status).toBe(204);
+      expect((await first.call("/browser/session")).value.user.locale).toBe(
+        locale,
+      );
+    }
+    expect((await read()).profileRevision).toBe(before.profileRevision);
   });
   it("denies foreign/missing/null origins, wrong CSRF, browser bearer and extra login fields", async () => {
     const c = client();

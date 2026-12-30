@@ -8,6 +8,11 @@ import {
   type AgentChannel,
 } from "./employee-channel-contract";
 import { memoryCategories } from "./employee.dto";
+import {
+  noteFields,
+  noteInstructions,
+  type PersonalNote,
+} from "./employee-note-contract";
 import { historyText } from "../sessions/session-history";
 import {
   isSessionChange,
@@ -32,6 +37,7 @@ type GoalChange = {
 };
 export type TurnReply = {
   answer: string;
+  notes?: PersonalNote[];
   channel?: AgentChannel;
   revisionIds?: string[];
   resend?: string[];
@@ -44,9 +50,10 @@ export type TurnRead = { tool: string; [key: string]: unknown };
 export type TurnResponse =
   | TurnRead
   | TurnReply
-  | { reaction: string }
+  | { reaction: string; notes?: PersonalNote[] }
   | {
       steps: PlanStep[];
+      notes?: PersonalNote[];
       acceptance: string;
       reaction?: string;
       channel?: AgentChannel;
@@ -60,11 +67,13 @@ Follow workPreferences when choosing how to investigate, delegate and verify. Fo
 For durable actions use the steps schema above AND include "acceptance":"specific verifiable result required". You will resume with the results. Independent steps can run in parallel. Use an evidence gathering round first when the next instructions depend on findings. Never repeat a completed effect. Preserve the original acceptance criteria. For a final answer after steps include "verifiedKeys":["..."] covering all completed steps you checked against the goal. Inspect and attach any managed output that has not been delivered. Only describe visual details if you have seen the image. Delivery receipts and metadata alone cannot establish visual quality. If a gap remains, continue, ask a precise question with a question step, or use {"answer":"explanation of unresolved obstacle","blocked":true}. Never mark an unsupported outcome verified. Unchanged technical watches require no conversational report.
 When allowReaction is true, use {"reaction":"<one emoji>"} for a requested reaction and prefer it when a simple acknowledgment is enough, for example thanks, good news or an FYI. ${reactionGuidance} If the request requires real work, you can add "reaction" to the initial steps object while starting that work. When origin is owner and the event is an explicit assignment, reactions are only allowed alongside steps.
 For long assignments, break work into bounded stages with durable results, delegating independent Sessions or subagents in parallel. The server suspends your turn and wakes you after dependencies finish. Never poll workers or use a delay to guess their completion. Only for a future milestone in the owner's current assignment, when wait is listed, use a step of kind "wait" with target {"until":"ISO 8601 instant with explicit offset"} and a clear title. The server waits for both the timestamp and the dependencies. Use now and the owner's timezone. You can resume days, weeks or months later. Recheck current evidence before acting. A wait cannot create a new assignment or repeat work. Use schedule for a separate future task or recurring activity.
+${noteInstructions}
+Use notes on steps, a reaction or an answer, never on a tool call or together with memory. Read memories and use memory.search before duplicating a note. On a final answer you can update at most one unpinned agentAuthored note you saw by including its exact id and revision alongside the replacement category, title and text. Update an obsolete pending matter when resolved. Never silently edit an owner's note.
 Only on an explicit current owner request with allowChanges, an answer may also contain ONE of:
 "goal":{"action":"answer"|"cancel"|"revise","runId":"exact goal id","revision":number,"stepKey":"exact key"} to supply the current message to an open question, stop the identified goal, or revise the targeted step. Omit stepKey for cancellation or whole revisions before any effect. Never approve on the owner's behalf. Cancellation can be pending. A revision starts work and needs verification.
 For a follow-up to an existing Session use goal.inspect, then revise only the exact stepKey. Never replan the whole assignment or start a duplicate. A live Session receives guidance. For a confirmed Image Editor startup or missing export failure the server can start a fresh Session with the original inputs. Completed Sessions can get a new assignment on the same task. Do not claim success before verification.
 ${sessionChangeInstructions} Put sessionChange inside goal. Resolve choices against sessionModels. If the requested choice is unavailable, explain and ask for an alternative. The current model and ownerSessionPreference are not restrictions on the Session.
-"memory":{"action":"remember"|"correct"|"forget","id":"visible memory id","revision":number,"text":"verbatim excerpt from current owner message","category":"preference"|"fact"|"procedure"|"decision","expiresAt":"optional explicit ISO instant"}. Omit id and revision for remember, omit content fields for forget. Do not infer permanent policy from conversation. No grants, approvals or credentials in memory.`;
+"memory":{"action":"remember"|"correct"|"forget","id":"visible memory id","revision":number,"text":"verbatim excerpt from current owner message","category":"${memoryCategories.join('"|"')}","expiresAt":"optional explicit ISO instant"}. Omit id and revision for remember, omit content fields for forget. Do not infer permanent policy from conversation. No grants, approvals or credentials in memory.`;
 
 function invalid(): never {
   throw new Error("Invalid agent turn response");
@@ -100,12 +109,12 @@ export function parseTurnResponse(raw: unknown): TurnResponse {
       return invalid();
     reaction = raw.reaction;
     if (!("steps" in raw)) {
-      exact(raw, ["reaction"]);
-      return { reaction };
+      exact(raw, ["reaction", "notes"]);
+      return { reaction, ...noteFields(raw) };
     }
   }
   if ("steps" in raw) {
-    exact(raw, ["steps", "acceptance", "reaction", "channel"]);
+    exact(raw, ["steps", "acceptance", "reaction", "channel", "notes"]);
     if (!("acceptance" in raw) || !validText(raw.acceptance, 1200))
       return invalid();
     const p = validatePlan({ steps: raw.steps });
@@ -118,6 +127,7 @@ export function parseTurnResponse(raw: unknown): TurnResponse {
       return invalid();
     return {
       steps: p.steps,
+      ...noteFields(raw),
       acceptance: raw.acceptance,
       ...(channel ? { channel } : {}),
       ...(reaction ? { reaction } : {}),
@@ -126,6 +136,7 @@ export function parseTurnResponse(raw: unknown): TurnResponse {
   if ("tool" in raw) {
     if (
       channel !== undefined ||
+      "notes" in raw ||
       !validText(raw.tool, 48) ||
       !/^[a-z]+\.[a-z_]+$/.test(raw.tool) ||
       JSON.stringify(raw).length > 2048
@@ -141,9 +152,10 @@ export function parseTurnResponse(raw: unknown): TurnResponse {
     "verifiedKeys",
     "goal",
     "memory",
+    "notes",
     "blocked",
   ]);
-  const r = raw as TurnReply;
+  const { notes, ...r } = raw as TurnReply;
   if (
     !validText(r.answer, 100000) ||
     (r.blocked !== undefined && r.blocked !== true)
@@ -217,5 +229,5 @@ export function parseTurnResponse(raw: unknown): TurnResponse {
     )
       return invalid();
   }
-  return r;
+  return r.memory ? r : { ...r, ...noteFields({ notes }) };
 }

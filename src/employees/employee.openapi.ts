@@ -3,6 +3,7 @@ import {
   SANDBOX_MODES,
 } from "../sessions/session-permissions";
 import { priorities } from "./employee-priorities";
+import { memoryCategories } from "./employee.dto";
 import { taskFilters } from "./employee-task-check";
 import { decisionProviders } from "./employee-model-catalog";
 import type { SchemaObject } from "@nestjs/swagger/dist/interfaces/open-api-spec.interface";
@@ -308,6 +309,19 @@ const runtime = object({
   taskWatches: bool,
   runIndex: bool,
   browser: bool,
+  plugins: bool,
+  pluginConnections: nullable(
+    array(
+      object({
+        selector: string,
+        dependency: string,
+        connection: {
+          type: "string",
+          enum: ["check", "saved", "public", "connect"],
+        },
+      }),
+    ),
+  ),
   separateChat: bool,
   semanticRouting: bool,
   autoReview: bool,
@@ -382,7 +396,8 @@ export const memoryResponse = object({
   id,
   title: string,
   text: string,
-  category: string,
+  category: { type: "string", enum: [...memoryCategories] },
+  agentAuthored: bool,
   pinned: bool,
   sourceMessageId: nullable(id),
   revision: integer,

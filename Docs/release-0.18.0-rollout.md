@@ -10,7 +10,7 @@ Choose a quiet window. Wait for active turns and employee leases to finish.
 Allow space for a database dump under `/var/backups` and a new build on
 `/srv/proboxai`. The migrations take table locks and the switch briefly
 restarts the service. From v0.16.0, leave `PROBOXAI_EMPLOYEE_PRO_PROJECTS`
-empty until the API, workers and inbox UI support Pro.
+empty until the API, workers and inbox UI support model-led turns.
 
 ## Launch from GitHub
 
@@ -41,7 +41,7 @@ saves a PostgreSQL dump in `/var/backups/proboxai-rollouts` and checks the
 archive with `pg_restore`. Keep the printed backup path.
 
 - From v0.16.0 it first applies the [two v0.17.0 migrations](release-0.17.0-rollout.md)
-  for Pro runs, expiring memories, source updates and reactions.
+  for model-led runs, expiring memories, source updates and reactions.
 - `20261227020000_employee_image_review` adds optional review identifiers
   and approval hashes. Existing approvals continue to cover individual steps.
 - `20261227030000_employee_decisions` adds employee provider preferences
@@ -79,4 +79,4 @@ fails. A public check can fail after a successful switch, so confirm the
 active release before intervening. Keep the additive schema and receipts.
 Before reverting workers, pause intake and drain or cancel work using
 grouped image approvals, resends or PDF reports. If reverting to v0.16.0,
-also disable Pro intake and drain or cancel existing Pro runs.
+also disable model-led intake and drain or cancel existing model-led runs.

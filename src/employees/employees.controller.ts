@@ -309,6 +309,7 @@ export class EmployeesController {
       p.toLowerCase(),
       query.q,
       query.after?.toLowerCase(),
+      query.category,
     );
   }
   @Put("memories/:id")

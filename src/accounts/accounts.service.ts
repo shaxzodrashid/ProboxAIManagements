@@ -15,7 +15,11 @@ import {
   parsePhoneNumberFromString,
 } from "libphonenumber-js";
 import { PrismaService } from "../prisma/prisma.service";
-import { CreateUserDto, UpdateSelfProfileDto } from "./accounts.dto";
+import {
+  CreateUserDto,
+  PutSelfLocaleDto,
+  UpdateSelfProfileDto,
+} from "./accounts.dto";
 import { SelfTelegramLinkResponseDto } from "./telegram-link.dto";
 import { AuthorizationService } from "../authorization/authorization.service";
 import { SystemRoleKeys } from "../authorization/permission.catalog";
@@ -164,6 +168,18 @@ export class AccountsService {
     );
     if (!user) throw new NotFoundException("User not found");
     return toSelfProfile(user);
+  }
+
+  async updateLocale(
+    workspaceId: string,
+    id: string,
+    locale: PutSelfLocaleDto["locale"],
+  ) {
+    const { count } = await this.prisma.user.updateMany({
+      where: { id, workspaceId, status: UserStatus.OPEN },
+      data: { locale },
+    });
+    if (!count) throw new NotFoundException("User not found");
   }
 
   async telegramLink(

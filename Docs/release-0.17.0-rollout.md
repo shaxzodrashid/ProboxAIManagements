@@ -2,7 +2,7 @@
 
 Start from v0.16.0 with both employee lanes in the API and the existing
 Session CLI 0.179.0. Leave `PROBOXAI_EMPLOYEE_PRO_PROJECTS` unset or empty.
-The [Pro pilot](project-employee.md#enable-or-roll-back) requires a separate
+The [model-led path](project-employee.md#enable-or-roll-back) requires a separate
 decision after all consumers and the inbox UI have been upgraded.
 
 Choose a quiet window. Let active turns and employee leases finish. Check
@@ -60,10 +60,10 @@ runuser -u proboxai -- /srv/proboxai/operator/proboxai-deploy status
 For active work, wait for it to finish and retry. For a failed migration,
 inspect the Prisma history and private logs before retrying. Do not mark an
 incomplete migration as applied. Completed migrations can remain in place
-with v0.16.0 while Pro intake is off.
+with v0.16.0 while model-led intake is off.
 
 The deployment CLI attempts to restore the previous runtime on a failed
 switch. A public check can fail after activation, so verify the selected
-release first. If Pro has been enabled since deployment, clear the project
-list on every replica and drain or cancel all existing Pro runs before
+release first. If model-led turns have been enabled since deployment, clear the project
+list on every replica and drain or cancel all existing model-led runs before
 reverting worker binaries. Retain the schema and receipts.

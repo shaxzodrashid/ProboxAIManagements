@@ -19,7 +19,8 @@ import {
 } from "./employee-search";
 import { displayQuestion } from "./employee-questions";
 import { keywordsOf } from "./employee-terms";
-import { memoryVersion } from "./employee-memory";
+import { memoryVersion, memoryVisibility } from "./employee-sources";
+import { memoryCategories } from "./employee.dto";
 import { relatedMessages } from "./employee-recall";
 import { TURN_SESSION_TOOLS, readTurnSessions } from "./employee-turn-sessions";
 import { TURN_FILE_TOOLS, searchTurnFiles } from "./employee-turn-files";
@@ -276,7 +277,7 @@ export async function turnContext(
           '{"tool":"work.list","offset"?:number} lists completed dependencies and their exact keys in pages.',
         ]
       : []),
-    '{"tool":"memory.search","q"?:string,"offset"?:number} finds current private notes by phrase or id. Omit q to browse.',
+    `{"tool":"memory.search","q"?:string,"category"?:"${memoryCategories.join('"|"')}","offset"?:number} finds current private notes by phrase, id or category. Omit q to browse.`,
     ...(search
       ? [
           '{"tool":"project.search","q":"phrase or typed id","offset"?:number} for project evidence. When complete is true, the excerpt contains the entire authorized record body. Reuse it. Use project.read for incomplete records. Follow nextOffset or narrow the phrase.',
@@ -307,6 +308,12 @@ export async function turnContext(
       kind: s.dependencies.length ? "resume" : message.role,
     },
     readOnly,
+    allowNotes:
+      s.run.modelLed &&
+      !readOnly &&
+      !meta?.unavailableQuote &&
+      ["route", "plan"].includes(s.kind) &&
+      ["owner", "schedule"].includes(message.role),
     allowReaction:
       !!meta?.allowReaction &&
       message.role === "owner" &&
@@ -701,12 +708,12 @@ export async function readTurnContext(
       tool === "memory.search" &&
       (q === undefined || (plain(q, 180) && !q.includes("\0")))
     ) {
+      const category = memoryCategories.find((name) => name === input.category);
+      if (input.category !== undefined && !category) return unavailable;
       const items = await tx.employeeMemory.findMany({
         where: {
-          employeeId: e.id,
-          AND: [
-            { OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
-          ],
+          ...(await memoryVisibility(tx, e, grants)).where,
+          category,
           OR: q
             ? [
                 { id: q },
@@ -731,6 +738,7 @@ export async function readTurnContext(
                 title,
                 text,
                 category,
+                agentAuthored,
                 pinned,
                 updatedAt,
                 expiresAt,
@@ -741,6 +749,7 @@ export async function readTurnContext(
                 title: historyText(title),
                 text: historyText(text),
                 category,
+                agentAuthored,
                 pinned,
                 updatedAt,
                 expiresAt,

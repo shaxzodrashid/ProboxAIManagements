@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.21.1**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.22.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -10,6 +10,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 | Feature / bounded contract                                                                  | Available since | Scope      | Evidence                                                       |
 | ------------------------------------------------------------------------------------------- | --------------- | ---------- | -------------------------------------------------------------- |
+| English, Russian and Uzbek interface preferences across signed-in devices                   | 0.22.0          | supported  | [Contract](../Docs/browser-auth-creation-transport.md)         |
 | Atomic account lifecycle and role changes                                                   | 0.2.0-dev.1     | supported  | [Contract](../Docs/admin-atomicity-contracts.md)               |
 | Project agent notifications, account subscriptions, display and read receipts               | 0.12.1          | supported  | [Contract](../Docs/notifications.md)                           |
 | Private alerts for agent failures, delayed work and unconfirmed stops                       | 0.13.0          | supported  | [Contract](../Docs/notifications.md)                           |
@@ -87,6 +88,8 @@ Available since refers to the first tracked Git release containing this bounded 
 | Profile audiences, directed contacts and private aliases                                    | 0.2.0-dev.1     | supported  | [Contract](../Docs/profile-picker-contracts.md)                |
 | Self birthday and independently authorized date parts                                       | 0.2.0-dev.1     | foundation | [Contract](../Docs/profile-privacy-foundations.md)             |
 | One-time waits that resume an assignment after a deadline and its prerequisites             | 0.21.0          | supported  | [Contract](../Docs/project-employee.md)                        |
+| Personal notes with authorship, categories and source access checks                         | 0.22.0          | supported  | [Contract](../Docs/project-employee.md)                        |
+| Opt-in project plugin calls with member connections and single-call reviews                 | 0.22.0          | supported  | [Contract](../Docs/project-plugins.md)                         |
 | One primary model with private delegation, relevant memory and two work priorities          | 0.20.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | On-demand status and model-selected updates for long assignments                            | 0.20.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Optional Decisions filtering for progress reviews after subagent findings                   | 0.21.0          | supported  | [Contract](../Docs/employee-decisions.md)                      |
@@ -154,6 +157,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.22.0**: `refs/tags/v0.22.0`, production, deployment-unverified.
 - **0.21.1**: `refs/tags/v0.21.1`, production, deployment-unverified.
 - **0.21.0**: `refs/tags/v0.21.0`, production, deployment-unverified.
 - **0.20.0**: `refs/tags/v0.20.0`, production, deployment-unverified.

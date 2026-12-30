@@ -125,7 +125,7 @@ export async function sourceRows(
   const queries = [
     await allowedSources(
       tx,
-      { ...a, id: a.employee?.id },
+      { ...a, id: a.employee?.id, capabilities: a.employee?.capabilities },
       a.grants,
       new Set(shared),
     ),

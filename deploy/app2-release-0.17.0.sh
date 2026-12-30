@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run as root on app2 with the verified GitHub commit. Keep new Pro intake off during the upgrade.
+# Run as root on app2 with the verified GitHub commit. Keep new model-led turns off during the upgrade.
 set -Eeuo pipefail
 umask 077
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin

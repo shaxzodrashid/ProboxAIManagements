@@ -113,6 +113,17 @@ import {
   sessionTarget,
 } from "./employee-session-policy";
 import { employeeTools } from "./employee-tools";
+import { ProjectPlugins } from "../plugins/project-plugins.service";
+import {
+  discoverPlugins,
+  pluginActor,
+  pluginDirectory,
+  pluginInstructions,
+  pluginProposal,
+  privatePluginInput,
+  type PluginDiscoveries,
+} from "./employee-plugins";
+import type { AgentInvocation } from "../plugins/agent-plugins";
 import { checkedMedia } from "./employee-output";
 import { deliveredImages, replacementFile } from "./employee-revisions";
 import {
@@ -197,8 +208,10 @@ type Job =
       model: ModelRoute;
       kind: "plan" | "analysis" | "chat";
       refs: SourceRef[];
+      privateInputs: boolean;
     }
   | { session: true }
+  | { plugin: AgentInvocation; employee: ProjectEmployee; refs: SourceRef[] }
   | {
       browser: true;
       target: BrowserTarget;
@@ -245,6 +258,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     private readonly sessions: SessionsService,
     private readonly sessionCatalog: ModelCatalogService,
     @Optional() private readonly assets?: LibraryAssets,
+    @Optional() private readonly plugins?: ProjectPlugins,
   ) {
     this.queue = new EmployeeQueue(
       db,
@@ -650,17 +664,23 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       !s.run.modelLed &&
       s.kind === "chat" &&
       (s.target as { deliveryOnly?: boolean } | null)?.deliveryOnly === true;
-    const privateInputs = refs.some(
-      (r) =>
-        r.type === "attachment" ||
-        (s.run.modelLed &&
-          [
-            "revision",
-            "session_history",
-            "session_status",
-            "upload_handle",
-          ].includes(r.type)),
-    );
+    const privatePlugin =
+      s.run.modelLed &&
+      e.capabilities.includes("plugin") &&
+      (await privatePluginInput(tx, s, deps));
+    const privateInputs =
+      privatePlugin ||
+      refs.some(
+        (r) =>
+          r.type === "attachment" ||
+          (s.run.modelLed &&
+            [
+              "revision",
+              "session_history",
+              "session_status",
+              "upload_handle",
+            ].includes(r.type)),
+      );
     if (s.kind === "wait") {
       // PostgreSQL only leases this barrier once its due time and every
       // prerequisite have passed. No model, timer or sleeping process.
@@ -671,6 +691,24 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         sourceRefs: refsJson(refs),
       });
       return;
+    }
+    if (s.kind === "plugin") {
+      if (!s.run.modelLed || !this.plugins?.worker.enabled)
+        throw new ConflictException("PLUGIN_UNAVAILABLE");
+      const proposal = await pluginProposal(tx, e, s);
+      if (
+        !s.decision &&
+        (proposal.mode !== "approve" || !e.autonomous || privateInputs)
+      ) {
+        await this.settle(tx, s, e, {
+          state: "review",
+          digest: proposal.digest,
+          result: proposal.disclosure,
+          sourceRefs: refsJson(refs),
+        });
+        return;
+      }
+      return { plugin: proposal.call, employee: e, refs };
     }
     if (s.kind === "browser") {
       const target = browserTarget(s.target);
@@ -915,6 +953,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         // consent. Never reuse an old decision after an assignment changes.
         const automaticLaunch =
           s.run.modelLed &&
+          !privatePlugin &&
           !!target.model &&
           target.sandbox !== "danger-full-access" &&
           !target.attachmentIds?.length;
@@ -1075,15 +1114,17 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     const capabilities = e.capabilities.filter((c) =>
       readOnly && !["search", "browser"].includes(c)
         ? false
-        : c === "session"
-          ? canDelegateSession(grants)
-          : c === "task"
-            ? grants.has("tasks.create")
-            : c === "browser"
-              ? !!browserConfig()
-              : c === "draft"
-                ? grants.has("articles.create")
-                : true,
+        : c === "plugin"
+          ? modelLed && !!this.plugins?.worker.enabled
+          : c === "session"
+            ? canDelegateSession(grants)
+            : c === "task"
+              ? grants.has("tasks.create")
+              : c === "browser"
+                ? !!browserConfig()
+                : c === "draft"
+                  ? grants.has("articles.create")
+                  : true,
     );
     const tools =
       kind === "plan" &&
@@ -1107,6 +1148,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       e,
       recallQuery,
       refs.filter((ref) => ref.type === "memory").map((ref) => ref.id),
+      grants,
     );
     const pastDecisions = await recallAnswers(
       tx,
@@ -1146,6 +1188,11 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     if (view && deliveryOnly) {
       view.readTools = capabilities.includes("search") ? [DELIVERY_TOOLS] : [];
     }
+    const projectPlugins =
+      view && capabilities.includes("plugin")
+        ? await pluginDirectory(tx, pluginActor(e))
+        : undefined;
+    if (view && projectPlugins) view.readTools.push(pluginInstructions);
     const attached = modelLed ? await deliveredImages(tx, e, deps) : undefined;
     await this.recordAttempt(tx, s, model.key, [
       ...new Set([
@@ -1157,6 +1204,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       kind,
       model,
       parts,
+      privateInputs,
       ...(view ? { turn: { view, employee: e, deliveryOnly, child } } : {}),
       refs,
       ...(kind === "chat" &&
@@ -1177,6 +1225,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         : {}),
       recovery: { reason: s.result, attempts: s.attempts, step: s.kind },
       context: {
+        ...(projectPlugins ? { projectPlugins } : {}),
         ...(kind === "chat" &&
         !view &&
         !files.length &&
@@ -1612,6 +1661,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     const { refs, model, parts } = job;
     const prepared = new Map<string, PreparedFile>();
     const deliveries: DeliveryChoices = new Map();
+    const discoveries: PluginDiscoveries = new Map();
     const reads = new TurnReads();
     const inspected = new Map<
       string,
@@ -1765,6 +1815,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             if (conflictingFollowup(followup, value)) {
               await this.reserveCall(tx, s);
               job.context.allowChanges = false;
+              job.context.allowNotes = false;
               job.context.readOnly = true;
               job.context.allowReaction = false;
               job.context.readTools = [];
@@ -1817,6 +1868,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             value,
             reads.trace,
             deliveries,
+            discoveries,
           );
           if (report && !clarifying) {
             // Prevent an unsolicited echo, including a review in flight.
@@ -1844,6 +1896,30 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       if (ready === "clarify" || ready === "refresh") continue;
       if (!ready || !("tool" in value)) return;
       let observation: TurnObservation | undefined;
+      if (value.tool === "plugin.tools") {
+        let result: unknown = { unavailable: true };
+        if (
+          !turn.child &&
+          !turn.deliveryOnly &&
+          !turn.view.readOnly &&
+          this.plugins?.worker.enabled &&
+          turn.employee.capabilities.includes("plugin")
+        ) {
+          try {
+            result = await discoverPlugins(
+              this.plugins,
+              turn.employee,
+              value,
+              discoveries,
+              signal,
+            );
+          } catch {
+            signal.throwIfAborted();
+            // Never forward native diagnostics, provider URLs or secrets.
+          }
+        }
+        observation = { refs: [], result };
+      }
       if (value.tool === "file.inspect") {
         try {
           const inspected = await readTurnFile(
@@ -1903,6 +1979,60 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       if (!next) return;
     }
   }
+  private async executePlugin(
+    claim: Claim,
+    job: Extract<Job, { plugin: AgentInvocation }>,
+    signal: AbortSignal,
+  ) {
+    const result = await this.plugins!.agentCall(
+      pluginActor(job.employee),
+      job.plugin,
+      async () => {
+        // Discovery and process startup can take seconds. Recheck the lease,
+        // account, grants and review immediately before the external effect.
+        // Commit the dispatch marker first. An expired lease or ambiguous RPC
+        // must never replay a potentially non-idempotent call.
+        const reserved = await this.fenced(claim, async (tx, s, e, grants) => {
+          await validateEvidence(tx, e, grants, job.refs);
+          const proposal = await pluginProposal(tx, e, s);
+          if (
+            JSON.stringify(proposal.call) !== JSON.stringify(job.plugin) ||
+            (!s.decision && (proposal.mode !== "approve" || !e.autonomous))
+          )
+            throw new ConflictException("PLUGIN_CHANGED");
+          await tx.employeeWork.update({
+            where: { id: s.id },
+            data: {
+              artifactId: s.id,
+              attempts: { increment: 1 },
+              sourceRefs: refsJson(job.refs),
+              digest: proposal.digest,
+              ...(!s.decision
+                ? {
+                    decision: "delegated",
+                    reviewerId: e.id,
+                    reviewedAt: new Date(),
+                  }
+                : {}),
+            },
+          });
+          return true;
+        });
+        if (!reserved) throw new ConflictException("AUTHORITY_CHANGED");
+      },
+      signal,
+    );
+    await this.fenced(claim, async (tx, s, e, grants) => {
+      await validateEvidence(tx, e, grants, job.refs);
+      if (s.artifactId !== s.id)
+        throw new ConflictException("PLUGIN_NEEDS_VERIFICATION");
+      await this.settle(tx, s, e, {
+        state: "done",
+        result,
+        digest: fingerprint([s.digest, result]),
+      });
+    });
+  }
   private async execute(claim: Claim) {
     let binaryRequest = false;
     let submittingSession = false;
@@ -1926,6 +2056,10 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           .catch(() => ac.abort());
       }, 10000);
       heartbeat.unref();
+      if ("plugin" in job) {
+        await this.executePlugin(claim, job, ac.signal);
+        return true;
+      }
       if ("review" in job) {
         if (job.comparison)
           this.compare(claim, job.comparison, ac.signal, job.refs);
@@ -2279,18 +2413,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             await this.settle(tx, s, e, {
               ...usage,
               state:
-                (e.autonomous || e.autoReview) &&
-                !job.refs.some(
-                  (r) =>
-                    r.type === "attachment" ||
-                    (s.run.modelLed &&
-                      [
-                        "revision",
-                        "session_history",
-                        "session_status",
-                        "upload_handle",
-                      ].includes(r.type)),
-                )
+                (e.autonomous || e.autoReview) && !job.privateInputs
                   ? "queued"
                   : "review",
               dueAt: new Date(),
@@ -2350,6 +2473,23 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       }
     } catch (err) {
       await this.fenced(claim, async (tx, s, e) => {
+        if (s.kind === "plugin") {
+          const code = safeFailure(err);
+          await this.settle(tx, s, e, {
+            state: "blocked",
+            result:
+              s.artifactId && code !== "PLUGIN_CALL_FAILED"
+                ? "PLUGIN_NEEDS_VERIFICATION"
+                : [
+                      "PLUGIN_CHANGED",
+                      "PLUGIN_CALL_FAILED",
+                      "AUTHORITY_CHANGED",
+                    ].includes(code)
+                  ? code
+                  : "PLUGIN_UNAVAILABLE",
+          });
+          return;
+        }
         if (submittingSession && s.artifactId) {
           await this.settle(tx, s, e, { state: "queued", dueAt: new Date() });
           return;

@@ -173,6 +173,7 @@ export function settingsFor(
   catalogInstalled: string[],
   connecting?: { pluginId: string; name: string },
   projectInstalls: Install[] = installs,
+  onlyDependency?: string,
 ): RuntimeSettings {
   const plugins = table(),
     apps = table(),
@@ -186,6 +187,12 @@ export function settingsFor(
     const servers = table();
     plugins[p.selector] = { enabled: true, mcp_servers: servers };
     for (const d of p.inventory.dependencies) {
+      // A direct agent call has no reason to start sibling servers or
+      // decrypt their credentials. Keep the full project policy below.
+      if (onlyDependency !== undefined && d.name !== onlyDependency) {
+        (d.kind === "hosted" ? apps : servers)[d.name] = { enabled: false };
+        continue;
+      }
       const policy = toolSettings(
         dependencyPolicy(projectInstalls, p, d),
         d.kind === "hosted",
@@ -257,7 +264,11 @@ export function settingsFor(
     'cli_auth_credentials_store="file"',
     'mcp_oauth_credentials_store="file"',
   ];
-  if (Object.keys(apps).length === 1) config.push("features.apps=false");
+  if (
+    Object.keys(apps).length === 1 ||
+    (onlyDependency !== undefined && !Object.hasOwn(apps, onlyDependency))
+  )
+    config.push("features.apps=false");
   if (Object.keys(env).length)
     config.push(
       "shell_environment_policy.exclude=" +

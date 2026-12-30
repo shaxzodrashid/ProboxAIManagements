@@ -1,4 +1,5 @@
 import { InlineKeyboard } from "grammy";
+import { agentReaction } from "../src/telegram/telegram-agent-scope";
 import { TelegramService } from "../src/telegram/telegram.service";
 
 const queues: Map<string, Promise<unknown>>[] = [];
@@ -7,6 +8,7 @@ function setup() {
   const service = Object.create(TelegramService.prototype) as TelegramService;
   const api = {
     editMessageText: jest.fn(),
+    setMessageReaction: jest.fn(),
     answerCallbackQuery: jest.fn(),
     sendMessage: jest.fn(),
     sendDocument: jest.fn(),
@@ -55,6 +57,50 @@ describe("Telegram panel transport", () => {
       link_preview_options: { is_disabled: true },
     });
   });
+  it.each<[string, string | undefined]>([
+    ["👍", "👍"],
+    ["👍🏽", "👍"],
+    ["❤️", "❤"],
+    ["❤️‍🔥", "❤‍🔥"],
+    ["🤷🏽‍♀️", "🤷‍♀"],
+    ["🇺🇿", undefined],
+    ["👩🏽‍💻", undefined],
+  ])(
+    "uses Telegram's base reaction for %s when available",
+    (input, expected) => {
+      expect(agentReaction(input)).toBe(expected);
+    },
+  );
+  it("reacts on the input itself only after the final access check", async () => {
+    const { service, api } = setup();
+    api.setMessageReaction.mockResolvedValue(true);
+    expect(
+      await service.setAgentReaction(42n, 19, "👍", async () => false),
+    ).toBeFalsy();
+    expect(api.setMessageReaction).not.toHaveBeenCalled();
+    expect(
+      await service.setAgentReaction(43n, 20, "👍", async () => true),
+    ).toBe(true);
+    expect(api.setMessageReaction).toHaveBeenCalledWith("43", 20, [
+      { type: "emoji", emoji: "👍" },
+    ]);
+    expect(api.sendMessage).not.toHaveBeenCalled();
+  });
+  it.each([
+    { error_code: 429, parameters: { retry_after: 1 } },
+    new Error("Uncertain reaction result"),
+  ])(
+    "leaves reaction retries to the relay without a second send",
+    async (error) => {
+      const { service, api } = setup();
+      api.setMessageReaction.mockRejectedValue(error);
+      await expect(
+        service.setAgentReaction(42n, 19, "❤", async () => true),
+      ).rejects.toBe(error);
+      expect(api.setMessageReaction).toHaveBeenCalledTimes(1);
+      expect(api.sendMessage).not.toHaveBeenCalled();
+    },
+  );
   it("uploads the agent's verified bytes only after the final access check", async () => {
     const { service, api } = setup();
     const part = { name: "report.txt", bytes: Buffer.from("Hello") };

@@ -130,6 +130,10 @@ function approval({ work, interaction }: Pending) {
   } else {
     if (!work.digest || !work.result?.trim()) return;
     switch (work.kind) {
+      case "plugin":
+        label = "Approve plugin call once";
+        details = work.result;
+        break;
       case "task":
         label = "Create task";
         details =

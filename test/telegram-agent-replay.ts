@@ -39,6 +39,7 @@ export async function replayTelegramAgent(
   let messageId = 100;
   const updates: bigint[] = [];
   const sent: (AgentPart & { id: number; chatId: bigint })[] = [];
+  const reacted = jest.fn();
   let beforeSend: (() => Promise<boolean>) | undefined;
   let rejectFile = false;
   let uncertain = false;
@@ -61,6 +62,17 @@ export async function replayTelegramAgent(
           () => {},
         ),
     ),
+    async setAgentReaction(
+      to: bigint,
+      id: number,
+      emoji: string,
+      stillCurrent: () => Promise<boolean>,
+    ) {
+      await beforeSend?.();
+      if (!(await stillCurrent())) return false;
+      reacted(to, id, emoji);
+      return true;
+    },
     async sendAgentPart(
       to: bigint,
       part: AgentPart,
@@ -264,6 +276,67 @@ export async function replayTelegramAgent(
       }),
     ).toMatchObject({ agentChannelId: null });
     await callback("ag:" + employee.id, messageId);
+
+    // A reply quoting a bot message gets a reaction on the new owner input.
+    // Telegram returns no new message ID, even when the update is redelivered.
+    const beforeReaction = sent.length;
+    script(() => ({ reaction: "👍" }));
+    const request = received({
+      text: "Can you react to this message?",
+      reply_to_message: original(sent.at(-1)!.id),
+    });
+    const target = messageId;
+    await bot.handle(request);
+    await bot.handle(request);
+    await drain();
+    await flush();
+    expect(reacted).toHaveBeenCalledTimes(1);
+    expect(reacted).toHaveBeenCalledWith(chatId, target, "👍");
+    expect(sent).toHaveLength(beforeReaction);
+    const input = await db.telegramAgentDelivery.findFirstOrThrow({
+      where: { kind: "input", telegramIds: { has: BigInt(target) } },
+    });
+    expect(
+      await db.telegramAgentDelivery.findFirstOrThrow({
+        where: { runId: input.runId, kind: "reaction" },
+      }),
+    ).toMatchObject({
+      status: "sent",
+      targetId: input.targetId,
+      telegramIds: [],
+    });
+
+    script(() => ({ reaction: "🇺🇿" }));
+    await bot.handle(received({ text: "React with the Uzbekistan flag." }));
+    await drain();
+    await flush();
+    expect(reacted).toHaveBeenCalledTimes(1);
+    expect(sent).toHaveLength(beforeReaction + 1);
+    expect(sent.at(-1)).toMatchObject({ text: expect.stringContaining("🇺🇿") });
+
+    // A queued reaction must never move to a different Telegram message.
+    script(() => ({ reaction: "❤️" }));
+    await bot.handle(received({ text: "React with a heart." }));
+    await drain();
+    const queuedReaction = await db.telegramAgentDelivery.findFirstOrThrow({
+      where: { kind: "reaction", status: "queued", channelId: input.channelId },
+    });
+    beforeSend = async () => {
+      await db.telegramAgentDelivery.updateMany({
+        where: { kind: "input", runId: queuedReaction.runId },
+        data: { telegramIds: [BigInt(target)] },
+      });
+      return true;
+    };
+    await flush();
+    beforeSend = undefined;
+    expect(reacted).toHaveBeenCalledTimes(1);
+    expect(sent).toHaveLength(beforeReaction + 1);
+    expect(
+      await db.telegramAgentDelivery.findUniqueOrThrow({
+        where: { id: queuedReaction.id },
+      }),
+    ).toMatchObject({ status: "failed", telegramIds: [] });
 
     // The agent may choose Telegram only at verification time, after the
     // document was already saved to the private inbox.

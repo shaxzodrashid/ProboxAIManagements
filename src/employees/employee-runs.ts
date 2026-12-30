@@ -586,7 +586,11 @@ export async function queueBrief(
   // Existing artifacts must stay attached for reconciliation, never reissued.
   const replan =
     prior &&
-    !impactKeys &&
+    (!impactKeys ||
+      (impactKeys.length === 1 &&
+        prior.work.some(
+          (w) => w.kind === "plugin" && w.key === impactKeys[0],
+        ))) &&
     !prior.work.some(
       (w) => w.artifactId || (w.kind === "session" && w.decision),
     );
@@ -864,7 +868,11 @@ export async function queueBrief(
           });
         }
       } else {
+        // A plugin's exact arguments came from discovery in the previous
+        // brief. Never dispatch them as a revised instruction. A fresh plan
+        // can discover again when no effect has been applied.
         const applied = !!s.artifactId;
+        const stalePlugin = s.kind === "plugin" && !applied;
         const refs = sourceRefs(s.sourceRefs);
         if (change) mergeEvidence(refs, quotedRefs);
         await tx.employeeWork.create({
@@ -890,12 +898,16 @@ export async function queueBrief(
                   contextMessageIds: s.contextMessageIds,
                 }
               : {}),
-            state: applied ? "blocked" : "queued",
+            state: applied || stalePlugin ? "blocked" : "queued",
             ...(s.kind === "wait" ? { dueAt: s.dueAt } : {}),
             sourceRefs: applied
               ? (s.sourceRefs ?? Prisma.DbNull)
               : refsJson(change ? refs : quotedRefs),
-            result: applied ? "PRIOR_EFFECT_REQUIRES_RECONCILIATION" : null,
+            result: applied
+              ? "PRIOR_EFFECT_REQUIRES_RECONCILIATION"
+              : stalePlugin
+                ? "PLUGIN_CHANGED"
+                : null,
             artifactId: applied ? s.artifactId : null,
           },
         });

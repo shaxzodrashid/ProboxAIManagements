@@ -536,6 +536,7 @@ model User {
   workspaceId               String
   workspace                 Workspace                         @relation(fields: [workspaceId], references: [id])
   phoneNumber               String                            @unique
+  locale                    String?
   fullName                  String
   firstName                 String?                           @db.VarChar(120)
   lastName                  String?                           @db.VarChar(120)
@@ -2187,6 +2188,9 @@ model EmployeePortrait {
 
 model EmployeeMemory {
   expiresAt       DateTime?       @db.Timestamptz(3)
+  agentAuthored   Boolean         @default(false)
+  // Only receipts, never a second copy of the underlying evidence.
+  sourceRefs      Json?
   id              String          @id
   employeeId      String
   category        String

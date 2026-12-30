@@ -16,6 +16,8 @@ import {
   type ScheduleRule,
 } from "./employee-calendar";
 import { taskCheckTarget, type TaskFilter } from "./employee-task-check";
+import type { AgentTarget } from "../plugins/agent-plugins";
+import { pluginTarget } from "./employee-plugins";
 
 export const capabilities = [
   "search",
@@ -25,6 +27,7 @@ export const capabilities = [
   "session",
   "design_review",
   "browser",
+  "plugin",
 ] as const;
 export type Capability = (typeof capabilities)[number];
 export const intakeTitle = "Respond to the request";
@@ -82,6 +85,7 @@ export interface PlanStep {
     | SessionTarget
     | DesignTarget
     | BrowserTarget
+    | AgentTarget
     | QuestionTarget
     | DocumentTarget
     | { filter: TaskFilter }
@@ -133,6 +137,7 @@ export function validatePlan(value: unknown): Plan {
         "session",
         "design_review",
         "browser",
+        "plugin",
         "document",
         "read_file",
         "schedule",
@@ -179,6 +184,7 @@ export function validatePlan(value: unknown): Plan {
         : {}),
       ...(s.kind === "design_review" ? { target: designTarget(s.target) } : {}),
       ...(s.kind === "browser" ? { target: browserTarget(s.target) } : {}),
+      ...(s.kind === "plugin" ? { target: pluginTarget(s.target) } : {}),
       ...(s.kind === "document" ? { target: documentTarget(s.target) } : {}),
       ...(s.kind === "read_file" ? { target: readTarget(s.target) } : {}),
       ...(s.kind === "schedule" ? { target: scheduleRule(s.target) } : {}),

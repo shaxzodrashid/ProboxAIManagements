@@ -9,10 +9,16 @@ import type { TelegramAgentDelivery } from "@prisma/client";
 import { EmployeesService } from "../employees/employees.service";
 import { unavailable } from "../employees/employee-access";
 import { digest, type AttachmentMeta } from "../employees/employee-attachments";
+import { fingerprint } from "../employees/employee-contract";
 import { LibraryAssets } from "../library/library-assets.service";
 import { PrismaService } from "../prisma/prisma.service";
 import { renderAgentReview } from "./telegram-agent-review";
-import { agentParts, agentScope, reviewOf } from "./telegram-agent-scope";
+import {
+  agentParts,
+  agentReaction,
+  agentScope,
+  reviewOf,
+} from "./telegram-agent-scope";
 import { TelegramService } from "./telegram.service";
 
 const MAX_UPLOAD = 49_000_000;
@@ -67,6 +73,22 @@ export class TelegramAgentRelay
     });
   }
 
+  private async inputMessageId(d: TelegramAgentDelivery) {
+    const input = await this.db.telegramAgentDelivery.findFirst({
+      where: {
+        channelId: d.channelId,
+        runId: d.runId,
+        revision: d.revision,
+        kind: "input",
+        status: "sent",
+        ...(d.kind === "reaction" ? { targetId: d.targetId } : {}),
+      },
+      select: { telegramIds: true },
+    });
+    const id = Number(input?.telegramIds[0]);
+    return Number.isSafeInteger(id) && id > 0 ? id : undefined;
+  }
+
   private async project(d: TelegramAgentDelivery) {
     const scope = await agentScope(this.db, d.channelId);
     const { actor, projectId, employeeId, label } = scope;
@@ -96,8 +118,20 @@ export class TelegramAgentRelay
       if (!message || message.kind === "source_unavailable")
         throw unavailable();
       if (d.kind === "reaction") {
-        if (!message.reaction || message.id !== run.messageId)
+        if (
+          !message.reaction ||
+          message.role !== "owner" ||
+          message.id !== run.messageId
+        )
           throw unavailable();
+        const emoji = agentReaction(message.reaction);
+        // A legacy text delivery with a recorded part must never send again.
+        if (emoji && !d.telegramIds.length)
+          return {
+            scope,
+            reaction: emoji,
+            version: fingerprint(["reaction", emoji]),
+          };
         text = message.reaction;
       } else {
         if (message.role !== "employee" || message.replyToId !== run.messageId)
@@ -136,16 +170,17 @@ export class TelegramAgentRelay
     const where = { id: d.id, attempts: d.attempts, status: "sending" };
     let sending = false;
     try {
-      const { scope, chunks, keyboard, files, version } = await this.project(d);
+      const delivery = await this.project(d);
+      const { scope, version } = delivery;
       const { actor, projectId, chatId } = scope;
       if (d.contentHash && d.contentHash !== version) throw unavailable();
-      const original = await this.db.telegramAgentDelivery.findFirst({
-        where: { channelId: d.channelId, runId: d.runId, kind: "input" },
-        select: { telegramIds: true },
-      });
-      let header = d.telegramIds[0];
+      // The target is the owner's input, even when it quotes an older message.
+      const replyTo = await this.inputMessageId(d);
+      if (d.kind === "reaction" && !replyTo) throw unavailable();
       const stillCurrent = async () => {
         if ((await this.project(d)).version !== version) return false;
+        if (d.kind === "reaction" && (await this.inputMessageId(d)) !== replyTo)
+          return false;
         if (
           !(await this.db.telegramAgentDelivery.count({
             where: {
@@ -177,6 +212,24 @@ export class TelegramAgentRelay
         sending = true;
         return true;
       };
+      if (delivery.reaction) {
+        const applied = await this.telegram.setAgentReaction(
+          chatId,
+          replyTo!,
+          delivery.reaction,
+          stillCurrent,
+        );
+        if (!applied) throw unavailable();
+        // Telegram returns true without creating a message. Only the input
+        // receipt owns the original ID for routing subsequent replies.
+        await this.db.telegramAgentDelivery.updateMany({
+          where,
+          data: { status: "sent", contentHash: version },
+        });
+        return true;
+      }
+      const { chunks, keyboard, files } = delivery;
+      let header = d.telegramIds[0];
       for (
         let index = d.telegramIds.length;
         index < chunks.length + files.length;
@@ -193,7 +246,7 @@ export class TelegramAgentRelay
           chatId,
           part,
           stillCurrent,
-          Number(header ?? original?.telegramIds[0] ?? 0) || undefined,
+          header ? Number(header) : replyTo,
         );
         if (!id) throw unavailable();
         header ??= BigInt(id);

@@ -151,7 +151,7 @@ export class EmployeeSettingsDto {
   @ApiPropertyOptional({
     type: Boolean,
     description:
-      "Allow delegated Tasks and verified Session outputs without per-action review. Ordinary delegated Sessions start automatically.",
+      "Allow delegated Tasks, verified Session outputs and explicitly project-approved plugin tools without per-action review. Plugin prompt rules still require owner approval. Ordinary delegated Sessions start automatically.",
   })
   autonomous?: boolean;
   @ValidateIf((_o, v) => v !== undefined)
@@ -244,8 +244,12 @@ export class EmployeeMessageDto {
   impactKeys?: string[];
 }
 export const memoryCategories = [
+  "finding",
+  "lesson",
   "preference",
   "decision",
+  "pending",
+  "rule",
   "fact",
   "procedure",
 ] as const;
@@ -271,6 +275,10 @@ export class EmployeeRunIndexDto {
 }
 
 export class EmployeeMemoriesQueryDto {
+  @IsOptional()
+  @IsIn(memoryCategories)
+  @ApiPropertyOptional({ enum: [...memoryCategories] })
+  category?: (typeof memoryCategories)[number];
   @IsOptional()
   @IsString()
   @Length(0, 180)

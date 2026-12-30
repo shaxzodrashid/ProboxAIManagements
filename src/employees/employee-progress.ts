@@ -16,7 +16,11 @@ import {
   reserveAlternative,
   type DecisionJob,
 } from "./employee-decision-runtime";
-import { memoryVersion, recallMemories } from "./employee-memory";
+import {
+  memoryVersion,
+  recallMemories,
+  savePersonalNotes,
+} from "./employee-memory";
 import type { EmployeeModel } from "./employee-model";
 import { EmployeeModelCatalog } from "./employee-model-catalog";
 import { workPreferences } from "./employee-priorities";
@@ -110,7 +114,7 @@ async function snapshot(tx: Tx, claim: Claim) {
   )
     return;
   const refs: SourceRef[] = [];
-  const memories = await recallMemories(tx, e, run.message.text);
+  const memories = await recallMemories(tx, e, run.message.text, [], grants);
   mergeEvidence(
     refs,
     memories.map((m) => ({
@@ -171,6 +175,11 @@ async function snapshot(tx: Tx, claim: Claim) {
   }
   const context = {
     step: "progress",
+    allowNotes:
+      ["owner", "schedule"].includes(run.message.role) &&
+      !run.work.some(
+        (w) => (w.target as { readOnly?: boolean } | null)?.readOnly,
+      ),
     delivery: await agentDeliveryOptions(tx, e, run),
     employeeName: e.name,
     mandate: e.mandate,
@@ -205,6 +214,7 @@ async function snapshot(tx: Tx, claim: Claim) {
   return {
     run,
     e,
+    grants,
     catalog,
     planner,
     context,
@@ -372,6 +382,17 @@ export async function checkLongRunningWork(
         return false;
       const { run, e, refs, digest } = current;
       const { minutes, update } = output.value;
+      if (current.context.allowNotes && output.value.notes?.length) {
+        await savePersonalNotes(
+          tx,
+          e,
+          current.grants,
+          run.message,
+          refs,
+          output.value.notes,
+          false,
+        );
+      }
       await tx.$executeRaw`UPDATE "EmployeeRun" SET "progressDueAt"=statement_timestamp() + ${minutes} * interval '1 minute' WHERE id=${claim.id}`;
       if (
         !update ||

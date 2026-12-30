@@ -11,6 +11,10 @@ import { mkdtemp, mkdir, writeFile, rm, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PrismaService } from "../src/prisma/prisma.service";
+import { EmployeeWorker } from "../src/employees/employee-worker";
+import { EmployeeModel } from "../src/employees/employee-model";
+import { SessionsService } from "../src/sessions/sessions.service";
+import { ModelCatalogService } from "../src/sessions/model-catalog.service";
 import { JwtAuthGuard, PermissionsGuard } from "../src/auth/auth.guards";
 import {
   ProjectPluginsController,
@@ -27,7 +31,7 @@ const binary = process.env.PROBOXAI_PLUGIN_TEST_BIN;
 const database = process.env.PROBOXAI_PLUGIN_TEST_DATABASE;
 const integration = binary && database ? it : it.skip;
 integration(
-  "exercises project installation, user-bound tools, OAuth callbacks and removal through authenticated HTTP and real Codex",
+  "shares user-bound tools between AI Sessions and scheduled agents through authenticated HTTP and real Codex",
   async () => {
     if (
       !database ||
@@ -52,6 +56,12 @@ integration(
     let challenge = "",
       redirect = "",
       exchanges = 0;
+    const modelInputs: unknown[] = [];
+    const toolCalls: string[] = [];
+    const docsEndpoint = {
+      selector: "fixture@fixture-market",
+      dependency: "private_docs",
+    };
     const issuer = createServer(async (req, res) => {
       const route = (req.url ?? "").split("?")[0];
       let body = "";
@@ -67,6 +77,40 @@ integration(
         });
         res.end(JSON.stringify(json));
       };
+      if (route === "/model") {
+        const input = JSON.parse(JSON.parse(body).messages[1].content);
+        modelInputs.push(input);
+        const value = input.dependencies.length
+          ? { answer: input.dependencies[0].result, verifiedKeys: ["lookup"] }
+          : input.observations.length
+            ? {
+                steps: [
+                  {
+                    key: "lookup",
+                    kind: "plugin",
+                    title: "Read identity",
+                    instruction: "Find my identity",
+                    dependencies: [],
+                    target: {
+                      ...docsEndpoint,
+                      tool: input.observations[0].result.tools?.[0]?.tool,
+                      arguments: {},
+                    },
+                  },
+                ],
+                acceptance: "Report the connected identity",
+              }
+            : { tool: "plugin.tools", ...docsEndpoint };
+        return reply(200, {
+          choices: [
+            {
+              finish_reason: "stop",
+              message: { content: JSON.stringify(value) },
+            },
+          ],
+          usage: { prompt_tokens: 14, completion_tokens: 12 },
+        });
+      }
       if (route === "/register")
         return reply(201, {
           ...JSON.parse(body),
@@ -168,8 +212,10 @@ integration(
             },
           ],
         };
-      if (msg.method === "tools/call")
+      if (msg.method === "tools/call") {
+        toolCalls.push(msg.params.name);
         result = { content: [{ type: "text", text: identity }] };
+      }
       reply(200, { jsonrpc: "2.0", id: msg.id, result });
     });
     await new Promise<void>((ok) => issuer.listen(0, "127.0.0.1", ok));
@@ -258,6 +304,10 @@ integration(
       previousCallback = process.env.PROBOXAI_PLUGIN_CALLBACK_URL;
     const browserOrigin = "https://plugin-ui.example";
     const browserConfig = {
+      PROBOXAI_EMPLOYEE_MODEL_URL: origin + "/model",
+      PROBOXAI_EMPLOYEE_MODEL_KEY: "synthetic-only",
+      PROBOXAI_EMPLOYEE_PLANNER_MODEL: "fixture",
+      PROBOXAI_EMPLOYEE_LANE: "both",
       BROWSER_SESSIONS_ENABLED: "true",
       BROWSER_SESSION_KEY: randomBytes(32).toString("base64url"),
       BROWSER_SESSION_ORIGINS: browserOrigin,
@@ -316,6 +366,10 @@ integration(
         ProjectPlugins,
         PluginPackages,
         PluginConnections,
+        EmployeeWorker,
+        EmployeeModel,
+        ModelCatalogService,
+        { provide: SessionsService, useValue: {} },
         JwtAuthGuard,
         PermissionsGuard,
         { provide: JwtService, useValue: jwt },
@@ -399,7 +453,11 @@ integration(
           name: "Plugin test",
         },
       });
-      for (const key of ["projects.read", "projects.update"]) {
+      for (const key of [
+        "projects.read",
+        "projects.update",
+        "employees.manage-own",
+      ]) {
         await db.permission.upsert({
           where: { key },
           create: { key, name: key, description: key, category: "projects" },
@@ -697,11 +755,107 @@ integration(
         (await caps(bob)).find((s: any) => s.name === "private_docs").tools
           .second_tool,
       ).toBeUndefined();
+      // Same actor, project, private profile and exact tool as the Session.
+      // Only the model endpoint and external provider are synthetic.
+      const agent = await db.projectEmployee.create({
+        data: {
+          ownerId: bob,
+          workspaceId: workspace.id,
+          projectId: project.id,
+          name: "Fixture",
+          mandate: "Read the connected identity",
+          capabilities: ["plugin"],
+          autonomous: true,
+        },
+      });
+      const scheduled = await db.employeeSchedule.create({
+        data: {
+          employeeId: agent.id,
+          brief: "Check the connected identity",
+          timezone: "UTC",
+          nextAt: new Date(Date.now() - 1000),
+          inputHash: "plugin-test",
+        },
+      });
+      const agentWorker = app.get(EmployeeWorker);
+      await agentWorker.tick();
+      for (let i = 0; i < 5; i++) if (!(await agentWorker.one())) break;
+      const occurrence = await db.employeeSchedule.findUniqueOrThrow({
+        where: { id: scheduled.id },
+      });
+      const run = await db.employeeRun.findUniqueOrThrow({
+        where: { id: occurrence.lastRunId! },
+        include: { work: true },
+      });
+      expect(run.status).toBe("completed");
+      expect(run.work).toContainEqual(
+        expect.objectContaining({
+          kind: "plugin",
+          state: "done",
+          decision: "delegated",
+          result: "bob",
+        }),
+      );
+      expect(toolCalls).toEqual(["read_bob", "read_bob"]);
+      expect(modelInputs).toHaveLength(3);
+      expect(modelInputs[0]).toMatchObject({
+        origin: "schedule",
+        projectPlugins: expect.arrayContaining([
+          { ...docsEndpoint, connection: "saved" },
+        ]),
+      });
+      expect(JSON.stringify(modelInputs)).not.toMatch(
+        /bob-fixture|alice-fixture|VENDOR_FIXTURE_TOKEN|second_tool|read_alice/,
+      );
+      // Reuse the same per-member grants through the direct agent RPC path.
+      const signal = new AbortController().signal;
+      const docs = { selector: row.selector, dependency: "private_docs" };
+      const aliceActor = { ...actor, userId: alice };
+      const bobTools = await service.agentTools(actor, docs, signal);
+      expect(bobTools.map((t) => [t.tool, t.mode])).toEqual([
+        ["read_bob", "approve"],
+      ]);
+      const authorize = jest.fn(async () => {});
+      const readBob = { ...docs, ...bobTools[0]!, arguments: {} };
+      expect(await service.agentCall(actor, readBob, authorize, signal)).toBe(
+        "bob",
+      );
+      await expect(
+        service.agentCall(aliceActor, readBob, authorize, signal),
+      ).rejects.toThrow();
+      await expect(
+        service.agentCall(
+          actor,
+          { ...readBob, tool: "second_tool" },
+          authorize,
+          signal,
+        ),
+      ).rejects.toThrow();
+      expect(authorize).toHaveBeenCalledTimes(1);
+      const oauth = { ...docs, dependency: "oauth_docs" };
+      const oauthTools = await service.agentTools(aliceActor, oauth, signal);
+      const readOAuth = oauthTools.find((t) => t.tool === "read_oauth")!;
+      expect(readOAuth.mode).toBe("prompt");
+      expect(
+        await service.agentCall(
+          aliceActor,
+          { ...oauth, ...readOAuth, arguments: {} },
+          authorize,
+          signal,
+        ),
+      ).toBe("oauth");
+      expect(exchanges).toBe(1);
       await req("delete", dep + "private_docs", alice).expect(200);
+      await expect(
+        service.agentTools(aliceActor, docs, signal),
+      ).rejects.toThrow();
       expect(
         (await req("get", "", bob).expect(200)).body[0].configuredConnections,
       ).toContain("private_docs");
       await req("delete", "/" + row.id, alice).expect(204);
+      await expect(
+        service.agentCall(actor, readBob, authorize, signal),
+      ).rejects.toThrow();
       await req("delete", "/" + row.id, alice).expect(204);
       expect((await req("get", "", bob).expect(200)).body).toEqual([]);
       const fixed = (
@@ -732,6 +886,20 @@ integration(
       expect(
         (await fixedCaps(bob)).every((s: any) => !s.tools.read_fixed_alice),
       ).toBe(true);
+      const bearer = { selector: fixed.selector, dependency: "bearer" };
+      const fixedTools = await service.agentTools(aliceActor, bearer, signal);
+      expect(
+        await service.agentCall(
+          aliceActor,
+          {
+            ...bearer,
+            ...fixedTools.find((t) => t.tool === "read_fixed_alice")!,
+            arguments: {},
+          },
+          authorize,
+          signal,
+        ),
+      ).toBe("fixed_alice");
       await req("delete", "/" + fixed.id, alice).expect(204);
     } finally {
       await app.close();

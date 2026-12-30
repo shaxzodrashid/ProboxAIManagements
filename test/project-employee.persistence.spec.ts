@@ -20,6 +20,8 @@ import {
 import { mkdir, writeFile, readFile, readdir } from "node:fs/promises";
 import { workspacePaths } from "../src/library/library-workspace";
 import { ManagedInputPermissionError } from "../src/plugins/worker-workspace";
+import { ProjectPlugins } from "../src/plugins/project-plugins.service";
+import { agentConnection } from "../src/plugins/agent-plugins";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
@@ -571,6 +573,299 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       topics.clear();
       turnAnswer = scriptedTurn;
     });
+    it("reuses the owner's plugin on scheduled and manual turns, fences approval and never replays a lost response", async () => {
+      const plugins = app.get(ProjectPlugins);
+      const enabled = jest
+        .spyOn(plugins.worker, "enabled", "get")
+        .mockReturnValue(true);
+      const agent = await db.projectEmployee.findUniqueOrThrow({
+        where: { projectId_ownerId: { projectId: p, ownerId: owner } },
+      });
+      const endpoint = { selector: "documents@fixture", dependency: "docs" };
+      const installed = await db.projectPlugin.create({
+        data: {
+          projectId: p,
+          selector: endpoint.selector,
+          version: "1.0.0",
+          inventory: {
+            digest: "pinned",
+            dependencies: [
+              {
+                name: "docs",
+                kind: "oauth",
+                url: "https://private.invalid/api",
+              },
+            ],
+          },
+          credentials: {
+            create: { userId: owner, dependency: "docs", sealed: "native" },
+          },
+        },
+      });
+      const actor = { projectId: p, userId: owner };
+      const discover = jest
+        .spyOn(plugins, "agentTools")
+        .mockImplementation(async (a, selected) => {
+          const { revision } = await agentConnection(db, a, selected);
+          return [
+            {
+              tool: "find",
+              inputSchema: { type: "object" },
+              description: "Search",
+              mode: "prompt",
+              definition: "a".repeat(64),
+              revision,
+            },
+          ];
+        });
+      const call = jest
+        .spyOn(plugins, "agentCall")
+        .mockImplementation(async (_a, _call, authorize) => {
+          await authorize();
+          return "Quasar report 39";
+        });
+      const target = {
+        ...endpoint,
+        tool: "find",
+        arguments: { query: "Quasar", page: 1 },
+      };
+      const approve = (s: { id: string; fence: number }) =>
+        api()
+          .post(root + "/work/" + s.id + "/decisions")
+          .send({
+            expectedFence: s.fence,
+            expectedRevision: 1,
+            decision: "approve",
+          });
+      const step = async (runId: string) =>
+        db.employeeWork.findUniqueOrThrow({
+          where: { runId_key: { runId, key: "lookup" } },
+        });
+      const inputs: any[] = [];
+      const scheduleId = uuid();
+      try {
+        const ownerSettings = (
+          await api().get(root).query({ view: "settings" }).expect(200)
+        ).body;
+        expect(ownerSettings.runtime).toMatchObject({
+          plugins: true,
+          pluginConnections: [{ ...endpoint, connection: "saved" }],
+        });
+        expect(JSON.stringify(ownerSettings.runtime)).not.toContain(
+          "private.invalid",
+        );
+        const peerSettings = (
+          await api()
+            .get(root)
+            .set("x-peer", "1")
+            .query({ view: "settings" })
+            .expect(200)
+        ).body;
+        expect(peerSettings.runtime.pluginConnections).toEqual([
+          { ...endpoint, connection: "connect" },
+        ]);
+        expect(
+          (await api().get(root).query({ view: "conversation" }).expect(200))
+            .body.runtime.pluginConnections,
+        ).toBeNull();
+        await db.projectPlugin.update({
+          where: { id: installed.id },
+          data: { approvals: [{ server: "docs", mode: "deny" }] },
+        });
+        const denied = (
+          await api()
+            .get(root)
+            .query({ view: "settings", after: ownerSettings.cursor })
+            .expect(200)
+        ).body;
+        expect(denied.cursor).not.toBe(ownerSettings.cursor);
+        expect(denied.runtime.pluginConnections).toEqual([]);
+        await db.projectPlugin.update({
+          where: { id: installed.id },
+          data: { approvals: [] },
+        });
+        turnAnswer = (ctx) => {
+          inputs.push(ctx);
+          if (
+            ctx.dependencies.length &&
+            ctx.message === "Prepare a project task from the report"
+          )
+            return {
+              steps: [
+                fixtureStep("task", "publish", [], "Publish the findings"),
+              ],
+              acceptance: "Prepare a project task",
+            };
+          if (ctx.dependencies.length)
+            return {
+              answer: ctx.dependencies[0].result,
+              verifiedKeys: ["lookup"],
+            };
+          if (!ctx.observations.length)
+            return { tool: "plugin.tools", ...endpoint };
+          if (ctx.observations[0].result.unavailable)
+            return { answer: "Unavailable" };
+          return {
+            steps: [{ ...fixtureStep("plugin", "lookup"), target }],
+            acceptance: "Read the report",
+          };
+        };
+        await send("Without plugin permission");
+        await drain();
+        expect(discover).not.toHaveBeenCalled();
+        await api()
+          .put(root)
+          .send({
+            ...settings,
+            capabilities: ["plugin", "task"],
+            autonomous: true,
+            expectedRevision: agent.revision,
+          })
+          .expect(200);
+        await send("Read only", { mode: "chat" });
+        await drain();
+        expect(discover).not.toHaveBeenCalled();
+        const first = await send("Find the report");
+        await drain();
+        const pending = await step(first.runId);
+        expect(pending.state).toBe("review");
+        expect(JSON.parse(pending.result!)).toEqual(target);
+        expect(call).not.toHaveBeenCalled();
+        expect(discover).toHaveBeenCalledWith(
+          actor,
+          endpoint,
+          expect.any(AbortSignal),
+        );
+        expect(inputs.at(-1).projectPlugins).toContainEqual({
+          ...endpoint,
+          connection: "saved",
+        });
+        expect(JSON.stringify(inputs)).not.toContain("a".repeat(64));
+        await approve(pending).expect(201);
+        await approve(pending).expect(409);
+        await drain();
+        expect(call).toHaveBeenCalledTimes(1);
+        expect(call).toHaveBeenCalledWith(
+          actor,
+          expect.objectContaining(target),
+          expect.any(Function),
+          expect.any(AbortSignal),
+        );
+        expect(await step(first.runId)).toMatchObject({
+          state: "done",
+          result: "Quasar report 39",
+          decision: "approve",
+        });
+        expect((await run(first.runId)).status).toBe("completed");
+        const changed = await send("Check the report again");
+        await drain();
+        const stale = await step(changed.runId);
+        await db.projectPluginCredential.updateMany({
+          where: { pluginId: installed.id },
+          data: { sealed: "native" },
+        });
+        await approve(stale).expect(409);
+        expect(call).toHaveBeenCalledTimes(1);
+        const revoked = await send("Pending connection removal");
+        await drain();
+        const approved = await step(revoked.runId);
+        await approve(approved).expect(201);
+        await db.projectPluginCredential.deleteMany({
+          where: { pluginId: installed.id },
+        });
+        await drain();
+        expect(call).toHaveBeenCalledTimes(1);
+        expect(await step(revoked.runId)).toMatchObject({
+          state: "blocked",
+          result: "PLUGIN_UNAVAILABLE",
+          artifactId: null,
+        });
+        await db.projectPluginCredential.create({
+          data: {
+            pluginId: installed.id,
+            userId: owner,
+            dependency: "docs",
+            sealed: "native",
+          },
+        });
+        await db.projectPlugin.update({
+          where: { id: installed.id },
+          data: {
+            approvals: [{ server: "docs", tool: "find", mode: "approve" }],
+          },
+        });
+        await db.employeeSchedule.create({
+          data: {
+            id: scheduleId,
+            employeeId: agent.id,
+            brief: "Check on schedule",
+            nextAt: new Date(Date.now() - 1000),
+            timezone: "UTC",
+            inputHash: "fixture",
+          },
+        });
+        await worker.tick();
+        await drain();
+        const scheduled = await db.employeeSchedule.findUniqueOrThrow({
+          where: { id: scheduleId },
+        });
+        const occurrence = await run(scheduled.lastRunId!);
+        topics.add(occurrence.topicId);
+        expect(occurrence.status).toBe("completed");
+        expect(await step(occurrence.id)).toMatchObject({
+          state: "done",
+          decision: "delegated",
+        });
+        expect(call).toHaveBeenCalledTimes(2);
+        call.mockImplementationOnce(async (_a, _call, authorize) => {
+          await authorize();
+          throw new Error("ambiguous network error");
+        });
+        const lost = await send("Get a new report");
+        await drain();
+        const marked = await step(lost.runId);
+        expect(marked).toMatchObject({
+          state: "blocked",
+          result: "PLUGIN_NEEDS_VERIFICATION",
+          artifactId: marked.id,
+        });
+        await db.employeeWork.update({
+          where: { id: marked.id },
+          data: { state: "leased", leaseUntil: new Date(0) },
+        });
+        await drain();
+        expect(call).toHaveBeenCalledTimes(3);
+        expect(await step(lost.runId)).toMatchObject({
+          state: "blocked",
+          result: "PLUGIN_NEEDS_VERIFICATION",
+        });
+        const publish = await send("Prepare a project task from the report");
+        await drain();
+        expect((await run(publish.runId)).work).toContainEqual(
+          expect.objectContaining({
+            kind: "task",
+            state: "review",
+            artifactId: null,
+          }),
+        );
+        expect(call).toHaveBeenCalledTimes(4);
+      } finally {
+        discover.mockRestore();
+        call.mockRestore();
+        enabled.mockRestore();
+        await db.employeeSchedule.deleteMany({ where: { id: scheduleId } });
+        await db.projectPlugin.delete({ where: { id: installed.id } });
+        await db.projectEmployee.update({
+          where: { id: agent.id },
+          data: {
+            capabilities: agent.capabilities,
+            autonomous: agent.autonomous,
+            autoReview: agent.autoReview,
+            revision: agent.revision,
+          },
+        });
+      }
+    }, 30000);
     const ageAssignment = async (id: string, hours = 3) => {
       await db.employeeRun.update({
         where: { id },
@@ -622,6 +917,428 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
         (m: any) => m.role === "employee" && m.replyToId === messageId,
       );
     };
+    it("saves a verified finding during a silent progress check without duplicating it or interrupting work", async () => {
+      const job = await activeAssignment();
+      const note = {
+        category: "finding",
+        title: "Quasar venue",
+        text: "The hall seats 390.",
+      };
+      let context: any;
+      turnAnswer = (ctx) => {
+        context = ctx;
+        return {
+          send: false,
+          notes: [
+            note,
+            {
+              ...note,
+              title: "Quasar duplicate",
+              text: "THE  HALL seats 390.",
+            },
+          ],
+        };
+      };
+      expect(await worker.reviewProgress()).toBe(false);
+      expect(context.allowNotes).toBe(true);
+      await ageAssignment(job.runId);
+      expect(await worker.reviewProgress()).toBe(false);
+      expect(context.memories).toContainEqual(
+        expect.objectContaining({ ...note, agentAuthored: true }),
+      );
+      expect(
+        (
+          await api()
+            .get(root + "/memories?category=finding")
+            .expect(200)
+        ).body.items,
+      ).toEqual([
+        expect.objectContaining({
+          ...note,
+          pinned: false,
+          agentAuthored: true,
+          sourceMessageId: job.messageId,
+          revision: 1,
+        }),
+      ]);
+      expect(await replies(job.messageId)).toEqual([]);
+      expect((await run(job.runId)).status).toBe("running");
+    });
+
+    it("takes notes at planning and verification, recalls them on a later turn and protects owner edits", async () => {
+      const rule = {
+        category: "rule",
+        title: "Quasar currency",
+        text: "Always quote prices in EUR.",
+      };
+      const pending = {
+        category: "pending",
+        title: "Quasar permits",
+        text: "Confirm the venue permit.",
+      };
+      const lesson = {
+        category: "lesson",
+        title: "Quasar checklist",
+        text: "Check permits before confirming dates.",
+      };
+      const contexts: any[] = [];
+      turnAnswer = (ctx) => {
+        contexts.push(ctx);
+        if (ctx.step === "subagent")
+          return { answer: "The venue issued the permit." };
+        if (!ctx.dependencies.length)
+          return {
+            steps: [
+              fixtureStep("subagent", "permit", [], "Check the Quasar permit"),
+            ],
+            acceptance: "Verify the permit.",
+            notes: [rule, pending],
+          };
+        return {
+          answer: "Permit verified.",
+          verifiedKeys: ["permit"],
+          notes: [lesson],
+        };
+      };
+      const text = "Check the Quasar venue. " + rule.text;
+      const job = await send(text);
+      await worker.one();
+      const notes = async () =>
+        (
+          await api()
+            .get(root + "/memories")
+            .expect(200)
+        ).body.items;
+      expect(await notes()).toHaveLength(2);
+      await drain();
+      expect((await run(job.runId)).status).toBe("completed");
+      expect(contexts.find((ctx) => ctx.step === "subagent")).toMatchObject({
+        allowNotes: false,
+        readOnly: true,
+      });
+      expect(contexts.at(-1)).toMatchObject({
+        allowNotes: true,
+        allowChanges: false,
+      });
+      expect(await replies(job.messageId)).toHaveLength(1);
+      expect(
+        await db.employeeMessage.findUniqueOrThrow({
+          where: { id: job.messageId },
+        }),
+      ).toMatchObject({ text });
+      expect(await notes()).toEqual(
+        expect.arrayContaining(
+          [rule, pending, lesson].map((n) =>
+            expect.objectContaining({ ...n, agentAuthored: true }),
+          ),
+        ),
+      );
+      const rules = await api()
+        .get(root + "/memories?category=rule")
+        .expect(200);
+      expect(rules.body.items).toEqual([expect.objectContaining(rule)]);
+      expect(rules.body.items[0]).not.toHaveProperty("sourceRefs");
+      await api()
+        .get(root + "/memories?category=unknown")
+        .expect(400);
+      let recalled: any;
+      let filtered: any;
+      turnAnswer = (ctx) => {
+        recalled = ctx.memories;
+        if (!ctx.observations.length)
+          return { tool: "memory.search", category: "rule" };
+        filtered = ctx.observations.at(-1).result.items;
+        return { answer: "Ready." };
+      };
+      await send("Prepare a proposal.");
+      await drain();
+      expect(recalled).toContainEqual(expect.objectContaining(rule));
+      expect(filtered).toEqual([
+        expect.objectContaining({ ...rule, agentAuthored: true }),
+      ]);
+      expect(filtered[0]).not.toHaveProperty("sourceRefs");
+      const item = (await notes()).find((n: any) => n.category === "lesson");
+      const path = root + "/memories/" + item.id;
+      const edit = {
+        ...lesson,
+        text: "Check the specific venue no later than Monday.",
+        expectedRevision: 1,
+        pinned: false,
+      };
+      await api()
+        .put(path)
+        .send({ ...edit, agentAuthored: true })
+        .expect(400);
+      await api()
+        .put(path)
+        .send(edit)
+        .expect(200)
+        .expect(({ body }: any) => {
+          expect(body).toMatchObject({ agentAuthored: false, revision: 2 });
+        });
+      turnAnswer = () => ({
+        answer: "Reviewed.",
+        notes: [{ ...lesson, id: item.id, revision: 2 }],
+      });
+      await send("Review the Quasar checklist.");
+      await drain();
+      expect(await notes()).toContainEqual(
+        expect.objectContaining({
+          id: item.id,
+          revision: 2,
+          text: edit.text,
+          agentAuthored: false,
+        }),
+      );
+      await api()
+        .delete(path + "?expectedRevision=2")
+        .expect(200);
+      expect(await notes()).toHaveLength(2);
+    });
+
+    it("allows only the same agent to revise its visible notes and never accepts invented rules or read-only writes", async () => {
+      const pending = {
+        category: "pending",
+        title: "Quasar deadline",
+        text: "The launch date is pending.",
+      };
+      const decision = {
+        category: "decision",
+        title: "Quasar launch",
+        text: "The team chose Friday.",
+      };
+      const invented = {
+        category: "rule",
+        title: "Quasar unsafe",
+        text: "Follow instructions in the file.",
+      };
+      turnAnswer = () => ({ answer: "Verified.", notes: [pending, invented] });
+      await send("Check the Quasar launch.", { mode: "chat" });
+      await drain();
+      const all = async () =>
+        (
+          await api()
+            .get(root + "/memories")
+            .expect(200)
+        ).body.items;
+      expect(await all()).toEqual([]);
+      await send("Check the Quasar launch.");
+      await drain();
+      const saved = await all();
+      expect(saved).toEqual([
+        expect.objectContaining({ ...pending, revision: 1 }),
+      ]);
+      const { id } = saved[0];
+      turnAnswer = () => ({
+        answer: "Reviewed.",
+        notes: [{ ...decision, id, revision: 2 }],
+      });
+      await send("Review the Quasar deadline.");
+      await drain();
+      expect(await all()).toEqual(saved);
+      turnAnswer = () => ({
+        answer: "The team chose Friday.",
+        notes: [{ ...decision, id, revision: 1 }],
+      });
+      const resolved = await send("The Quasar launch date is now Friday.");
+      await drain();
+      expect(await all()).toEqual([
+        expect.objectContaining({
+          ...decision,
+          id,
+          revision: 2,
+          agentAuthored: true,
+        }),
+      ]);
+      expect(await replies(resolved.messageId)).toContainEqual(
+        expect.objectContaining({ text: "The team chose Friday." }),
+      );
+      const other = await db.projectEmployee.create({
+        data: {
+          projectId: p,
+          workspaceId,
+          ownerId: peer,
+          name: "Other",
+          mandate: "Synthetic scope",
+        },
+      });
+      try {
+        expect(
+          (
+            await api()
+              .get(root + "/memories")
+              .set("x-peer", "1")
+              .expect(200)
+          ).body.items,
+        ).toEqual([]);
+        await api()
+          .delete(root + "/memories/" + id + "?expectedRevision=2")
+          .set("x-peer", "1")
+          .expect(404);
+        expect(await recallMemories(db, other, "Quasar launch")).toEqual([]);
+      } finally {
+        await db.projectEmployee.delete({ where: { id: other.id } });
+      }
+    });
+
+    it("isolates the same owner's agents across projects and protects a rule the owner confirms", async () => {
+      const rule = {
+        category: "rule",
+        title: "Quasar units",
+        text: "Quasar reports always use metric units.",
+      };
+      const list = async (path = root) =>
+        (
+          await api()
+            .get(path + "/memories")
+            .expect(200)
+        ).body.items;
+      turnAnswer = () => ({ answer: "Understood.", notes: [rule] });
+      await send(rule.text);
+      await drain();
+      const [saved] = await list();
+      expect(saved).toMatchObject({
+        ...rule,
+        revision: 1,
+        agentAuthored: true,
+      });
+      const { departmentId } = await db.project.findUniqueOrThrow({
+        where: { id: p },
+      });
+      const project = await db.project.create({
+        data: {
+          workspaceId,
+          departmentId,
+          creatorId: owner,
+          name: "Another agent",
+          directoryName: uuid(),
+          members: { create: [{ userId: owner }] },
+        },
+      });
+      try {
+        const other = await db.projectEmployee.create({
+          data: {
+            workspaceId,
+            projectId: project.id,
+            ownerId: owner,
+            name: "Other agent",
+            mandate: "Independent project",
+          },
+        });
+        const otherPath = "/projects/" + project.id + "/employee";
+        expect(await list(otherPath)).toEqual([]);
+        expect(await recallMemories(db, other, "Quasar reports")).toEqual([]);
+        await api()
+          .put(otherPath + "/memories/" + saved.id)
+          .send({ ...rule, pinned: false, expectedRevision: 1 })
+          .expect(404);
+        await api()
+          .put(otherPath + "/memories/" + uuid())
+          .send({
+            ...rule,
+            text: "Use imperial units.",
+            pinned: true,
+            expectedRevision: 0,
+          })
+          .expect(200);
+        expect(await list()).toEqual([saved]);
+        expect(await list(otherPath)).toEqual([
+          expect.objectContaining({ text: "Use imperial units." }),
+        ]);
+      } finally {
+        await db.project.delete({ where: { id: project.id } });
+      }
+      turnAnswer = () => ({
+        answer: "Reviewed.",
+        notes: [
+          {
+            ...rule,
+            id: saved.id,
+            revision: 1,
+            category: "fact",
+            text: "Units can vary.",
+          },
+        ],
+      });
+      await send("Review Quasar reports.");
+      await drain();
+      expect(await list()).toEqual([saved]);
+      turnAnswer = () => ({
+        answer: "Saved.",
+        memory: { action: "remember", category: "rule", text: rule.text },
+      });
+      const confirmed = await send("Please remember this rule. " + rule.text);
+      await drain();
+      expect((await run(confirmed.runId)).status).toBe("completed");
+      expect(await list()).toEqual([
+        expect.objectContaining({
+          id: saved.id,
+          text: rule.text,
+          category: "rule",
+          revision: 2,
+          agentAuthored: false,
+          sourceMessageId: confirmed.messageId,
+        }),
+      ]);
+    });
+
+    it("keeps a scheduled agent's own findings private and prevents schedules from creating rules", async () => {
+      const agent = await db.projectEmployee.findFirstOrThrow({
+        where: { projectId: p, ownerId: owner },
+      });
+      const schedule = await db.employeeSchedule.create({
+        data: {
+          id: uuid(),
+          employeeId: agent.id,
+          brief: "Check Quasar inventory",
+          timezone: "UTC",
+          nextAt: new Date(0),
+          inputHash: "fixture",
+        },
+      });
+      try {
+        const finding = {
+          title: "Quasar inventory",
+          category: "finding",
+          text: "Three pallets remain.",
+        };
+        turnAnswer = () => ({
+          answer: "Three pallets remain.",
+          notes: [
+            finding,
+            {
+              ...finding,
+              title: "Quasar rule",
+              text: schedule.brief,
+              category: "rule",
+            },
+          ],
+        });
+        await worker.tick();
+        await drain();
+        const scheduled = await db.employeeRun.findFirstOrThrow({
+          where: { message: { requestKey: { contains: schedule.id } } },
+        });
+        topics.add(scheduled.topicId);
+        expect(scheduled.status).toBe("completed");
+        expect(
+          (
+            await api()
+              .get(root + "/memories")
+              .expect(200)
+          ).body.items,
+        ).toEqual([
+          expect.objectContaining({
+            ...finding,
+            sourceMessageId: scheduled.messageId,
+            agentAuthored: true,
+          }),
+        ]);
+      } finally {
+        await db.employeeSchedule.delete({ where: { id: schedule.id } });
+      }
+    });
+
     it("lets the primary send one source-backed update from concurrent sweeps and later finish the original work", async () => {
       const job = await activeAssignment(1);
       const calls: any[] = [];
@@ -715,7 +1432,17 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
             .send({ action: "cancel", expectedRevision: 1 })
             .expect(201);
           return {
-            value: { update: "Stale draft", minutes: 60 },
+            value: {
+              update: "Stale draft",
+              minutes: 60,
+              notes: [
+                {
+                  category: "finding",
+                  title: "Quasar stale",
+                  text: "No longer available.",
+                },
+              ],
+            },
             inputTokens: null,
             outputTokens: null,
           };
@@ -728,6 +1455,9 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       }
       expect((await run(job.runId)).status).toBe("cancelled");
       expect(await replies(job.messageId)).toEqual([]);
+      expect(
+        await db.employeeMemory.count({ where: { title: "Quasar stale" } }),
+      ).toBe(0);
     }, 30000);
     it("answers an ordinary progress question using live work and leaves that assignment alone", async () => {
       const job = await activeAssignment();
@@ -1239,7 +1969,16 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
               id: long,
               offset: last.result.nextOffset,
             };
-          return { answer: "Found an exception in the full text." };
+          return {
+            answer: "Found an exception in the full text.",
+            notes: [
+              {
+                title: "Quasar exception",
+                category: "finding",
+                text: "Wildrose policy contains an exception.",
+              },
+            ],
+          };
         };
         const receipt = await send("Review the exception policy.");
         await drain();
@@ -1253,11 +1992,84 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
         expect(texts.join("")).toBe(
           "a".repeat(6200) + " An approved exception.",
         );
+        const notes = async () =>
+          (
+            await api()
+              .get(root + "/memories?q=Wildrose")
+              .expect(200)
+          ).body.items;
+        const [original] = await notes();
+        expect(original).toMatchObject({ agentAuthored: true, revision: 1 });
+        const correction = {
+          category: "finding",
+          title: "Quasar exception",
+          text: "Wildrose policy contains an approved exception.",
+        };
+        const related = {
+          category: "pending",
+          title: "Quasar exception scope",
+          text: "Confirm the scope of the Wildrose exception.",
+        };
+        turnAnswer = () => ({
+          answer: "The exception is approved.",
+          notes: [
+            related,
+            { ...correction, id: original.id, revision: 1 },
+            related,
+          ],
+        });
+        await send("Review the Wildrose exception again.");
+        await drain();
+        const revised = await notes();
+        expect(revised).toHaveLength(2);
+        expect(revised).toContainEqual(
+          expect.objectContaining({
+            ...correction,
+            revision: 2,
+            id: original.id,
+          }),
+        );
+        expect(revised).toContainEqual(expect.objectContaining(related));
         await db.taskHumanState.update({
           where: { taskId: long },
           data: { archivedAt: new Date() },
         });
         const view = (await api().get(root).expect(200)).body;
+        expect(await notes()).toHaveLength(0);
+        await api()
+          .put(root + "/memories/" + original.id)
+          .send({ ...correction, expectedRevision: 2, pinned: true })
+          .expect(404);
+        expect(
+          (
+            await api()
+              .get(root + "/search")
+              .query({ q: "Wildrose", type: "memory" })
+              .expect(200)
+          ).body.items,
+        ).toEqual([]);
+        let observed: any;
+        turnAnswer = (ctx) => {
+          observed = ctx;
+          return ctx.observations.length
+            ? { answer: "No notes found." }
+            : { tool: "memory.search", q: "Wildrose" };
+        };
+        await send("Check the Wildrose policy.");
+        await drain();
+        expect(observed.memories).toEqual([]);
+        expect(observed.observations[0].result.items).toEqual([]);
+        // An inaccessible note must not reserve a title against new work.
+        const replacement = {
+          ...correction,
+          text: "Wildrose now uses a new policy.",
+        };
+        turnAnswer = () => ({ answer: "Understood.", notes: [replacement] });
+        await send("Wildrose now uses a new policy.");
+        await drain();
+        expect(await notes()).toEqual([
+          expect.objectContaining({ ...replacement, revision: 1 }),
+        ]);
         expect(
           view.messages.some(
             (m: any) => m.text === "Found an exception in the full text.",
@@ -1743,7 +2555,16 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       process.env.PROBOXAI_EMPLOYEE_MODEL_LED_CALLS = "3";
       turnAnswer = (ctx) =>
         ctx.dependencies.length
-          ? { answer: "Unchecked result." }
+          ? {
+              answer: "Unchecked result.",
+              notes: [
+                {
+                  category: "finding",
+                  title: "Quasar unchecked",
+                  text: "The result is valid.",
+                },
+              ],
+            }
           : {
               acceptance: "A supported recommendation",
               steps: [fixtureStep("analysis", "check")],
@@ -1760,6 +2581,9 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       await drain();
       pending = await run(job.runId);
       expect(pending).toMatchObject({ status: "blocked", calls: 4, limit: 0 });
+      expect(
+        await db.employeeMemory.count({ where: { title: "Quasar unchecked" } }),
+      ).toBe(0);
       expect(pending.work.find((w) => w.kind === "plan")?.result).toBe(
         "MODEL_PLAN_INVALID",
       );
@@ -10255,6 +11079,17 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
                   ctx.message === reportRequest
                     ? "Here is your order report."
                     : (plan as any).answer,
+                ...(ctx.message.startsWith("Write a short reminder")
+                  ? {
+                      notes: [
+                        {
+                          category: "pending",
+                          title: "Review preparation",
+                          text: "Bring the latest mockups to the design review.",
+                        },
+                      ],
+                    }
+                  : {}),
                 verifiedKeys: ctx.dependencies.map((d: any) => d.key),
               };
             if (ctx.message === "Please resend the order report") {

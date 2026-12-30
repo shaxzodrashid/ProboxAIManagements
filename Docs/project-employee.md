@@ -21,7 +21,7 @@ The model never supplies the recipient. Worker transactions queue IDs and versio
 
 ### Upgrade
 
-1. Drain old consumers and stop new intake during cutover. Apply migrations through `20261229000000_telegram_project_agents`, run `pnpm prisma:generate` and build the API and workers from the same revision. Upgrade every consumer before accepting work that contains sub-agent or wait steps. Update the frontend after the API. The bot uses the existing API's `TELEGRAM_BOT_TOKEN` and `TELEGRAM_WEBHOOK_SECRET` with message and callback updates enabled.
+1. Drain old consumers and stop new intake during cutover. Apply migrations through `20261230000000_employee_personal_memory`, run `pnpm prisma:generate` and build the API and workers from the same revision. Update the frontend after the API and before resuming intake so it understands the new memory categories. Existing notes remain owner-controlled. The bot uses the existing API's `TELEGRAM_BOT_TOKEN` and `TELEGRAM_WEBHOOK_SECRET` with message and callback updates enabled.
 2. Existing saved planning models become the primary. Existing execution receipts and historical counts stay intact. Unprocessed single-stage requests use the new protocol. Finish accepted legacy plans and managed media with compatible executors. A rollback requires draining or explicitly reconciling new work first.
 3. The project allowlist and model-led call settings from the pilot no longer control behavior. A gateway must recognize `step: "turn"`, `step: "subagent"` and `step: "progress"`. A queued legacy delivery lookup can still use `step: "resend"`. None of these labels grants authority.
 
@@ -54,7 +54,7 @@ Each verified Image Editor export appears as its own image reply when the server
 
 To attach an additional Project File to its answer, the primary must inspect the exact revision in the same turn. The server verifies the bytes and current access, then commits the message and native attachment links atomically. Download and inbox reads recheck visibility. The existing size and format limits apply. Managed specialists can receive selected owner-linked revisions or inspected revisions with review. Generated private text documents and managed media continue to use their existing writers. General-purpose overwrite and delete rights are unchanged.
 
-Memory changes use the current owner's request. New and corrected text must be an excerpt of that message. Corrections and forgetting require a visible ID and revision. A memory write replaces the duplicate chat text with a short operation label while preserving its idempotency hash. Expiration excludes a note from recall, source resolution and search. The editor and explicit deletion remain available. The agent does not infer standing preferences from casual remarks.
+On writable turns, the primary decides what to keep in [personal memory](#personal-memory). A note can accompany a plan, a reaction, an answer or a progress review, including a silent review. It commits with the verified work and leaves the original conversation intact. Read-only chat, status checks, unavailable quotes and private sub-agents cannot add notes.
 
 ### Checking progress
 
@@ -277,13 +277,17 @@ PROBOXAI_EMPLOYEE_LANE=work pnpm start:employee
 
 The work process owns scheduled intake and stop reconciliation. Both use the existing lease and wakeup mechanism. A question can be answered while all execution slots are occupied. Model providers can still impose their own limits.
 
-## Private project memory
+## Personal memory
 
-Open **Agent options → Project memory → New note** to edit a preference, procedure, fact or decision. The owner can also ask the agent to remember, correct or forget something. Explicit note changes verify the requesting owner, exact text and revision.
+Open **Agent options → Personal memory** to search or filter the current agent’s notes. Each owner has separate memory for each project. The panel shows who saved the note and links to the original message when available. Use **New note** to record a finding, lesson learned, preference, decision, pending matter, rule, fact or procedure. You can edit, pin or delete notes. Saving an edit makes the note yours and protects it from automatic changes.
 
-On each turn, the worker ranks authorized evidence across this owner’s topics for this project. Pinned notes, linked rules and relevant matches can accompany the request automatically. Additional notes and conversations remain searchable. Matching includes English, Russian and Uzbek vocabulary. The original transcript stays in its private store. An older conversation can help with continuity without becoming a standing instruction. Replies based on restricted evidence require renewed access to their sources. Even an empty board report depends on continued project search access.
+When `allowNotes` is true, the primary may include up to three short entries in `notes` alongside a response. Each has a `category`, `title` and `text`. The agent decides whether the information will help with later work. For example, it might save an unresolved question during planning and update it to a decision after verification. A final answer can revise one unpinned, agent-authored note by its visible ID and current revision. The server ignores duplicate, invalid and stale suggestions. Automatic notes cannot pin or delete anything. An automatic **Rules** entry must quote the current owner message exactly. A schedule, worker or retrieved file cannot supply a rule. Rules cannot grant permissions or approve actions.
 
-A note has a title, up to 2,000 characters of text, a revision and an optional owner message. Memory cannot confer authority. Keep credentials out of notes. Changes invalidate derived citations. Forgetting deletes the note and its indexed chunks. It cannot undo committed tasks, erase separate conversations or retract a provider request already sent.
+The owner can still ask the agent to remember, correct or forget something. Explicit changes use `memory` and require the current owner’s request. New or corrected text must be an excerpt of the message. Corrections and forgetting require a visible ID and revision. Explicit changes replace the duplicate request text with a short operation label while preserving the idempotency hash.
+
+On each turn, the worker ranks authorized evidence across this owner’s topics for this project. Pinned notes, rules, preferences and relevant matches can accompany the request automatically. The agent can browse a category with `{"tool":"memory.search","category":"rule"}` and use `q` to narrow the results. Matching includes English, Russian and Uzbek vocabulary. The original transcript stays in its private store. An older conversation can help with continuity without becoming a standing instruction. Replies based on restricted evidence require renewed access to their sources. Even an empty board report depends on continued project search access.
+
+A note has a title, up to 2,000 characters of text, a revision and an optional source message. Keep credentials out of notes. For notes derived from restricted sources, the server stores source IDs and versions and rechecks access before listing, recalling or searching. A stale, unavailable or expired source also hides dependent notes. Revising a note preserves its original source checks. Forgetting deletes the note and its indexed chunks. It cannot undo committed tasks, erase separate conversations or retract a provider request already sent.
 
 ## Rolling out task watches and run history
 
@@ -362,6 +366,18 @@ From the built release with the worker's environment, run `pnpm check:employee` 
 A missing model or executor queues its step for another configuration check without consuming calls. Timeouts, rate limits and failed authentication back off durably. When a model returns unusable content, the worker can request a correction and then block the step or ask for clarification. A malformed provider envelope can still trigger a dependency retry. See [agent failure notifications](./notifications.md#agent-failures) for the alert and recovery rules. A saved model change wakes affected calls. The inbox reports the failure category, attempt count and next retry. Native writing returns text directly. Planning and legacy gateways keep their JSON contracts. Token allowance expands on retries within the selected model's capacity. Native destinations still validate their own content. Provider refusals, changed evidence, revoked authority and ambiguous external effects cannot be treated as successful work.
 
 The primary emits an ordered dependency graph. PostgreSQL owns message deduplication, claim leases, approval versions and effect receipts. A mandate change invalidates pending work. Future scheduled briefs use the new mandate and current permissions. A selective revision preserves unrelated work and invalidates downstream decisions. A Session wakes its parent when its terminal state commits. A valid lease and continued authority replace the previous 15-minute Session timeout.
+
+## Project plugin access
+
+Follow [Share a connection with a project agent](project-plugins.md#share-a-connection-with-a-project-agent) to enable the `plugin` capability in the existing agent settings. This works on owner requests and scheduled assignments. It is independent of the `session` capability. Read-only chat, file redelivery, task watches and private subagents cannot invoke plugin tools.
+
+`GET /employee?view=settings` includes `runtime.plugins` for worker configuration and `runtime.pluginConnections` with the calling member’s selector, dependency and connection state (`saved`, `connect`, `check` or `public`). Other views return a null directory. The existing revision-checked settings request saves only the delegated capability. Each worker needs the API’s plugin image, Docker daemon, persistent member volumes and credential key. No additional database migration, API key or second login is required for this feature.
+
+The primary model discovers permitted tools with `plugin.tools`. The backend starts an ephemeral Codex thread in the owner’s private project profile with only the selected dependency enabled. Discovery and execution use the app-server RPCs without launching a model turn or mounting a project workspace. The primary model receives tool schemas and bounded text results. The private work history retains reviewed arguments and results. Consider the data accessible to the selected model provider before delegating a connector.
+
+Work of kind `plugin` uses the existing decision endpoint and lease. The owner can approve one call or decline it. The AI reviewer cannot approve plugin calls. Project denials always apply, and prompt rules always require the owner. Even in unattended mode, selected private inputs need review. Within an assignment, a step that depends on a plugin result needs review before passing it to a different connector, a shared task or a delegated Session. This dependency check does not track text copied into a later assignment. Use prompt rules for tools that always need review.
+
+Before dispatch the worker checks current access, the selected installation, the owner’s grant, effective policy, the live tool and any approval. It records the dispatch before sending the RPC. An ambiguous response produces `PLUGIN_NEEDS_VERIFICATION` and prevents automatic replay. For `PLUGIN_CHANGED` or `PLUGIN_UNAVAILABLE`, check the connection and tool policy before issuing a new request. A provider-reported error produces `PLUGIN_CALL_FAILED`.
 
 ## Delegated AI Sessions
 

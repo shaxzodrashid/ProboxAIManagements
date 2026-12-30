@@ -19,6 +19,16 @@ Every write retains exact Origin, JSON and CSRF enforcement. Authorization heade
 
 Sources: [controller](../src/browser-sessions/browser-auth.controller.ts), [session service](../src/browser-sessions/browser-session.service.ts), [HTTP tests](../test/browser-projects-auth.http.spec.ts).
 
+## Interface language
+
+Starting with v0.22.0, a signed-in browser session returns `user.locale`.
+The value is `null` until the account chooses a language. To save it, send
+`PUT /api/v1/browser/api/users/me/locale` with the current session cookie,
+origin, CSRF header and a JSON body such as `{"locale":"uz"}`. The API accepts
+`en`, `ru` and `uz`. A successful write returns HTTP 204. The next session
+bootstrap on another device reads the same value. A bearer client can use
+`PUT /api/v1/users/me/locale` with the same body.
+
 ## Project creation
 
 The protected browser proxy now explicitly allows:
