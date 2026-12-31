@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.25.0",
+      "gitRef": "refs/tags/v0.25.0",
+      "channel": "production",
+      "deployment": "deployment-unverified"
+    },
+    {
       "version": "0.24.0",
       "gitRef": "refs/tags/v0.24.0",
       "channel": "production",
@@ -469,6 +475,34 @@
     }
   ],
   "features": [
+    {
+      "id": "project-agent-conversation-receipts",
+      "title": "Owner-scoped send receipts, acknowledgements and versioned private reply edits",
+      "since": "0.25.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "project-agent-issue-reports",
+      "title": "Durable failure explanations and updates after recovery",
+      "since": "0.25.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "project-agent-delivery-requirements",
+      "title": "Receipt checks for declared outcomes and explicit PDF requests",
+      "since": "0.25.0",
+      "state": "foundation",
+      "contract": "Docs/proactive-agent-conversation.md"
+    },
+    {
+      "id": "project-agent-file-review",
+      "title": "Scoped project edits and exact owner approval for protected moves to Trash",
+      "since": "0.25.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
     {
       "id": "project-agent-ordered-corrections",
       "title": "Ordered corrections to queued and running Sessions with per-instruction receipts",

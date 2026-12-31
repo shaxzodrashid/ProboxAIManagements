@@ -4,6 +4,11 @@ import { isAbsolute, posix, resolve } from "node:path";
 import { isWithin } from "../storage/workspace-path-policy.service";
 import { StringDecoder } from "node:string_decoder";
 import { backendReleaseVersion } from "../release-version";
+import { projectChangeTool } from "../employees/employee-project-files";
+import {
+  projectPermissionConfig,
+  projectPermissionId,
+} from "../employees/employee-deletion-guard";
 import { GeminiRuntimeError, isAstraModel } from "./model-input";
 import { AstraRuntimeError } from "./codex-runtime";
 import type { RunnerEvent, RunnerOptions } from "./proboxai-runner.service";
@@ -334,14 +339,23 @@ export class AppServerSession {
       attachments,
       imageEditor,
     } = this.options;
-    const fullAccess = permissionMode === "full-access";
+    const project =
+      this.options.employeeProject || !!this.options.projectChange;
+    if (
+      project &&
+      (sandbox !== "read-only" ||
+        (this.options.projectChange && mode === "plan") ||
+        this.options.managedWorkspaceId)
+    )
+      throw new Error("Invalid project file change scope");
+    const fullAccess = permissionMode === "full-access" && !project;
     // The approval presets can narrow an unrestricted sandbox. They cannot widen it.
     const codexSandbox =
       sandbox === "danger-full-access" && permissionMode && !fullAccess
         ? "workspace-write"
         : sandbox;
     const approvalsReviewer =
-      permissionMode === "approve-for-me" ? "auto_review" : "user";
+      permissionMode === "approve-for-me" && !project ? "auto_review" : "user";
     const approvalPolicy = fullAccess
       ? "never"
       : this.allowSandboxEscalation
@@ -459,6 +473,9 @@ export class AppServerSession {
               }
             : {}),
           ...(resumeOnFork ? {} : { model, modelProvider: providerId }),
+          ...(this.options.projectChange && !threadId
+            ? { dynamicTools: [projectChangeTool] }
+            : {}),
           ...(this.options.contextInstalled
             ? {
                 developerInstructions:
@@ -466,7 +483,9 @@ export class AppServerSession {
               }
             : {}),
           cwd,
-          sandbox: codexSandbox,
+          ...(project
+            ? { permissions: projectPermissionId }
+            : { sandbox: codexSandbox }),
           approvalPolicy,
           // The installed editor's /workspace and the native cwd bind the same
           // project. Shell commands using either spelling need the same policy.
@@ -477,10 +496,12 @@ export class AppServerSession {
               ? [cwd, "/workspace"]
               : [cwd],
           approvalsReviewer,
-          ...((!resumeOnFork && reasoningEffort) ||
+          ...(project ||
+          (!resumeOnFork && reasoningEffort) ||
           approvalsReviewer === "auto_review"
             ? {
                 config: {
+                  ...(project ? projectPermissionConfig : {}),
                   ...(!resumeOnFork && reasoningEffort
                     ? { model_reasoning_effort: reasoningEffort }
                     : {}),
@@ -499,6 +520,17 @@ export class AppServerSession {
             (threadId && id !== threadId)
           )
             throw new Error("Runner returned an unexpected thread identity");
+          if (
+            project &&
+            (record(result.activePermissionProfile).id !==
+              projectPermissionId ||
+              record(result.sandbox).type !== "readOnly" ||
+              record(result.sandbox).networkAccess !== false ||
+              !Array.isArray(result.runtimeWorkspaceRoots) ||
+              result.runtimeWorkspaceRoots.length !== 1 ||
+              result.runtimeWorkspaceRoots[0] !== cwd)
+          )
+            throw new Error("Project permissions could not be verified");
           this.root = id;
         },
       );
@@ -574,9 +606,11 @@ export class AppServerSession {
             effort: reasoningEffort,
             approvalPolicy,
             approvalsReviewer,
-            ...(sandbox === "read-only"
-              ? { sandboxPolicy: { type: "readOnly", networkAccess: false } }
-              : {}),
+            ...(project
+              ? { permissions: projectPermissionId }
+              : sandbox === "read-only"
+                ? { sandboxPolicy: { type: "readOnly", networkAccess: false } }
+                : {}),
             ...(typeof selectedModel === "string"
               ? {
                   collaborationMode: {
@@ -1053,11 +1087,64 @@ export class AppServerSession {
     );
   }
 
+  private readonly fileCalls = new Set<string>();
+  private async changeProjectFile(wireId: string | number, params: Json) {
+    const change = this.options.projectChange;
+    const { threadId, turnId, callId } = params;
+    const active = () =>
+      !this.closing &&
+      !this.requestedStop &&
+      typeof threadId === "string" &&
+      threadId === this.root &&
+      typeof turnId === "string" &&
+      this.active.get(threadId) === turnId;
+    if (
+      !change ||
+      params.tool !== projectChangeTool.name ||
+      params.namespace != null ||
+      typeof callId !== "string" ||
+      !callId ||
+      callId.length > 256 ||
+      this.fileCalls.has(callId) ||
+      this.fileCalls.size >= 1024 ||
+      !active()
+    ) {
+      this.rejectRequest(wireId, "item/tool/call");
+      return;
+    }
+    // Never replay ambiguous writes or expose the host's error details.
+    this.fileCalls.add(callId);
+    let success = false;
+    try {
+      await change(params.arguments, active);
+      success = true;
+    } catch {
+      // The original operation may already have reached the filesystem.
+    }
+    if (this.closing) return;
+    this.write({
+      id: wireId,
+      result: {
+        success,
+        contentItems: [
+          {
+            type: "inputText",
+            text: success
+              ? "Project change confirmed."
+              : "Project change not confirmed. Recheck the file and its permissions. Request owner review before protected deletions. Do not assume success or repeat an uncertain operation.",
+          },
+        ],
+      },
+    });
+  }
+
   private async interactiveRequest(
     wireId: string | number,
     method: string,
     params: Json,
   ) {
+    if (method === "item/tool/call")
+      return this.changeProjectFile(wireId, params);
     const threadId = params.threadId;
     const turnId = params.turnId;
     const kind =

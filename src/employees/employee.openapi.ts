@@ -63,6 +63,12 @@ const messageFields = {
 const message = object(
   {
     ...messageFields,
+    editRevision: {
+      type: "integer",
+      minimum: 1,
+      description:
+        "Revision of a corrected reply or operational update. Absent on the original message.",
+    },
     reaction: {
       type: "string",
       maxLength: 32,

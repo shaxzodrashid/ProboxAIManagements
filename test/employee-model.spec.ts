@@ -727,3 +727,60 @@ it("allows longer drafts while retaining task and model output limits", async ()
     model.generate("analysis", await route("anthropic"), context, signal),
   ).rejects.toMatchObject({ code: "MODEL_OUTPUT_TRUNCATED" });
 });
+
+it.each([
+  ["openai", { status: "completed", output: null }],
+  ["anthropic", { stop_reason: "end_turn", content: [null] }],
+  [
+    "deepmind",
+    { candidates: [{ finishReason: "STOP", content: { parts: null } }] },
+  ],
+] as const)(
+  "classifies malformed %s envelopes as retryable protocol failures",
+  async (provider, payload) => {
+    jest.mocked(fetch).mockResolvedValueOnce(Response.json(payload));
+    await expect(
+      model.respondToTurn(await route(provider), context, signal, []),
+    ).rejects.toMatchObject({
+      code: "MODEL_RESPONSE_INVALID",
+      retryable: true,
+    });
+  },
+);
+
+it.each([
+  ["10000000000000000", 0],
+  ["-7", 0],
+  ["1e3", 0],
+  ["31536000", 31536000000],
+] as const)(
+  "handles retry advice %s without scheduling an invalid timestamp",
+  async (value, expected) => {
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(
+        new Response(null, { status: 429, headers: { "retry-after": value } }),
+      );
+    await expect(
+      model.respondToTurn(await route("openai"), context, signal, []),
+    ).rejects.toMatchObject({
+      code: "MODEL_RATE_LIMITED",
+      retryAfterMs: expected,
+    });
+  },
+);
+
+it("does not send a prepared prompt after its evidence is revoked", async () => {
+  await expect(
+    model.respondToTurn(
+      await route("openai"),
+      context,
+      signal,
+      [],
+      async () => {
+        throw new Error("source changed");
+      },
+    ),
+  ).rejects.toThrow("source changed");
+  expect(fetch).not.toHaveBeenCalled();
+});

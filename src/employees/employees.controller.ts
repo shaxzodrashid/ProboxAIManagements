@@ -200,6 +200,16 @@ export class EmployeesController {
   ) {
     return this.service.message(a, p.toLowerCase(), b, files);
   }
+  @Get("receipts/:requestId")
+  @ApiOkResponse({ schema: acceptanceResponse })
+  @Header("Cache-Control", "private, no-store")
+  receipt(
+    @CurrentUser() a: AuthenticatedUser,
+    @Param("projectId", uuid) p: string,
+    @Param("requestId", uuid) requestId: string,
+  ) {
+    return this.service.receipt(a, p.toLowerCase(), requestId);
+  }
   @Get("attachments/:id")
   @Header("Cache-Control", "private, no-store")
   @Header("X-Content-Type-Options", "nosniff")

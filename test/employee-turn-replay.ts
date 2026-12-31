@@ -163,7 +163,7 @@ export async function replayTurns(
               {
                 ownerId,
                 name: "Mira",
-                mandate: "Check the evidence.",
+                mandate: "Check the evidence. Only send the final answer.",
                 capabilities: ["search", "analysis"],
               },
             ],
@@ -252,7 +252,19 @@ export async function replayTurns(
             contexts.push(context);
             if (scenario === "outage")
               return new Response(null, { status: 503 });
-            const response = script.shift();
+            const next = script.shift();
+            // These frozen cases measure the final answer and exact tool
+            // sequence with initial receipts explicitly suppressed.
+            const response =
+              context.canAcknowledge &&
+              next &&
+              typeof next === "object" &&
+              "tool" in next
+                ? {
+                    ...next,
+                    quiet: { instruction: "Only send the final answer." },
+                  }
+                : next;
             return Response.json({
               choices: [
                 {

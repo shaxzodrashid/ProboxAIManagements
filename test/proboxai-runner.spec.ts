@@ -160,6 +160,32 @@ describe("ProboxAiRunner managed-session environment", () => {
 describe("ProboxAiRunner start", () => {
   const archiveDirectories: string[] = [];
   const previousArchiveDirectory = process.env.PROBOXAI_ARCHIVE_DIR;
+  it("does not start a process when authority changes during asynchronous workspace setup", async () => {
+    const cwd = "/opt/apps/project";
+    let authorized = true;
+    const runner = new ProboxAiRunner({
+      assertAllowedPath: jest.fn(),
+      executionDirectory: async () => {
+        authorized = false;
+        return { valid: true, normalizedPath: cwd };
+      },
+    } as never);
+    const result = await runner.start(
+      {
+        sessionId: "revoked-before-launch",
+        turnId: "turn",
+        cwd,
+        sandbox: "workspace-write",
+        prompt: "No live invocation",
+        providerId: "openai",
+        archiveToDatabase: true,
+        beforeSpawn: async () => authorized,
+      },
+      jest.fn(),
+    );
+    expect(result).toBe(-1);
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
   it("refuses invalid directory at the final spawn boundary without starting a child", async () => {
     spawnMock.mockClear();
     const paths = {

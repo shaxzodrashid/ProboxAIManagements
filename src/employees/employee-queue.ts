@@ -41,22 +41,24 @@ export class EmployeeQueue {
     const n = Number(process.env.PROBOXAI_EMPLOYEE_ROUTE_CONCURRENCY);
     return Number.isSafeInteger(n) && n > 0 ? n : 2;
   })();
-  private claiming = false;
-  private requested = false;
+  private readonly claiming = new Set<Slot>();
+  private readonly requested = new Set<Slot>();
   private scheduled = false;
   private readonly notifications = new EmployeeWakeup(() => this.signal());
   private readonly concurrency = (() => {
     const n = Number(process.env.PROBOXAI_EMPLOYEE_CONCURRENCY);
     return Number.isSafeInteger(n) && n > 0 ? n : 4;
   })();
-  private waking = false;
+  private maintenance?: Promise<boolean>;
   private closing = false;
   private reviewing?: Promise<void>;
+  private explaining?: Promise<void>;
 
   constructor(
     private readonly db: PrismaService,
     private readonly execute: (claim: Claim) => Promise<boolean>,
     private readonly reviewProgress?: () => Promise<boolean>,
+    private readonly explainIssue?: () => Promise<boolean>,
   ) {}
   start() {
     if (
@@ -77,9 +79,26 @@ export class EmployeeQueue {
     this.closing = true;
     clearInterval(this.timer);
     await this.notifications.close();
-    await this.reviewing;
+    await Promise.allSettled([
+      this.reviewing,
+      this.maintenance,
+      this.explaining,
+    ]);
   }
   private sweep() {
+    if (
+      !this.closing &&
+      this.lane !== "work" &&
+      !this.explaining &&
+      this.explainIssue
+    ) {
+      this.explaining = this.explainIssue()
+        .then(() => undefined)
+        .catch(() => logger.warn("Agent issue explanation unavailable"))
+        .finally(() => {
+          this.explaining = undefined;
+        });
+    }
     void this.tick().catch(() =>
       logger.warn("Employee queue temporarily unavailable"),
     );
@@ -96,13 +115,22 @@ export class EmployeeQueue {
   }
   async tick() {
     if (this.closing) return;
-    if (!this.waking && this.lane !== "chat") {
-      this.waking = true;
-      try {
-        await Promise.all([this.wakeSchedules(), this.reconcileStops()]);
-      } finally {
-        this.waking = false;
-      }
+    // Never make route/chat claims wait for schedule or Session maintenance.
+    // A second dispatch picks up newly admitted work in the same tick.
+    let sweep: Promise<boolean> | undefined;
+    if (!this.maintenance && this.lane !== "chat") {
+      sweep = this.maintenance = Promise.allSettled([
+        this.wakeSchedules(),
+        this.reconcileStops(),
+      ])
+        .then((results) => {
+          if (results.some((result) => result.status === "rejected"))
+            logger.warn("Project agent maintenance will retry next sweep");
+          return results[0].status === "fulfilled" && !!results[0].value;
+        })
+        .finally(() => {
+          this.maintenance = undefined;
+        });
     }
     // Progress checks have their own slot. A long Session must never occupy
     // the only worker that can ask whether the owner needs an update.
@@ -121,50 +149,50 @@ export class EmployeeQueue {
           this.reviewing = undefined;
         });
     }
-    await this.dispatch();
+    await Promise.all([
+      this.dispatch(),
+      sweep?.then((due) => (due ? this.dispatch() : undefined)),
+    ]);
   }
   private async dispatch() {
     if (this.closing) return;
-    if (this.claiming) {
-      this.requested = true;
+    // A slow work claim must not retain already leased chat rows in memory
+    // or prevent a second notification from claiming more conversation work.
+    await Promise.all([
+      this.dispatchLane("route", this.routeConcurrency),
+      this.dispatchLane("chat", this.chatConcurrency),
+      this.dispatchLane("work", this.concurrency),
+    ]);
+  }
+  private async dispatchLane(lane: Slot, capacity: number) {
+    if (
+      this.closing ||
+      (this.lane !== "both" && this.lane !== (lane === "route" ? "chat" : lane))
+    )
+      return;
+    if (this.claiming.has(lane)) {
+      this.requested.add(lane);
       return;
     }
-    this.claiming = true;
-    const claims: { claim: Claim; lane: Slot }[] = [];
-    const capacity = {
-      chat: this.chatConcurrency,
-      route: this.routeConcurrency,
-      work: this.concurrency,
-    };
+    const free = capacity - this.slots[lane];
+    if (free <= 0) return;
+    this.claiming.add(lane);
+    let claims: Claim[];
     try {
-      const claimed = await Promise.allSettled(
-        (["route", "chat", "work"] as const).map(async (lane) => {
-          if (
-            this.lane !== "both" &&
-            this.lane !== (lane === "route" ? "chat" : lane)
-          )
-            return;
-          const free = capacity[lane] - this.slots[lane];
-          if (free <= 0) return;
-          const rows = await this.claim(free, lane);
-          this.slots[lane] += rows.length;
-          claims.push(...rows.map((claim) => ({ claim, lane })));
-        }),
-      );
-      const failure = claimed.find((r) => r.status === "rejected");
-      if (failure) {
-        if (!claims.length) throw failure.reason;
-        logger.warn("One employee lane is temporarily unavailable");
-      }
+      claims = await this.claim(free, lane);
+      this.slots[lane] += claims.length;
     } finally {
-      this.claiming = false;
-      if (this.requested) {
-        this.requested = false;
-        this.signal();
-      }
+      this.claiming.delete(lane);
+      if (this.requested.delete(lane) && this.timer && !this.closing)
+        setImmediate(
+          () =>
+            void this.dispatchLane(lane, capacity).catch(() =>
+              logger.warn("One employee lane is temporarily unavailable"),
+            ),
+        );
     }
     await Promise.all(
-      claims.map(async ({ claim, lane }) => {
+      claims.map(async (claim) => {
         try {
           if (!this.closing) await this.execute(claim);
         } finally {
@@ -233,6 +261,7 @@ export class EmployeeQueue {
         logger.warn("Employee schedule will be checked again");
       }
     }
+    return candidates.length;
   }
   private async admitSchedule(candidate: DueSchedule) {
     await this.db.$transaction(async (tx) => {

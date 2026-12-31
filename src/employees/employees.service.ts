@@ -37,6 +37,7 @@ import {
 } from "./employee.dto";
 import {
   admit,
+  previousAcceptance,
   cancelPending,
   notice,
   openWork,
@@ -137,6 +138,7 @@ const messageView = (m: InboxMessage, runId: string | null) => ({
   kind: m.kind,
   authorName: m.authorName,
   text: m.text,
+  ...(m.editRevision ? { editRevision: m.editRevision } : {}),
   ...(m.reaction ? { reaction: m.reaction } : {}),
   replyToId: m.replyToId,
   createdAt: new Date(m.createdAt),
@@ -682,6 +684,40 @@ export class EmployeesService {
               "/download"
             : attachmentPath(p, f.id),
         });
+        const attentionIds = messages
+          .filter((m) => m.kind === "attention")
+          .map((m) => m.id);
+        const explained = new Map(
+          attentionIds.length
+            ? (
+                await tx.employeeIssueReport.findMany({
+                  where: {
+                    messageId: { in: attentionIds },
+                    phase: { in: ["blocked", "delayed"] },
+                    dueAt: null,
+                    work: { run: { topic: { employeeId: e.id } } },
+                  },
+                  select: {
+                    messageId: true,
+                    workId: true,
+                    generation: true,
+                    reportedGeneration: true,
+                    reason: true,
+                    phase: true,
+                    work: { select: { state: true, result: true } },
+                  },
+                })
+              )
+                .filter(
+                  (row) =>
+                    row.generation === row.reportedGeneration &&
+                    row.work.result === row.reason &&
+                    row.work.state ===
+                      (row.phase === "delayed" ? "queued" : "blocked"),
+                )
+                .map((row) => [row.messageId, row.workId] as const)
+            : [],
+        );
         const projectedMessages = messages.map((m) => {
           const message = messageView(
             m,
@@ -702,11 +738,12 @@ export class EmployeesService {
             return {
               ...message,
               workId:
-                answer &&
+                explained.get(m.id) ??
+                (answer &&
                 answer.topicId === m.topicId &&
                 answer.messageId === m.replyToId
                   ? answer.workId
-                  : null,
+                  : null),
               attachments,
               sources: [],
             };
@@ -1096,6 +1133,20 @@ export class EmployeesService {
       return employeeSettings(e);
     });
   }
+  receipt(actor: Scope, p: string, requestId: string) {
+    return this.db.$transaction(
+      async (tx) => {
+        const { employee } = await ownedEmployee(tx, actor, p);
+        const receipt = await previousAcceptance(
+          tx,
+          employee.id + ":" + requestId.toLowerCase(),
+        );
+        if (!receipt) throw unavailable();
+        return receipt;
+      },
+      { isolationLevel: "RepeatableRead" },
+    );
+  }
   async message(
     actor: Scope,
     p: string,
@@ -1311,6 +1362,23 @@ export class EmployeesService {
         s.run.revision !== dto.expectedRevision
       )
         throw new ConflictException("Review is no longer current");
+      const deletions =
+        s.kind === "session" && !s.artifactId && dto.decision === "approve"
+          ? sessionTarget(s.target, true).deletePaths
+          : undefined;
+      // Legacy clients, Telegram buttons and generic approvals do not attest
+      // to the protected paths the owner actually saw.
+      if (deletions || dto.approvedDeletePaths !== undefined) {
+        if (
+          !deletions ||
+          telegram ||
+          dto.imageBatch ||
+          JSON.stringify(dto.approvedDeletePaths) !== JSON.stringify(deletions)
+        )
+          throw new ConflictException(
+            "Review the exact project files before approving deletion",
+          );
+      }
       if (dto.imageBatch !== undefined) {
         if (
           dto.decision !== "approve" ||

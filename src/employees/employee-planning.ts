@@ -7,6 +7,7 @@ import {
   fingerprint,
 } from "./employee-contract";
 import type { Output } from "./employee-routing";
+import type { Outcome } from "./employee-outcomes";
 import { lexicalKey } from "./employee-terms";
 import {
   refsJson,
@@ -128,7 +129,11 @@ export function planningRows(
   plan: Extract<Plan, { steps: PlanStep[] }>,
   refs: SourceRef[],
   earlier: PriorStep[],
-  verification?: { acceptance: string; readOnly: boolean },
+  verification?: {
+    acceptance: string;
+    readOnly: boolean;
+    requiredOutcomes?: Outcome[];
+  },
 ) {
   const required = requiredOutputs(step);
   const gatherOnly = plan.steps.every((s) =>

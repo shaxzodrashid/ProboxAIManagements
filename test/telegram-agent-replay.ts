@@ -150,7 +150,7 @@ export async function replayTelegramAgent(
   const employee = await employees.settings(actor, projectId, {
     expectedRevision: 0,
     name: "Cora",
-    mandate: "Prepare shipment reports.",
+    mandate: "Prepare shipment reports. Only send questions and results.",
     paused: false,
     capabilities: ["search", "analysis", "task"],
     decisionProvider: "off",
@@ -187,6 +187,7 @@ export async function replayTelegramAgent(
           }
         : {
             acceptance: "Confirm the destination.",
+            quiet: "question",
             steps: [
               {
                 kind: "question",
@@ -349,6 +350,7 @@ export async function replayTelegramAgent(
           }
         : {
             acceptance: "Save the report.",
+            quiet: { instruction: "Only send questions and results." },
             steps: [
               {
                 key: "report",
@@ -412,6 +414,7 @@ export async function replayTelegramAgent(
     // proposed shared write in the fixture.
     script(() => ({
       acceptance: "Create a task.",
+      quiet: { instruction: "Only send questions and results." },
       steps: [
         {
           kind: "task",

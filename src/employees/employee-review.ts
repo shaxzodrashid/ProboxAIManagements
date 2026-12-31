@@ -191,7 +191,11 @@ export async function reviewEvidence(
       )
     )
       guard = { outcome: "ask", risk: "medium", reason: "scope" };
-    if (target.plugin === "video" || target.sandbox === "danger-full-access")
+    if (
+      target.deletePaths ||
+      target.plugin === "video" ||
+      target.sandbox === "danger-full-access"
+    )
       guard = { outcome: "ask", risk: "medium", reason: "consequences" };
   } else {
     if (s.kind !== "session" || !s.artifactId) throw new ForbiddenException();

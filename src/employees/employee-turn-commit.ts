@@ -19,6 +19,8 @@ import {
   memoryVersion,
   savePersonalNotes,
 } from "./employee-memory";
+import { editReply } from "./employee-message-edit";
+import { requiredOutcomes, verifyOutcomes } from "./employee-outcomes";
 import { EmployeeModelError } from "./employee-model";
 import { memoryVisibility } from "./employee-sources";
 import { planningRows } from "./employee-planning";
@@ -352,7 +354,7 @@ export async function commitTurn(
   context: TurnContext,
   refs: SourceRef[],
   prepared: Map<string, PreparedFile>,
-  response: Exclude<TurnResponse, { tool: string }>,
+  response: Exclude<TurnResponse, { tool: string } | { acknowledge: string }>,
   trace: string[],
   deliveries: DeliveryChoices = new Map(),
   discoveries: PluginDiscoveries = new Map(),
@@ -362,6 +364,12 @@ export async function commitTurn(
     where: { runId: s.runId, id: { not: s.id }, kind: { not: "progress" } },
   });
   const deps = previous.filter((w) => s.dependencies.includes(w.key));
+  const required = [
+    ...new Set([
+      ...requiredOutcomes(s.target),
+      ...("steps" in response ? (response.outcomes ?? []) : []),
+    ]),
+  ];
   if (
     deps.length !== s.dependencies.length ||
     deps.some((w) => w.state !== "done")
@@ -396,7 +404,12 @@ export async function commitTurn(
       (!("steps" in response) && (s.kind !== "route" || run.lane !== "chat"))
     )
       invalid();
-    await reactToMessage(tx, e, run, response.reaction);
+    await reactToMessage(
+      tx,
+      e,
+      channel ? { ...run, deliveryChannel: channel } : run,
+      response.reaction,
+    );
   }
   if ("steps" in response) {
     const calls = new Set(
@@ -444,6 +457,7 @@ export async function commitTurn(
         } catch {
           invalid();
         }
+        if (t.sandbox === "danger-full-access") invalid();
         if (t.plugin && !e.capabilities.includes("search")) invalid();
         const ids = t.inputRevisionIds;
         const attachments = ids.length
@@ -499,6 +513,7 @@ export async function commitTurn(
     const rows = planningRows(s, e, response, refs, previous, {
       acceptance,
       readOnly: context.readOnly,
+      ...(required.length ? { requiredOutcomes: required } : {}),
     });
     if (!rows) invalid();
     for (const row of rows) {
@@ -517,10 +532,15 @@ export async function commitTurn(
         leaseUntil: null,
         result: null,
         sourceRefs: refsJson(refs),
-        target: { ...target, acceptance },
+        target: {
+          ...target,
+          acceptance,
+          ...(required.length ? { requiredOutcomes: required } : {}),
+        },
       },
     });
   } else if ("reaction" in response) {
+    if (required.length) throw new ConflictException("DELIVERABLE_NOT_PLANNED");
     await tx.employeeWork.update({
       where: { id: s.id },
       data: {
@@ -539,6 +559,14 @@ export async function commitTurn(
       (!context.allowChanges || s.run.message.role !== "owner")
     )
       invalid();
+    if (
+      response.edit &&
+      (!context.allowChanges || !trace.includes("message.read"))
+    )
+      invalid();
+    const editReceipt = response.edit
+      ? await editReply(tx, s, e.id, response.edit, refs)
+      : undefined;
     const attached = await deliveredImages(tx, e, deps);
     verifyDelivery(deps, response, attached);
     const delivered = new Set(attached.values());
@@ -579,6 +607,15 @@ export async function commitTurn(
       await attachTurnFiles(tx, e, grants, receipt.id, files),
     );
     const blocked = !!response.blocked;
+    if (!blocked)
+      await verifyOutcomes(
+        tx,
+        required,
+        deps,
+        receipt.id,
+        run.topicId,
+        run.messageId,
+      );
     await tx.employeeWork.update({
       where: { id: s.id },
       data: {
@@ -601,6 +638,7 @@ export async function commitTurn(
           verifiedKeys: response.verifiedKeys ?? [],
           delivery: receipt.id,
           ...(resent ? { resent } : {}),
+          ...(editReceipt ? { editReceipt } : {}),
           ...(response.memory ? { memoryAction: response.memory.action } : {}),
           ...(response.goal ? { goal: response.goal } : {}),
         },

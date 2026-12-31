@@ -8,6 +8,8 @@ import {
 } from "@prisma/client";
 import { randomUUID } from "node:crypto";
 import { Tx, unavailable, employeeAccess, ownerOf } from "./employee-access";
+import { failureCode } from "./employee-failures";
+import { explicitFileRequest } from "./employee-outcomes";
 import { displayQuestion } from "./employee-questions";
 import {
   fingerprint,
@@ -98,7 +100,7 @@ export async function notice(
       e,
       r,
       receipt.id,
-      key.startsWith("file:")
+      key.startsWith("file:") || key === "ack"
         ? "message"
         : key.startsWith("progress:")
           ? "progress"
@@ -144,9 +146,26 @@ export async function reportFailure(
   tx: Tx,
   e: ProjectEmployee,
   run: EmployeeRun,
-  step: Pick<EmployeeWork, "id" | "fence">,
+  step: Pick<EmployeeWork, "id" | "fence"> & { result?: string | null },
   delayed = false,
 ) {
+  const reason = failureCode(step.result ?? null);
+  // Do not recursively call a failed provider, bypass a cooldown or turn
+  // owner decisions and permission changes into unsolicited messages.
+  if (
+    run.modelLed &&
+    reason &&
+    /^(SESSION_|IMAGE_|MEDIA_|CODEX_|MANAGED_|INPUT_|WORKSPACE_|CHECKPOINT_|DEPENDENCY_UNAVAILABLE|EMPLOYEE_EXECUTOR_UNAVAILABLE|PLUGIN_|BROWSER_|PDF_|TASK_BOARD_UNAVAILABLE)/.test(
+      reason,
+    )
+  ) {
+    const phase = delayed ? "delayed" : "blocked";
+    await tx.$executeRaw`INSERT INTO "EmployeeIssueReport" AS i ("workId",phase,reason)
+      VALUES (${step.id},${phase},${reason})
+      ON CONFLICT ("workId") DO UPDATE SET phase=EXCLUDED.phase, reason=EXCLUDED.reason,
+        generation=i.generation+1, attempts=0, "dueAt"=statement_timestamp()
+      WHERE (i.phase,i.reason) IS DISTINCT FROM (EXCLUDED.phase, EXCLUDED.reason)`;
+  }
   await notifyAgentOwner(
     tx,
     e,
@@ -167,6 +186,7 @@ export async function refreshRun(tx: Tx, e: ProjectEmployee, r: EmployeeRun) {
     orderBy: [{ createdAt: "asc" }, { key: "asc" }],
     select: {
       id: true,
+      result: true,
       fence: true,
       imageReviewId: true,
       key: true,
@@ -242,6 +262,51 @@ export async function refreshRun(tx: Tx, e: ProjectEmployee, r: EmployeeRun) {
       );
     }
   }
+}
+
+// The read-only receipt path and a retried write resolve the same original
+// acceptance, even if the assignment has subsequently moved to another goal.
+export async function previousAcceptance(
+  tx: Tx,
+  requestKey: string,
+  expectedHash?: string,
+) {
+  const previous = await tx.employeeMessage.findUnique({
+    where: { requestKey },
+    select: {
+      id: true,
+      topicId: true,
+      inputHash: true,
+      role: true,
+      run: {
+        select: {
+          id: true,
+          revision: true,
+          work: { where: { key: "_route" }, select: { target: true } },
+        },
+      },
+    },
+  });
+  if (!previous) return;
+  if (
+    expectedHash === undefined &&
+    (previous.role !== "owner" || !previous.run)
+  )
+    return;
+  if (
+    (expectedHash !== undefined && previous.inputHash !== expectedHash) ||
+    !previous.run
+  )
+    throw new ConflictException("Message key has different input");
+  const intake = previous.run.work[0]?.target as {
+    acceptedTopicId?: string;
+  } | null;
+  return {
+    messageId: previous.id,
+    topicId: intake?.acceptedTopicId ?? previous.topicId,
+    runId: previous.run.id,
+    revision: intake?.acceptedTopicId ? 1 : previous.run.revision,
+  };
 }
 
 export async function admit(
@@ -335,29 +400,8 @@ export async function admit(
         ]
       : []),
   ]);
-  const previous = await tx.employeeMessage.findUnique({
-    where: { requestKey },
-    include: {
-      run: {
-        include: {
-          work: { where: { key: "_route" }, select: { target: true } },
-        },
-      },
-    },
-  });
-  if (previous) {
-    if (previous.inputHash !== inputHash || !previous.run)
-      throw new ConflictException("Message key has different input");
-    const intake = previous.run.work[0]?.target as {
-      acceptedTopicId?: string;
-    } | null;
-    return {
-      messageId: previous.id,
-      topicId: intake?.acceptedTopicId ?? previous.topicId,
-      runId: previous.run.id,
-      revision: intake?.acceptedTopicId ? 1 : previous.run.revision,
-    };
-  }
+  const previous = await previousAcceptance(tx, requestKey, inputHash);
+  if (previous) return previous;
   if (e.paused) throw new ConflictException("Project agent is paused");
   const focus = mode === "work" ? null : await focusForChat(tx, e, dto);
   const prior = dto.reviseRunId
@@ -393,12 +437,14 @@ export async function admit(
   let topicId = prior?.topicId ?? focus?.topicId;
   let quotedRefs: ReturnType<typeof sourceRefs> = [];
   let unavailableQuote = false;
+  let quotedEditRevision: number | undefined;
   if (dto.replyToId) {
     const anchor = await tx.employeeMessage.findFirst({
       where: { id: dto.replyToId, topic: { employeeId: e.id } },
       select: {
         topicId: true,
         replyToId: true,
+        editRevision: true,
         resultWork: { include: { run: true } },
         attachments: {
           select: { id: true, sha256: true },
@@ -407,6 +453,7 @@ export async function admit(
       },
     });
     if (!anchor) throw unavailable();
+    quotedEditRevision = anchor.editRevision;
     quotedRefs = [
       ...anchor.attachments.map(fileRef),
       ...sourceRefs(anchor.resultWork?.sourceRefs),
@@ -489,6 +536,14 @@ export async function admit(
       });
     }
     const intake = run.lane === "chat";
+    const requiredOutcomes =
+      origin === "owner" &&
+      !unavailableQuote &&
+      !dto.focusRunId &&
+      mode !== "status" &&
+      mode !== "chat"
+        ? explicitFileRequest(text)
+        : [];
     await tx.employeeWork.create({
       data: {
         runId: run.id,
@@ -500,7 +555,9 @@ export async function admit(
         sourceRefs: refsJson(quotedRefs),
         target: {
           acceptedTopicId: topicId,
+          ...(requiredOutcomes.length ? { requiredOutcomes } : {}),
           unavailableQuote,
+          ...(quotedEditRevision === undefined ? {} : { quotedEditRevision }),
           allowReaction:
             origin === "owner" &&
             mode !== "status" &&

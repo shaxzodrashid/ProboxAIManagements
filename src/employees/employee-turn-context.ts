@@ -17,6 +17,8 @@ import {
   searchSources,
   type SourceRef,
 } from "./employee-search";
+import { editableReply } from "./employee-message-edit";
+import { requiredOutcomes } from "./employee-outcomes";
 import { displayQuestion } from "./employee-questions";
 import { keywordsOf } from "./employee-terms";
 import { memoryVersion, memoryVisibility } from "./employee-sources";
@@ -308,7 +310,7 @@ export async function turnContext(
           '{"tool":"message.search","q":"terms","offset"?:number} finds relevant earlier conversations in your private inbox across topics. Use message.read for full text.',
           '{"tool":"message.read","messageId":"exact previous message ID","offset"?:number} reads the original authorized message, including replies marked requiresRead. Follow nextOffset for long quotes.',
           '{"tool":"goal.list","q"?:string,"offset"?:number} finds older assignments in this private inbox. Use goal.inspect to check a result or act on a previously unseen assignment.',
-          '{"tool":"goal.inspect","runId":"exact run id","offset"?:number} for live stages, checkpoints, owner decisions, receipts and retries. Use for progress questions. For Session steps check sessionStatus and issue. Use artifactId as sessionId with session.inspect when available to read the report or diagnose an interruption.',
+          '{"tool":"goal.inspect","runId":"exact run id","offset"?:number} for live stages, checkpoints, owner decisions, receipts and retries. Use for progress questions. For Session steps check sessionStatus and issue. Use artifactId as sessionId with session.diagnose to investigate a failure on request, or session.inspect for an authorized report.',
           '{"tool":"schedule.list","offset"?:number} for current schedules.',
         ]),
     ...(s.dependencies.length
@@ -332,6 +334,20 @@ export async function turnContext(
       ? [DELIVERY_TOOLS]
       : []),
   ];
+  const initialOwnerTurn =
+    !child &&
+    !readOnly &&
+    !meta?.unavailableQuote &&
+    !meta?.acceptance &&
+    message.role === "owner" &&
+    !s.dependencies.length &&
+    ["route", "plan"].includes(s.kind);
+  const acknowledged =
+    initialOwnerTurn &&
+    !!(await tx.employeeMessage.findUnique({
+      where: { requestKey: s.runId + ":ack" },
+      select: { id: true },
+    }));
   return {
     ...(child || s.kind === "chat"
       ? {}
@@ -348,6 +364,8 @@ export async function turnContext(
       kind: s.dependencies.length ? "resume" : message.role,
     },
     readOnly,
+    canAcknowledge: initialOwnerTurn && !acknowledged,
+    ...(acknowledged ? { acknowledged: true } : {}),
     allowNotes:
       s.run.modelLed &&
       !readOnly &&
@@ -369,6 +387,7 @@ export async function turnContext(
     ),
     history: history.reverse(),
     acceptance: meta?.acceptance,
+    requiredOutcomes: requiredOutcomes(s.target),
     ...(s.result ? { previousFailure: excerpt(s.result, 240) } : {}),
   };
 }
@@ -490,6 +509,10 @@ export async function readTurnContext(
         },
       });
       if (!m) return unavailable;
+      const editable =
+        offset === 0 && m.role === "employee"
+          ? await editableReply(tx, s, e.id, m.id)
+          : undefined;
       const w = m.resultWork;
       const refs = w ? (await readableWork(tx, e, grants, [w]))(w)?.refs : [];
       if (!refs) return unavailable;
@@ -504,6 +527,7 @@ export async function readTurnContext(
         refs,
         result: {
           id: m.id,
+          ...(editable ? { editVersion: editable.version } : {}),
           role: m.role,
           at: m.createdAt,
           replyToId: m.replyToId,
@@ -845,7 +869,7 @@ export async function readTurnContext(
       );
       const items = hits.filter((r) =>
         r.type === "message"
-          ? Number(r.version) < s.run.message.sequence
+          ? Number(r.version.split(":", 1)[0]) < s.run.message.sequence
           : !["turn", "response"].includes(r.type) ||
             (r.location && sessions.has(r.location)),
       );

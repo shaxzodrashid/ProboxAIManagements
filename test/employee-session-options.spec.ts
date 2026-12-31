@@ -1,4 +1,17 @@
 import { randomUUID } from "node:crypto";
+import {
+  link,
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  symlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { verifyDeletionTargets } from "../src/employees/employee-deletion-guard";
 import { validatePlan } from "../src/employees/employee-contract";
 import { sessionTarget } from "../src/employees/employee-session-policy";
 import { validateSelection } from "../src/employees/employee-session-options";
@@ -8,6 +21,53 @@ import { interactionKey } from "../src/employees/employee-interactions";
 
 const catalog = new ModelCatalogService();
 const selected = catalog.resolve("openai");
+it("checks every approved path again before launch without following links or exposing host paths", async () => {
+  const root = await mkdtemp(
+    join(await realpath(tmpdir()), "employee-deletions-"),
+  );
+  try {
+    const dir = join(root, "src");
+    await mkdir(dir);
+    const file = join(dir, "old.ts");
+    await writeFile(file, "existing");
+    await symlink(dir, join(root, "alias"));
+    await symlink(file, join(dir, "link"));
+    const approved = new Date(Date.now() + 5000);
+    const verify = (path: string) =>
+      verifyDeletionTargets(root, ["src/old.ts", path], approved);
+    await expect(
+      verifyDeletionTargets(root, ["src/old.ts"], approved),
+    ).resolves.toBeUndefined();
+    await expect(
+      verifyDeletionTargets(root, ["src/old.ts"], null),
+    ).rejects.toThrow("Project file review changed");
+    for (const path of [
+      "alias/old.ts",
+      "src/link",
+      "src",
+      "src/missing",
+      "src/../src/old.ts",
+      file,
+    ]) {
+      await expect(verify(path)).rejects.toThrow(
+        /^Project file review changed$/,
+      );
+    }
+    await writeFile(join(dir, "other.ts"), "another");
+    await link(join(dir, "other.ts"), join(dir, "linked.ts"));
+    await expect(verify("src/linked.ts")).rejects.toThrow(
+      "Project file review changed",
+    );
+    const later = new Date(approved.getTime() + 10000);
+    await utimes(file, later, later);
+    await expect(
+      verifyDeletionTargets(root, ["src/old.ts"], approved),
+    ).rejects.toThrow("Project file review changed");
+    expect(await realpath(file)).toBe(file);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 const target = {
   taskId: randomUUID(),
   providerId: selected.providerId,
@@ -55,6 +115,7 @@ it.each([
   { providerId: "gateway" },
   { cwd: "/another-project" },
   { sandbox: "danger-full-access" },
+  { sandbox: "danger-full-access", permissionMode: "full-access" },
   { plugin: "video" },
   { inputRevisionIds: [randomUUID()] },
   { attachmentIds: [randomUUID()] },
@@ -119,4 +180,46 @@ it("binds a one-time decision to the visible tool arguments and live eligibility
   expect(interactionKey(request)).not.toEqual(
     interactionKey({ ...request, canApprove: false }),
   );
+});
+
+it("binds protected deletions to exact reviewed project paths", () => {
+  const paths = ["src/entry.ts", "prisma/migrations/a.sql"];
+  const parsed = sessionTarget({ ...target, deletePaths: paths });
+  expect(parsed.deletePaths).toEqual([...paths].sort());
+  expect(assignmentDigest(parsed, "edit")).not.toBe(
+    assignmentDigest(sessionTarget(target), "edit"),
+  );
+  for (const change of [
+    { permissionMode: "approve-for-me" },
+    { permissionMode: "full-access" },
+    { sandbox: "read-only" },
+    { jobId: randomUUID(), inputRevisionIds: [] },
+    ...[
+      "../file",
+      "x/../file",
+      "",
+      "/etc/config",
+      "dist/*",
+      "secrets.json",
+      "keys/secret.txt",
+      "keys/.hidden.key",
+      "auth.json",
+      "config/application.env",
+      "tokens/.Credentials.json",
+      "config/.env.local",
+      ".git/config",
+      "keys/id_rsa",
+      "keys/id_ed25519_backup",
+      "project/.codex/config.toml",
+      ".proboxai-trash/one",
+      "certs/server.pem",
+      "src/code.ts.",
+      "a\\b",
+      "a\nb",
+      "x/",
+      "dir//f",
+      "file\u202etxt",
+    ].map((path) => ({ deletePaths: [path] })),
+  ])
+    expect(() => plan({ ...target, deletePaths: paths, ...change })).toThrow();
 });

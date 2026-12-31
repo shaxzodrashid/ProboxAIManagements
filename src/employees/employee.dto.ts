@@ -327,6 +327,21 @@ export class EmployeeDecisionDto {
   @ValidateIf((_o, v) => v !== undefined)
   @IsArray()
   @ArrayMinSize(1)
+  @ArrayMaxSize(20)
+  @ArrayUnique()
+  @IsString({ each: true })
+  @Length(1, 240, { each: true })
+  @ApiPropertyOptional({
+    type: [String],
+    minItems: 1,
+    maxItems: 20,
+    description:
+      "Exact ordered project-relative paths reviewed by the owner. Required only to approve a protected deletion assignment.",
+  })
+  approvedDeletePaths?: string[];
+  @ValidateIf((_o, v) => v !== undefined)
+  @IsArray()
+  @ArrayMinSize(1)
   @ArrayMaxSize(8)
   @IsObject({ each: true })
   @ValidateNested({ each: true })

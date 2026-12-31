@@ -81,6 +81,7 @@ export async function sessionProposal(
   let task;
   if (
     !canDelegateSession(grants, target.jobId) ||
+    (target.deletePaths && !grants.has("projects.files.delete")) ||
     (tool && !grants.has("sessions.manage"))
   )
     throw new ForbiddenException();

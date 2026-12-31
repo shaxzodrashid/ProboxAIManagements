@@ -21,9 +21,9 @@ The model never supplies the recipient. Worker transactions queue IDs and versio
 
 ### Upgrade
 
-1. Drain old consumers and stop new intake during cutover. Apply migrations through `20261230000000_employee_personal_memory`, run `pnpm prisma:generate` and build the API and workers from the same revision. Update the frontend after the API and before resuming intake so it understands the new memory categories. Existing notes remain owner-controlled. The bot uses the existing API's `TELEGRAM_BOT_TOKEN` and `TELEGRAM_WEBHOOK_SECRET` with message and callback updates enabled.
+1. Drain old consumers and stop new intake during cutover. Apply migrations through `20261231000000_employee_issue_reports`, run `pnpm prisma:generate` and build the API and workers from the same pinned GitHub revision on the target. Update the frontend after the API and before resuming intake so it supports private corrections and exact deletion review. Existing notes remain owner-controlled. The bot uses the existing API's `TELEGRAM_BOT_TOKEN` and `TELEGRAM_WEBHOOK_SECRET` with message and callback updates enabled.
 2. Existing saved planning models become the primary. Existing execution receipts and historical counts stay intact. Unprocessed single-stage requests use the new protocol. Finish accepted legacy plans and managed media with compatible executors. A rollback requires draining or explicitly reconciling new work first.
-3. The project allowlist and model-led call settings from the pilot no longer control behavior. A gateway must recognize `step: "turn"`, `step: "subagent"` and `step: "progress"`. A queued legacy delivery lookup can still use `step: "resend"`. None of these labels grants authority.
+3. The project allowlist and model-led call settings from the pilot no longer control behavior. A gateway must recognize `step: "turn"`, `step: "subagent"`, `step: "progress"` and `step: "issue"`. A queued legacy delivery lookup can still use `step: "resend"`. None of these labels grants authority.
 
 ### How a turn works
 
@@ -32,6 +32,8 @@ flowchart LR
   Event[Owner or schedule] --> Intake[Keyed intake and lease]
   Intake --> Context[Scope, quote, history, goals and evidence]
   Context --> Planner[Primary model]
+  Planner -->|Accept substantive work| Acknowledge[Commit one acknowledgement]
+  Acknowledge --> Planner
   Planner -->|Read| Check[Recheck access and source versions]
   Check -->|Scoped observation| Planner
   Planner -->|Actions and acceptance criteria| Work[Durable work and approval queue]
@@ -98,7 +100,15 @@ The agent can acknowledge the latest owner message with a single Unicode emoji. 
 
 The primary can return `{"reaction":"🎉"}`. The server uses the group chat emoji validator, which supports flags, skin tones and joined sequences. The original message ID, text and position stay the same. The inbox receives the optional `reaction` field in both snapshots and updates. A standalone reaction ends the chat turn without a new message or notification.
 
-The agent can also include a reaction when it starts a batch of work. The worker commits the acknowledgment and the new steps together. Approval and completion checks still apply. Scheduled events, explicit status requests, unavailable quotes and verification steps cannot use a reaction as a reply. In later context, `employeeReaction` records acknowledgment only.
+The agent can include a reaction with a batch of work. The worker commits that reaction with the new steps. Approval and completion checks still apply. Scheduled events, explicit status requests, unavailable quotes and verification steps cannot use a reaction as a reply.
+
+### Conversation reliability
+
+Follow the [conversation method guide](proactive-agent-conversation.md). When `canAcknowledge` is true, the primary can send a standalone `acknowledge` response. The worker commits it once under the run's acknowledgement key, queues the selected Telegram delivery if applicable, and continues the same turn. The primary may explicitly choose a quiet lookup, a clarification or an owner instruction to stay silent. A reaction does not authorize work.
+
+Quote a private chat reply to request an in-place correction. The primary reads the quoted message to obtain its edit version. The server updates only an eligible revision and records a separate reply about the edit. An unresolved quoted instruction can hold a proposed task while it is under review. Read-only status requests leave the review running.
+
+For eligible failures, the worker records the issue and independently asks the primary for a private explanation using operational facts. Recovery can update that same message. A missing explanation leaves the localized status and controls available. See the [priority checklist](proactive-agent-priorities.md) for the remaining release gates.
 
 ### Synthetic checks
 
@@ -129,6 +139,7 @@ All routes use the normal authenticated API under `projects/:projectId/employee`
 | GET /avatar/:digest           | Read the current sponsor's normalized PNG with fresh project and agent access checks                         |
 | PUT /                         | Create with expectedRevision 0 or update the current mandate by revision                                     |
 | POST /messages                | Send a keyed brief, explicit reply, revision, read-only chat question or live progress request               |
+| GET /receipts/:requestId      | Look up the original owner-scoped acceptance after an uncertain send without repeating the write             |
 | GET /messages/:id             | Read the anchored conversation around an authorized message                                                  |
 | GET /runs                     | Browse this owner's work requests and board checks in pages of 20                                            |
 | GET /attachments/:id          | Download the exact private upload or generated file after a fresh access check                               |
@@ -415,13 +426,17 @@ The agent selects the provider, model, thinking effort and permission mode for *
 
 Before launch, reply to a proposal with “Can you select GPT-6.3 Astra instead of 6.2 Sol?” or “Set thinking effort to high”. The agent revises the selected Session and validates its new settings. The original brief, files, destination and permissions stay in place. A model change keeps the current effort when supported and otherwise uses the new model's default. An explicitly requested effort must be supported. To change these settings after a Session starts, request a new Session.
 
-The agent starts a delegated Session automatically within the selected workspace permissions. The Session's own permission mode controls prompts during execution. With **Ask for approval**, the owner reviews eligible requests in the inbox. **Approve for me** uses the native automatic reviewer. **Full access** runs without prompts within the selected execution limits. The runner still enforces the owner's project membership, grants, project tools and directory limits. A one-time permission decision requires `sessions.manage` and the same unexpired live request.
+The agent can start a delegated Session automatically within the selected workspace permissions. The Session's permission mode controls eligible prompts during execution. A one-time permission decision requires `sessions.manage` and the same unexpired live request. No permission mode can widen a delegated coding shell's filesystem scope or approve a protected deletion.
 
 ### Coding and project work
 
-Use an owner-managed project task. If the agent has task delegation and the owner has `tasks.create`, it can request `taskId` of `new` to create the task on the project board. A new task normally shares the title and instructions with project members. When a delegated launch uses private source material, the server uses a neutral board card. A coding Session uses the owner's normal project directory, Session runner and plugin profile. The owner needs the same `sessions.create` and `sessions.read` access as the Sessions page. No additional job, Project Files permission, dedicated image, gateway or sandbox configuration is needed.
+Use an owner-managed project task. If the agent has task delegation and the owner has `tasks.create`, it can request `taskId` of `new` to create the task on the project board. A new task normally shares the title and instructions with project members. When a delegated launch uses private source material, the server uses a neutral board card. A coding Session uses the owner's normal project directory and Session runner. The owner needs `sessions.create` and `sessions.read` as on the Sessions page. Ordinary coding needs no separate media job or Project Files grant. A protected deletion also needs `projects.files.delete`.
 
-The agent can use read-only access for inspections. Omitting the workspace setting uses normal workspace writes. Unrestricted execution requires the installation to offer that option, Full access and explicit owner review. Edits take effect during execution. The project Session receipt automatically records the observed runner exit and links to the Session. It cannot undo edits or establish that tests passed. Downstream work can read a bounded excerpt of the completed assistant reply through the existing Session visibility policy.
+Select `read-only` for inspections. For `workspace-write` (the default), the server offers [`project_change`](../src/employees/employee-project-files.ts) for UTF-8 creation, exact single-passage edits, directory creation and moves to Trash. File contents and edit inputs are limited to 2 MiB. Edits take effect during execution. The project shell stays read-only with network access disabled in either mode. Commands that need to write, including some tests and builds, may fail. The Session receipt records runner exit and links to the Session. It cannot undo edits or establish that tests passed. Downstream work can read a bounded excerpt of the completed assistant reply through the existing Session visibility policy.
+
+For a protected deletion, propose up to 20 exact project-relative files in `deletePaths` with `ask-for-approval`. The owner must approve the same list in the app. A generic decision, a Telegram button and automatic review cannot approve it. The server rechecks the assignment, owner rights and file at launch and at the move to recoverable project Trash. It rejects missing files, links, directories and files with a change or modification time later than approval. Only an unchanged output created by this turn under `build/`, `dist/`, `out/`, `scratch/` or `.scratch/` can be cleaned up without that decision. A protected extension still requires review. See the [conversation guide](proactive-agent-conversation.md#boundaries) for limitations.
+
+Deployment requires a CLI that accepts the restricted `probox_project` profile and supports [dynamic tool calls](https://developers.openai.com/codex/app-server/#dynamic-tool-calls-experimental). The runner refuses a missing or wider permission profile. Use the [local CLI check](../scripts/test-employee-project-cli.mjs) against the pinned target build before activation. Managed media jobs and owner-launched Sessions keep their own execution policies.
 
 Open the Session as the agent owner or ask the agent to inspect it from chat. With project search and current access, the agent can find a Session by its display label, read its visible transcript and tool timeline, and inspect a startup failure even before the first model message. Labels may repeat. Verify the task and exact Session.
 

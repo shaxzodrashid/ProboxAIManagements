@@ -246,6 +246,13 @@ case "$command_name" in
           pnpm exec jest --runInBand --runTestsByPath test/app-server-real.integration.spec.ts \
           -t 'Astra audio and persistent reasoning'
       ) >>"$operation_log" 2>&1 || die "Astra CLI verification failed. Inspect private log $operation_log"
+      if [[ -f "$candidate/scripts/test-employee-project-cli.mjs" ]]; then
+        log 'Checking the delegated project permission profile with the selected Session CLI'
+        (cd -- "$candidate" && env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test \
+          "$node" scripts/test-employee-project-cli.mjs "$bundle/bin/codex") >>"$operation_log" 2>&1 ||
+          die "Project CLI verification failed before cutover. Inspect private log $operation_log"
+        log 'Verified scoped changes, project reads, protected paths and read-only shell'
+      fi
       ln -s -- "$bundle" "$candidate/.codex-runtime"
       log "Selected Session CLI from $bundle"
     fi

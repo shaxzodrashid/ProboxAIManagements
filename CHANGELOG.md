@@ -1,5 +1,21 @@
 # Backend changelog
 
+## 0.25.0 — Agent conversations and project file review
+
+- [Project agents](Docs/project-employee.md#conversation-reliability) can
+  acknowledge work before continuing, correct a quoted private reply in
+  place and update a failure explanation after recovery. A receipt lookup
+  lets clients check whether a send succeeded after a lost response.
+- The agent checks delivery receipts for declared outcomes. A newer owner
+  reply can pause automatic review while the agent checks the instruction.
+- [Delegated coding Sessions](Docs/project-employee.md#coding-and-project-work)
+  use a read-only shell and a scoped tool for project edits. Review exact
+  paths in the app before moving protected files to Trash.
+- The [app2 rollout](Docs/release-0.25.0-rollout.md) verifies the selected
+  Session CLI and a PostgreSQL backup before applying the issue report
+  and message revision migration. Publish the matching frontend after
+  checking the API and both worker lanes.
+
 ## 0.24.0 — Session corrections and verified media exports
 
 - Send [corrections](Docs/project-employee.md#delegated-ai-sessions) while

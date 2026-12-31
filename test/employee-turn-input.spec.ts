@@ -1,6 +1,31 @@
 import { TurnReads, turnInput } from "../src/employees/employee-turn-input";
 
 describe("primary agent working context", () => {
+  it("retains owner rules and pinned notes under pressure from a large observation", () => {
+    const pins = Array.from({ length: 8 }, (_, i) => ({
+      id: i,
+      pinned: true,
+      category: "finding",
+    }));
+    const rule = {
+      id: 9,
+      category: "rule",
+      pinned: false,
+      agentAuthored: false,
+    };
+    const entries = [
+      ...pins,
+      { id: 10, category: "finding", pinned: false },
+      rule,
+    ];
+    const view = turnInput(
+      { memories: entries },
+      [{ tool: "message.read", result: "x".repeat(16000) }],
+      8000,
+    );
+    expect(view.memories).toEqual([...pins, rule]);
+    expect(entries).toHaveLength(10);
+  });
   it("keeps fresh observations and lets the agent reread an evicted page", () => {
     const reads = new TurnReads();
     const lookup = { tool: "message.read", messageId: "old", offset: 0 };
@@ -18,6 +43,23 @@ describe("primary agent working context", () => {
     expect(reads.recent.length).toBeLessThan(12);
     expect(reads.append(lookup, page)).toBe(true);
     expect(reads.recent.at(-1)?.repeated).toBeUndefined();
+  });
+
+  it("stops alternating large identical reads even when evicted", () => {
+    const reads = new TurnReads();
+    const read = (offset: number) =>
+      reads.append(
+        { tool: "message.read", messageId: "a", offset },
+        "x".repeat(30000),
+      );
+    expect([read(0), read(1), read(0), read(1), read(0)]).toEqual([
+      true,
+      true,
+      true,
+      true,
+      false,
+    ]);
+    expect(read(2)).toBe(true);
   });
 
   it("recognizes changes to a previously requested result", () => {

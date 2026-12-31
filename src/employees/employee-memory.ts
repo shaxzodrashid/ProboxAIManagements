@@ -343,17 +343,23 @@ export async function recallMemories(
     WITH notes AS MATERIALIZED (
       SELECT id,title,text,pinned,category,"agentAuthored",revision,"updatedAt","expiresAt","sourceMessageId",employee_lexical_key(title) AS heading,employee_lexical_key(text) AS body
       FROM "EmployeeMemory" WHERE ${(await memoryVisibility(tx, e, grants)).sql}
-    )
-    SELECT id,title,text,pinned,category,"agentAuthored",revision,"updatedAt","expiresAt","sourceMessageId" FROM notes
+    ), ranked AS (
+    SELECT id,title,text,pinned,category,"agentAuthored",revision,"updatedAt","expiresAt","sourceMessageId",
+      (category='rule' AND NOT "agentAuthored") AS standing,
+      row_number() OVER (
+        PARTITION BY pinned, (category='rule' AND NOT "agentAuthored")
+        ORDER BY (id=ANY(${linked}::text[])) DESC, score DESC NULLS LAST,
+          (category='rule') DESC, "agentAuthored", "updatedAt" DESC, id
+      ) AS position
+    FROM notes
     CROSS JOIN LATERAL (
       SELECT sum(weight * CASE WHEN strpos(heading,term)>0 THEN 4 WHEN strpos(body,term)>0 THEN 1 ELSE 0 END) AS score
       FROM (SELECT unnest(${terms}::text[]) AS term, 4 AS weight UNION ALL SELECT unnest(${related}::text[]),1) AS words
     ) ranks
     WHERE pinned OR score>0 OR category IN ('preference','rule') OR id=ANY(${linked}::text[])
-    ORDER BY pinned DESC, (id=ANY(${linked}::text[])) DESC, score DESC NULLS LAST,
-      (category='rule') DESC, "agentAuthored", "updatedAt" DESC,id LIMIT 12`);
-  return [
-    ...rows.filter((r) => r.pinned),
-    ...rows.filter((r) => !r.pinned).slice(0, 4),
-  ];
+    )
+    SELECT id,title,text,pinned,category,"agentAuthored",revision,"updatedAt","expiresAt","sourceMessageId"
+    FROM ranked WHERE pinned OR position <= CASE WHEN standing THEN 8 ELSE 4 END
+    ORDER BY pinned DESC, standing DESC, position`);
+  return rows;
 }

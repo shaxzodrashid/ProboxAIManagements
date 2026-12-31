@@ -17,7 +17,7 @@ import {
   type ReviewEvidence,
 } from "./employee-review";
 import {
-  parseTurnResponse,
+  parseModelTurn,
   turnInstructions,
   type TurnResponse,
 } from "./employee-turn-contract";
@@ -304,7 +304,20 @@ function joinText(parts: { type: string; text: string }[], expected: string) {
 }
 
 async function decode(provider: ModelRoute["providerId"], response: Response) {
-  const p = await readPayload(response);
+  try {
+    return decodeEnvelope(provider, await readPayload(response));
+  } catch (error) {
+    if (error instanceof EmployeeModelError) throw error;
+    // Unknown payload shapes and absent bodies must not become generic
+    // dependency failures or leak the provider response to the owner.
+    throw new EmployeeModelError("MODEL_RESPONSE_INVALID", true);
+  }
+}
+
+function decodeEnvelope(
+  provider: ModelRoute["providerId"],
+  p: Awaited<ReturnType<typeof readPayload>>,
+) {
   switch (provider) {
     case "openai": {
       if (p.incomplete_details?.reason === "max_output_tokens")
@@ -394,7 +407,12 @@ async function decode(provider: ModelRoute["providerId"], response: Response) {
         throw new EmployeeModelError("MODEL_REFUSED");
       if (choice?.finish_reason === "length")
         throw new EmployeeModelError("MODEL_OUTPUT_TRUNCATED", true);
-      if (choice?.finish_reason !== "stop" || choice.message?.tool_calls) break;
+      if (
+        choice?.finish_reason !== "stop" ||
+        choice.message?.tool_calls ||
+        typeof choice.message?.content !== "string"
+      )
+        break;
       return {
         text: choice.message.content,
         inputTokens: count(p.usage?.prompt_tokens),
@@ -470,13 +488,19 @@ async function send(
     if (status === 429) {
       const header = response.headers.get("retry-after");
       const delay =
-        header && !Number.isFinite(Number(header))
-          ? Date.parse(header) - Date.now()
-          : Number(header) * 1000;
+        header && /^\d+$/.test(header)
+          ? Number(header) * 1000
+          : header && /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), .+ GMT$/.test(header)
+            ? Date.parse(header) - Date.now()
+            : 0;
       throw new EmployeeModelError(
         "MODEL_RATE_LIMITED",
         true,
-        Number.isFinite(delay) ? Math.max(0, delay) : 0,
+        Number.isSafeInteger(delay) &&
+          delay > 0 &&
+          Date.now() + delay <= 253402300799999
+          ? delay
+          : 0,
         transport,
       );
     }
@@ -524,7 +548,10 @@ export class EmployeeModel {
     route: ModelRoute,
     evidence: ReviewEvidence["evidence"],
     signal: AbortSignal,
+    beforeSend?: () => Promise<void>,
   ) {
+    await beforeSend?.();
+    signal.throwIfAborted();
     try {
       const request = requestFor(
         { ...route, maxTokens: Math.min(8192, route.maxTokens) },
@@ -597,6 +624,34 @@ export class EmployeeModel {
     }
   }
 
+  async explainIssue(route: ModelRoute, context: unknown, signal: AbortSignal) {
+    const request = requestFor(
+      route,
+      `Write a private conversation update in the owner's language. Return only {"send":true,"update":"..."}.
+Use one or two short sentences in your own words. Explain the affected stage in plain language, what is known and what the owner needs to do, if anything. Never show error codes, internal fields, credentials, invented causes or unsupported remedies. A blocked step cannot continue. A delay has a scheduled retry only if retryAt is present. For recovered, explain that the earlier obstacle cleared for this step only. If editing, replace the previous update with a self-contained account. Do not claim overall success, repeat an uncertain action, request passwords or promise a deadline. No tools, notes, links or recipient selection.`,
+      JSON.stringify(context),
+      true,
+    );
+    const response = await send(request, signal);
+    const { text, inputTokens, outputTokens } = await decode(
+      route.providerId,
+      response,
+    );
+    try {
+      const raw = JSON.parse(text.trim());
+      const value = progressDecision(raw);
+      if (
+        !value.update ||
+        Object.keys(raw).some((k) => !["send", "update"].includes(k)) ||
+        /https?:\/\/|\b[A-Z]+(?:_[A-Z]+)+\b/i.test(value.update)
+      )
+        throw new Error();
+      return { text: value.update, inputTokens, outputTokens };
+    } catch {
+      throw new EmployeeModelError("MODEL_RESPONSE_INVALID");
+    }
+  }
+
   async reviewProgress(
     route: ModelRoute,
     context: unknown,
@@ -626,8 +681,10 @@ export class EmployeeModel {
     context: unknown,
     signal: AbortSignal,
     files: FilePart[],
+    beforeSend?: () => Promise<void>,
   ): Promise<{
     value: TurnResponse;
+    needsAcknowledgement?: true;
     inputTokens: number | null;
     outputTokens: number | null;
   }> {
@@ -664,6 +721,8 @@ export class EmployeeModel {
       false,
       files,
     );
+    await beforeSend?.();
+    signal.throwIfAborted();
     const response = await send(request, signal);
     const { text, inputTokens, outputTokens } = await decode(
       route.providerId,
@@ -675,7 +734,7 @@ export class EmployeeModel {
       const parsed: unknown = JSON.parse(
         /^`{3}(?:json)?\s*([\s\S]+?)\s*`{3}$/i.exec(raw)?.[1] ?? raw,
       );
-      return { value: parseTurnResponse(parsed), inputTokens, outputTokens };
+      return { ...parseModelTurn(parsed, context), inputTokens, outputTokens };
     } catch (error) {
       throw new EmployeeModelError(
         error instanceof SyntaxError
@@ -692,6 +751,7 @@ export class EmployeeModel {
     signal: AbortSignal,
     recovery?: { attempts: number; reason: string | null; step: string },
     files: FilePart[] = [],
+    beforeSend?: () => Promise<void>,
   ) {
     const plan = kind === "plan";
     const allowReaction =
@@ -755,6 +815,8 @@ export class EmployeeModel {
       false,
       files,
     );
+    await beforeSend?.();
+    signal.throwIfAborted();
     const response = await send({ url, headers, body }, signal);
     try {
       const { text, inputTokens, outputTokens } = await decode(

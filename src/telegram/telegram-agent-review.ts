@@ -152,7 +152,9 @@ function approval({ work, interaction }: Pending) {
         details = work.result;
         break;
       case "session": {
-        if (!work.target) return;
+        // The private app review displays the exact protected path list.
+        // A generic Telegram launch button cannot authorize those deletions.
+        if (!work.target || record(work.target).deletePaths) return;
         // An assignment instruction can contain any text, including the
         // worker's checkpoint marker. Only linked Sessions have output.
         const checkpoint = !!work.href;

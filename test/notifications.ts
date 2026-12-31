@@ -54,6 +54,7 @@ export async function verifyNotifications(
   const due = (id: string) =>
     deliveries.update({ where: { id }, data: { dueAt: new Date(0) } });
   const item = (id: string) => deliveries.findUniqueOrThrow({ where: { id } });
+  const createdRuns: string[] = [];
   const create = async (state: string, lane = "work") => {
     const message = await db.employeeMessage.create({
       data: {
@@ -85,6 +86,7 @@ export async function verifyNotifications(
         },
       },
     });
+    createdRuns.push(run.id);
     await db.$transaction((tx) => refreshRun(tx, agent, run));
     return run;
   };
@@ -289,7 +291,14 @@ export async function verifyNotifications(
     }
   } finally {
     socket?.terminate();
-    await deliveries.deleteMany({ where: { userId } });
+    await deliveries.deleteMany({
+      where: {
+        userId,
+        OR: createdRuns.map((id) => ({
+          payload: { path: ["runId"], equals: id },
+        })),
+      },
+    });
     await db.employeeTopic.delete({ where: { id: topic.id } });
     await db.user.update({
       where: { id: userId },

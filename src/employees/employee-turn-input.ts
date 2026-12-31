@@ -12,7 +12,6 @@ export class TurnReads {
   readonly trace: string[] = [];
   readonly recent: Observation[] = [];
   private readonly seen = new Map<string, number>();
-  private readonly keys: string[] = [];
   private size = 0;
 
   append(input: TurnRead, result: unknown) {
@@ -22,8 +21,11 @@ export class TurnReads {
     ]);
     const count = (this.seen.get(key) ?? 0) + 1;
     if (count > 2) return false;
+    // Bound the history independently of payload size. After enough distinct
+    // pages, returning to an early page is legitimate.
+    if (!this.seen.has(key) && this.seen.size >= 64)
+      this.seen.delete(this.seen.keys().next().value!);
     this.seen.set(key, count);
-    this.keys.push(key);
     this.trace.push(input.tool);
     const item: Observation = {
       tool: input.tool,
@@ -34,9 +36,8 @@ export class TurnReads {
     this.size += JSON.stringify(item).length;
     while (this.recent.length > 1 && this.size > 48000) {
       this.size -= JSON.stringify(this.recent.shift()).length;
-      // A read can be requested again once its result has left the window.
-      const expired = this.keys.shift()!;
-      if (!this.keys.includes(expired)) this.seen.delete(expired);
+      // Keep fingerprints when large observations leave the prompt. Alternating
+      // the same two reads must not reset the no-progress counter.
     }
     return true;
   }
@@ -98,7 +99,18 @@ export function turnInput(
     view[field] = copy;
     while (copy.length > 1 && size() > target) {
       if (field === "history") copy.shift();
-      else if (field === "topic") {
+      else if (field === "memories") {
+        // Large observations must never evict the owner's pinned context
+        // or promote a recent fact over an explicit standing instruction.
+        const index = copy.findLastIndex(
+          (row) =>
+            !row.pinned &&
+            row.category !== "rule" &&
+            !(row.category === "preference" && row.agentAuthored === false),
+        );
+        if (index < 0) break;
+        copy.splice(index, 1);
+      } else if (field === "topic") {
         const event = context.event as
           { replyToId?: string; id?: string } | undefined;
         const index = copy.findIndex(

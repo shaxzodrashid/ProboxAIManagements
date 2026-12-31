@@ -271,7 +271,10 @@ export async function allowedSources(
   }
   if (e.id && (want("message") || want("decision")))
     queries.push(Prisma.sql`
-    SELECT 'message'::text AS type,m.id,t.title,m.text AS body,m."createdAt" AS at,m.sequence::text AS revision,m."topicId" AS parent,m.role
+    SELECT 'message'::text AS type,m.id,t.title,m.text AS body,m."createdAt" AS at,
+      CASE WHEN m."editRevision"=0 THEN m.sequence::text
+        ELSE m.sequence::text || ':' || m."editRevision"::text END AS revision,
+      m."topicId" AS parent,m.role
     FROM "EmployeeMessage" m JOIN "EmployeeTopic" t ON t.id=m."topicId"
     WHERE t."employeeId"=${e.id} AND (${want("message")} OR m.role='decision')
       AND m."requestKey" NOT LIKE '%:ack' AND m."requestKey" NOT LIKE '%:routing-delay'

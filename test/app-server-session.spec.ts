@@ -1230,6 +1230,134 @@ it("reviews only active workspace MCP tool calls, once per wire request", async 
   await expect(run).resolves.toBe(0);
 });
 
+const projectProfile = {
+  thread: { id: "thread" },
+  activePermissionProfile: { id: "probox_project" },
+  sandbox: { type: "readOnly", networkAccess: false },
+  runtimeWorkspaceRoots: [options.cwd],
+};
+it.each([
+  { activePermissionProfile: null },
+  { sandbox: { type: "workspaceWrite" } },
+  { sandbox: { type: "readOnly", networkAccess: true } },
+  { runtimeWorkspaceRoots: [options.cwd, "/unrelated"] },
+])(
+  "does not dispatch on an unverified project profile %j",
+  async (mismatch) => {
+    const f = fixture({ "thread/start": { ...projectProfile, ...mismatch } });
+    const session = new AppServerSession(
+      f.child as never,
+      { ...options, employeeProject: true },
+      async () => {},
+      async (item) => item,
+    );
+    await expect(session.run()).rejects.toThrow(
+      "Project permissions could not be verified",
+    );
+    f.child.stdout.end();
+    expect(f.requests.some((r) => r.method === "turn/start")).toBe(false);
+    expect(
+      f.requests.find((r) => r.method === "thread/start")?.params,
+    ).not.toHaveProperty("dynamicTools");
+  },
+);
+
+it("keeps the project shell read-only and accepts a file call only once from the current root turn", async () => {
+  const f = fixture({ "thread/start": projectProfile });
+  const change = jest.fn(async (_args: unknown, active: () => boolean) => {
+    expect(active()).toBe(true);
+  });
+  const session = new AppServerSession(
+    f.child as never,
+    { ...options, permissionMode: "full-access", projectChange: change },
+    async () => {},
+    async (item) => item,
+    { isolatedRunner: true },
+  );
+  const run = session.run();
+  await tick();
+  expect(
+    f.requests.find((r) => r.method === "thread/start")?.params,
+  ).toMatchObject({
+    permissions: "probox_project",
+    config: {
+      permissions: {
+        probox_project: {
+          filesystem: {
+            ":workspace_roots": { ".": "read", "**/.env": "deny" },
+          },
+          network: { enabled: false },
+        },
+      },
+    },
+    approvalPolicy: {
+      granular: { sandbox_approval: false, request_permissions: false },
+    },
+    dynamicTools: [{ type: "function", name: "project_change" }],
+  });
+  expect(
+    f.requests.find((r) => r.method === "turn/start")?.params,
+  ).toMatchObject({
+    permissions: "probox_project",
+  });
+  const args = {
+    operation: "create",
+    path: "notes.txt",
+    before: "",
+    after: "hello",
+  };
+  const call = (id: string, overrides: Record<string, unknown> = {}) =>
+    f.send({
+      id,
+      method: "item/tool/call",
+      params: {
+        tool: "project_change",
+        arguments: args,
+        threadId: "thread",
+        turnId: "main",
+        callId: id,
+        ...overrides,
+      },
+    });
+  call("early");
+  f.notify("turn/started", { threadId: "thread", turn: { id: "main" } });
+  f.notify("thread/started", {
+    thread: { id: "child", parentThreadId: "thread" },
+  });
+  f.notify("turn/started", { threadId: "child", turn: { id: "sub" } });
+  call("child", { threadId: "child", turnId: "sub" });
+  call("wrong", { turnId: "earlier" });
+  call("foreign", { namespace: "unrelated" });
+  call("good");
+  call("replay", { callId: "good" });
+  await tick();
+  expect(change).toHaveBeenCalledTimes(1);
+  expect(change).toHaveBeenCalledWith(args, expect.any(Function));
+  expect(f.requests.find((r) => r.id === "good")?.result).toMatchObject({
+    success: true,
+    contentItems: [{ type: "inputText" }],
+  });
+  for (const id of ["early", "child", "wrong", "foreign", "replay"])
+    expect(f.requests.find((r) => r.id === id)?.error).toBeDefined();
+  change.mockRejectedValueOnce(new Error("private filename"));
+  call("failed");
+  await tick();
+  expect(f.requests.find((r) => r.id === "failed")?.result?.success).toBe(
+    false,
+  );
+  expect(JSON.stringify(f.requests)).not.toContain("private filename");
+  f.notify("turn/completed", {
+    threadId: "child",
+    turn: { id: "sub", status: "completed" },
+  });
+  f.notify("turn/completed", {
+    threadId: "thread",
+    turn: { id: "main", status: "completed" },
+  });
+  await expect(run).resolves.toBe(0);
+  expect(change.mock.calls[0]![1]()).toBe(false);
+});
+
 it("binds early child starts only after a parent confirms ownership", async () => {
   const f = fixture();
   const events: RunnerEvent[] = [];

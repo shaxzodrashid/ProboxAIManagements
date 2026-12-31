@@ -6,7 +6,13 @@ import { ConflictException } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service";
 import { operationError } from "../openapi/operation-errors";
 
-type Paths = { source: () => Promise<string>; trash: () => Promise<string> };
+type Paths = {
+  source: () => Promise<string>;
+  trash: () => Promise<string>;
+  // Delegated operations also need the original live assignment and lease
+  // at the last point before changing the filesystem.
+  beforeMove?: (tx: Prisma.TransactionClient) => Promise<void>;
+};
 export async function fileEvidence(target: string) {
   const root = await fs.lstat(target, { bigint: true }).catch((error) => {
     if (error.code === "ENOENT")
@@ -390,6 +396,7 @@ export class DurableFileDeletion {
             await tx.projectFileOperation.findUniqueOrThrow({
               where: { projectId_id: { projectId: op.projectId, id: op.id } },
             });
+            if (paths.beforeMove) await paths.beforeMove(tx);
             await fs.rename(source, destination);
             const moved = await fileEvidence(destination);
             if (

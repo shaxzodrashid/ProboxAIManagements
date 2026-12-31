@@ -7,6 +7,7 @@ import {
   entry,
 } from "../library/library-policy";
 import { Tx, employeeAccess, ownerOf } from "./employee-access";
+import { validDeletionPath } from "./employee-deletion-guard";
 import {
   EmployeeModelCatalog,
   type ModelRoute,
@@ -28,6 +29,7 @@ export type SessionTarget = Partial<SessionOptions> & {
   jobId?: string;
   inputRevisionIds: string[];
   attachmentIds?: string[];
+  deletePaths?: string[];
 };
 const uuid =
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
@@ -43,6 +45,7 @@ export function sessionTarget(v: unknown, proposal = false): SessionTarget {
   if (
     !s ||
     typeof s !== "object" ||
+    (proposal && s.sandbox === "danger-full-access") ||
     Object.keys(s).some(
       (k) =>
         ![
@@ -50,6 +53,7 @@ export function sessionTarget(v: unknown, proposal = false): SessionTarget {
           "jobId",
           "inputRevisionIds",
           "attachmentIds",
+          "deletePaths",
           "plugin",
           ...optionKeys,
         ].includes(k),
@@ -61,6 +65,15 @@ export function sessionTarget(v: unknown, proposal = false): SessionTarget {
     (!provision && !uuid.test(s.taskId)) ||
     (!project &&
       (typeof s.jobId !== "string" || (!provision && !uuid.test(s.jobId)))) ||
+    (s.deletePaths !== undefined &&
+      (!project ||
+        s.permissionMode !== "ask-for-approval" ||
+        (s.sandbox ?? "workspace-write") !== "workspace-write" ||
+        !Array.isArray(s.deletePaths) ||
+        !s.deletePaths.length ||
+        s.deletePaths.length > 20 ||
+        new Set(s.deletePaths).size !== s.deletePaths.length ||
+        !s.deletePaths.every(validDeletionPath))) ||
     !Array.isArray(revisions) ||
     (project && (s.plugin || revisions.length || s.attachmentIds?.length)) ||
     (s.attachmentIds !== undefined &&
@@ -87,6 +100,7 @@ export function sessionTarget(v: unknown, proposal = false): SessionTarget {
     taskId: s.taskId.toLowerCase(),
     ...(s.jobId ? { jobId: s.jobId.toLowerCase() } : {}),
     inputRevisionIds: revisions.map((x) => x.toLowerCase()).sort(),
+    ...(s.deletePaths ? { deletePaths: [...s.deletePaths].sort() } : {}),
     ...(s.attachmentIds?.length
       ? { attachmentIds: s.attachmentIds.map((x) => x.toLowerCase()).sort() }
       : {}),
@@ -242,6 +256,7 @@ export async function employeeSessionAuthority(
   const target = sessionTarget(step.target);
   if (
     !canDelegateSession(grants, target.jobId) ||
+    (target.deletePaths && !grants.has("projects.files.delete")) ||
     (admissionFence !== undefined &&
       !(await assignedSessionTask(tx, e, target.taskId)))
   )
@@ -254,7 +269,7 @@ export async function employeeSessionAuthority(
   if (step.digest !== assignmentDigest(target, step.instruction, tool))
     throw new ForbiddenException("Employee Session assignment changed");
   if (
-    target.attachmentIds?.length &&
+    (target.attachmentIds?.length || target.deletePaths?.length) &&
     (step.decision !== "approve" || step.reviewerId !== e.ownerId)
   )
     throw new ForbiddenException("Employee file review changed");

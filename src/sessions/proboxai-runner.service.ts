@@ -10,6 +10,7 @@ import {
   type Delegation,
 } from "../employees/employee-tools";
 import { employeeExecutor } from "../employees/employee-session-policy";
+import type { ProjectChange } from "../employees/employee-project-files";
 import {
   runImageSession,
   type ImageAssignment,
@@ -70,6 +71,8 @@ import {
 } from "./session-permissions";
 
 export interface RunnerOptions {
+  employeeProject?: boolean;
+  projectChange?: ProjectChange;
   employeeExecution?: boolean;
   employeeImage?: ImageAssignment;
   employeeTool?: Delegation;
@@ -152,6 +155,16 @@ export class ProboxAiRunner implements OnModuleDestroy {
     const managed = options.managedWorkspaceId
       ? workspacePaths(options.managedWorkspaceId)
       : null;
+    if (
+      (options.employeeProject || options.projectChange) &&
+      (managed ||
+        options.employeeExecution ||
+        options.sandbox !== "read-only" ||
+        !options.turnId ||
+        !options.beforeSpawn ||
+        (options.projectChange && options.mode === "plan"))
+    )
+      throw new Error("Invalid project file change scope");
     if (options.employeeImage) {
       if (
         !this.plugins ||
@@ -504,6 +517,11 @@ export class ProboxAiRunner implements OnModuleDestroy {
         if (bundle) env.PROBOXAI_CODEX_BIN = bundle + "/bin/codex";
       }
       const bin = command?.bin ?? process.env.PROBOXAI_BIN ?? "proboxai";
+      // Directory, attachments, profile and broker setup can all yield.
+      // Leave no further asynchronous work between the last check and spawn.
+      if (options.beforeSpawn && !(await options.beforeSpawn())) return -1;
+      if (this.processes.has(options.sessionId))
+        throw new Error("Session runner is already tracked");
       child = spawn(bin, command?.args ?? args, {
         stdio: "pipe",
         shell: false,

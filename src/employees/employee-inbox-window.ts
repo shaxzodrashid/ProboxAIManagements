@@ -31,6 +31,7 @@ function inboxMessage(m: EmployeeMessage) {
                 : "message",
     authorName: m.authorName,
     text: m.text,
+    ...(m.editRevision ? { editRevision: m.editRevision } : {}),
     reaction: m.reaction,
     replyToId: m.replyToId,
     createdAt: m.createdAt.toISOString(),
