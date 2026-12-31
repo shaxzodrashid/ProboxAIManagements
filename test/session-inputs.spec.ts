@@ -168,6 +168,7 @@ describe("native Session inputs", () => {
     const actor = { userId: "owner", projectId: "project" };
     const args = ["app-server", "--listen", "stdio://"];
     const regular = worker.command(actor, ["plugin", "list"]);
+    expect(regular.linuxCli).toBeUndefined();
     expect(regular.args[regular.args.indexOf("--entrypoint") + 1]).toBe(
       "codex",
     );
@@ -183,6 +184,7 @@ describe("native Session inputs", () => {
     expect(cmd.args[cmd.args.indexOf("--entrypoint") + 1]).toBe(
       "/opt/proboxai/codex/bin/codex",
     );
+    expect(cmd.linuxCli).toBe("/opt/proboxai/codex/bin/codex");
     expect(cmd.args.join(" ")).toContain(
       "target=/run/proboxai-context.sock,readonly",
     );
@@ -191,5 +193,6 @@ describe("native Session inputs", () => {
       employee: { image: "fixture", network: "fixture" },
     });
     expect(employee.args.join(" ")).not.toContain("linux-bundle");
+    expect(employee.linuxCli).toBeUndefined();
   });
 });

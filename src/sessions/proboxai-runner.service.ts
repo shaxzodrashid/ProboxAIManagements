@@ -325,6 +325,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
     const env = this.safeEnvironment();
     const catalog = profile ? await stageWorkerInput(catalogFilePath()) : null;
     let command: ProcessCommand | undefined;
+    let linuxCli: string | undefined;
     let child: ChildProcessWithoutNullStreams | undefined;
     let videoBroker: Awaited<ReturnType<typeof startVideoBroker>> | undefined;
     let contextBroker: Awaited<ReturnType<ContextBroker["open"]>> | undefined;
@@ -514,7 +515,10 @@ export class ProboxAiRunner implements OnModuleDestroy {
       // The bundled proboxai wrapper honors this per-process binary selection.
       if (!command && !employee) {
         const bundle = sessionCodexBundle();
-        if (bundle) env.PROBOXAI_CODEX_BIN = bundle + "/bin/codex";
+        if (bundle) {
+          env.PROBOXAI_CODEX_BIN = bundle + "/bin/codex";
+          if (process.platform === "linux") linuxCli = env.PROBOXAI_CODEX_BIN;
+        }
       }
       const bin = command?.bin ?? process.env.PROBOXAI_BIN ?? "proboxai";
       // Directory, attachments, profile and broker setup can all yield.
@@ -623,6 +627,7 @@ export class ProboxAiRunner implements OnModuleDestroy {
       },
       {
         isolatedRunner: isolated,
+        linuxCli: command ? command.linuxCli : linuxCli,
         approveContext: contextBroker?.approve,
         workspaceMcpServer: pilotEditor ? "image-editor" : undefined,
         pluginServers: delegation

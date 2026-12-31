@@ -1,5 +1,15 @@
 # Backend changelog
 
+## 0.25.1 — Delegated project Sessions on Linux
+
+- The read-only project shell can start the selected CLI helper on Linux.
+  The permission profile also hides the contents of protected directories
+  such as `.ssh` and `.git`.
+- The [app2 rollout](Docs/release-0.25.1-rollout.md) checks the selected
+  CLI before the backup and again with the fresh build. It uses the
+  supported OpenAI adapter with a local test server and a dummy key.
+  The upgrade from v0.24.0 includes the v0.25.0 migration unchanged.
+
 ## 0.25.0 — Agent conversations and project file review
 
 - [Project agents](Docs/project-employee.md#conversation-reliability) can

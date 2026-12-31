@@ -1,6 +1,6 @@
 import { ForbiddenException } from "@nestjs/common";
 import { lstat, realpath } from "node:fs/promises";
-import { isAbsolute, join, matchesGlob } from "node:path";
+import { isAbsolute, join, matchesGlob, posix } from "node:path";
 
 // Neither a general Session permission nor deletion review grants access to
 // credentials, the application's trash, or runner control files.
@@ -55,37 +55,55 @@ const reserved = [
 // Use the CLI's named, restricted filesystem policy for delegated Sessions.
 // Its legacy read-only sandbox alone permits reads outside the project.
 export const projectPermissionId = "probox_project";
-export const projectPermissionConfig = {
-  default_permissions: projectPermissionId,
-  permissions: {
-    [projectPermissionId]: {
-      filesystem: {
-        ":minimal": "read",
-        // The macOS sandbox includes these shared scratch roots by default.
-        // Deny them explicitly, including for reads through project links.
-        "/private/tmp": "deny",
-        "/private/var/tmp": "deny",
-        ":workspace_roots": {
-          ".": "read",
-          ...Object.fromEntries(reserved.map((name) => ["**/" + name, "deny"])),
+export function projectPermissionConfig(linuxCli?: string) {
+  // Bubblewrap re-execs this helper inside the restricted namespace. Only
+  // the runner supplies it. Never grant its parent or interpret a glob.
+  if (
+    linuxCli !== undefined &&
+    (!/^\/(?:[\w@.+-]+\/)*bin\/codex$/.test(linuxCli) ||
+      posix.normalize(linuxCli) !== linuxCli)
+  )
+    throw new Error("Invalid project CLI executable");
+  return {
+    default_permissions: projectPermissionId,
+    permissions: {
+      [projectPermissionId]: {
+        filesystem: {
+          ":minimal": "read",
+          ...(linuxCli ? { [linuxCli]: "read" } : {}),
+          // The macOS sandbox includes these shared scratch roots by default.
+          // Deny them explicitly, including for reads through project links.
+          "/private/tmp": "deny",
+          "/private/var/tmp": "deny",
+          ":workspace_roots": {
+            ".": "read",
+            // Linux expands deny globs to regular files. Matching a directory
+            // name alone leaves its children (for example .ssh/config) visible.
+            ...Object.fromEntries(
+              reserved.flatMap((name) => [
+                ["**/" + name, "deny"],
+                ["**/" + name + "/**", "deny"],
+              ]),
+            ),
+          },
         },
+        network: { enabled: false },
       },
-      network: { enabled: false },
     },
-  },
-  shell_environment_policy: {
-    include_only: [
-      "PATH",
-      "HOME",
-      "LANG",
-      "LC_*",
-      "TERM",
-      "SYSTEMROOT",
-      "COMSPEC",
-      "PATHEXT",
-    ],
-  },
-};
+    shell_environment_policy: {
+      include_only: [
+        "PATH",
+        "HOME",
+        "LANG",
+        "LC_*",
+        "TERM",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "PATHEXT",
+      ],
+    },
+  };
+}
 
 export function validDeletionPath(path: unknown): path is string {
   return (

@@ -1272,7 +1272,7 @@ it("keeps the project shell read-only and accepts a file call only once from the
     { ...options, permissionMode: "full-access", projectChange: change },
     async () => {},
     async (item) => item,
-    { isolatedRunner: true },
+    { isolatedRunner: true, linuxCli: "/opt/proboxai/codex/bin/codex" },
   );
   const run = session.run();
   await tick();
@@ -1284,7 +1284,12 @@ it("keeps the project shell read-only and accepts a file call only once from the
       permissions: {
         probox_project: {
           filesystem: {
-            ":workspace_roots": { ".": "read", "**/.env": "deny" },
+            "/opt/proboxai/codex/bin/codex": "read",
+            ":workspace_roots": {
+              ".": "read",
+              "**/.env": "deny",
+              "**/.ssh/**": "deny",
+            },
           },
           network: { enabled: false },
         },

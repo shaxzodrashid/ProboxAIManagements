@@ -54,6 +54,7 @@ export interface ProcessCommand {
   args: string[];
   env: NodeJS.ProcessEnv;
   container?: string;
+  linuxCli?: string;
 }
 const maximumOutput = 16 * 1024 * 1024;
 @Injectable()
@@ -284,6 +285,7 @@ export class PluginWorker {
       }
     }
     let entrypoint = options.entrypoint ?? "codex";
+    let linuxCli: string | undefined;
     if (
       !options.employee &&
       !options.entrypoint &&
@@ -299,10 +301,11 @@ export class PluginWorker {
           `type=bind,source=${root},target=${target},readonly`,
         );
         entrypoint = target + "/bin/codex";
+        linuxCli = entrypoint;
       }
     }
     flags.push("--entrypoint", entrypoint, image, ...args);
-    return { bin: "docker", args: flags, env, container: name };
+    return { bin: "docker", args: flags, env, container: name, linuxCli };
   }
   launch(actor: PluginActor, args: string[], options?: LaunchOptions) {
     const cmd = this.command(actor, args, options);

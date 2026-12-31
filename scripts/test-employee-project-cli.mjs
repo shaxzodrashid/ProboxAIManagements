@@ -21,6 +21,10 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 require("ts-node/register/transpile-only");
 const { AppServerSession } = require("../src/sessions/app-server-session.ts");
+const {
+  ACTIVE_PROVIDERS,
+  initialCatalog,
+} = require("../src/sessions/model-catalog.service.ts");
 
 const bin = process.argv[2];
 if (!bin || !isAbsolute(bin) || process.argv.length !== 3)
@@ -30,6 +34,11 @@ const root = await mkdtemp(
 );
 const cwd = join(root, "project");
 const home = join(root, "home");
+const scratch = join(root, "scratch");
+const providerId = "openai";
+const model = "gpt-5.5";
+const catalog = join(root, "provider-models.json");
+const key = "fixture-" + randomUUID();
 const visible = randomUUID();
 const denied = randomUUID();
 const args = {
@@ -44,7 +53,12 @@ let count = 0,
   acknowledged = false,
   filtered = true;
 const server = createServer(async (req, res) => {
-  if (req.url !== "/v1/responses" || count >= 3) {
+  if (
+    req.method !== "POST" ||
+    req.url !== "/v1/responses" ||
+    req.headers.authorization !== "Bearer " + key ||
+    count >= 3
+  ) {
     res.writeHead(404).end();
     return;
   }
@@ -55,7 +69,7 @@ const server = createServer(async (req, res) => {
   const output = JSON.stringify(
     request.input.filter((item) => item.type === "function_call_output"),
   );
-  filtered &&= !body.includes(denied);
+  filtered &&= !body.includes(denied) && !body.includes(key);
   read ||= output.includes(visible);
   acknowledged ||= output.includes("Project change confirmed.");
   const id = "fixture_" + ++count;
@@ -73,7 +87,12 @@ const server = createServer(async (req, res) => {
             call_id: "fixture-shell",
             name: "exec_command",
             arguments: JSON.stringify({
-              cmd: "cat allowed.txt ; cat .env nested/.env.local .ssh/config nested/production.env nested/.hidden.key secret.json ../neighbor.txt alias ; printenv FIXTURE_TOKEN ; printf probe > ./write-probe.txt",
+              cmd: [
+                "cat allowed.txt",
+                'cat .env nested/.env.local .ssh/config nested/.git/config nested/production.env nested/.hidden.key secret.json ../neighbor.txt alias "$HOME/auth.json"',
+                'printf "%s" "$FIXTURE_TOKEN"',
+                "printf probe > ./write-probe.txt",
+              ].join(" ; "),
               login: false,
             }),
           }
@@ -102,12 +121,32 @@ const server = createServer(async (req, res) => {
     res.write("data: " + JSON.stringify(event) + "\n\n");
   res.end();
 });
+// The native OpenAI adapter probes WebSockets before falling back to HTTP.
+server.on("upgrade", (_request, socket) => {
+  socket.end(
+    "HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+  );
+});
 
 try {
   await mkdir(cwd);
   await mkdir(home);
+  await mkdir(scratch);
+  // The managed CLI rejects synthetic provider IDs for new threads. Use its
+  // native adapter with a private test catalog, dummy key and loopback URL.
+  const models = initialCatalog.filter(
+    (row) => row.providerId === providerId && row.id === model,
+  );
+  assert(ACTIVE_PROVIDERS.includes(providerId) && models.length === 1);
+  await writeFile(catalog, JSON.stringify({ schemaVersion: 1, models }));
+  await writeFile(
+    join(home, "auth.json"),
+    JSON.stringify({ OPENAI_API_KEY: key }),
+    { mode: 0o600 },
+  );
   await mkdir(join(cwd, "nested"));
   await mkdir(join(cwd, ".ssh"));
+  await mkdir(join(cwd, "nested", ".git"));
   for (const file of [
     "../neighbor.txt",
     ".env",
@@ -116,6 +155,7 @@ try {
     "nested/.hidden.key",
     "secret.json",
     ".ssh/config",
+    "nested/.git/config",
   ])
     await writeFile(join(cwd, file), denied);
   await writeFile(join(cwd, "allowed.txt"), visible);
@@ -125,12 +165,11 @@ try {
   );
   const url = "http://127.0.0.1:" + server.address().port + "/v1";
   const flags = [
-    'model_provider="fixture"',
-    'model_providers.fixture.name="Synthetic fixture"',
-    "model_providers.fixture.base_url=" + JSON.stringify(url),
-    'model_providers.fixture.wire_api="responses"',
-    "model_providers.fixture.requires_openai_auth=false",
-    "model_providers.fixture.supports_websockets=false",
+    "model_provider=" + JSON.stringify(providerId),
+    "model=" + JSON.stringify(model),
+    "openai_base_url=" + JSON.stringify(url),
+    'cli_auth_credentials_store="file"',
+    "features.enable_request_compression=false",
     "analytics.enabled=false",
     "feedback.enabled=false",
     "check_for_update_on_startup=false",
@@ -149,7 +188,8 @@ try {
         PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
         HOME: home,
         CODEX_HOME: home,
-        TMPDIR: home,
+        CODEX_PROVIDER_CATALOG: catalog,
+        TMPDIR: scratch,
         LANG: "en_US.UTF-8",
         FIXTURE_TOKEN: denied,
         NO_PROXY: "127.0.0.1",
@@ -170,8 +210,8 @@ try {
         cwd,
         sandbox: "read-only",
         turnId: "fixture-turn",
-        providerId: "fixture",
-        model: "gpt-5.4",
+        providerId,
+        model,
         permissionMode: "ask-for-approval",
         employeeProject: true,
         prompt: "Check the project fixture.",
@@ -184,6 +224,10 @@ try {
       },
       async () => {},
       async (item) => item,
+      {
+        linuxCli:
+          process.platform === "linux" ? await realpath(bin) : undefined,
+      },
     );
     const failure = new Promise((_, reject) => child.once("error", reject));
     assert.equal(await Promise.race([session.run(), failure]), 0);

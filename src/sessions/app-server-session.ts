@@ -158,6 +158,7 @@ type Reply = {
 // On a shared host only the MCP process attached for this run has its own
 // workspace boundary. Native command and file escalation needs runner isolation.
 type ApprovalScope = {
+  linuxCli?: string;
   approveContext?: (name: string, args: unknown) => void;
   isolatedRunner?: boolean;
   workspaceMcpServer?: string;
@@ -501,7 +502,9 @@ export class AppServerSession {
           approvalsReviewer === "auto_review"
             ? {
                 config: {
-                  ...(project ? projectPermissionConfig : {}),
+                  ...(project
+                    ? projectPermissionConfig(this.approvalScope.linuxCli)
+                    : {}),
                   ...(!resumeOnFork && reasoningEffort
                     ? { model_reasoning_effort: reasoningEffort }
                     : {}),

@@ -11,7 +11,10 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { verifyDeletionTargets } from "../src/employees/employee-deletion-guard";
+import {
+  projectPermissionConfig,
+  verifyDeletionTargets,
+} from "../src/employees/employee-deletion-guard";
 import { validatePlan } from "../src/employees/employee-contract";
 import { sessionTarget } from "../src/employees/employee-session-policy";
 import { validateSelection } from "../src/employees/employee-session-options";
@@ -21,6 +24,38 @@ import { interactionKey } from "../src/employees/employee-interactions";
 
 const catalog = new ModelCatalogService();
 const selected = catalog.resolve("openai");
+
+it("grants only the selected Linux CLI file and masks credential directory contents", () => {
+  const bin = "/srv/proboxai/session-cli-releases/0.179.0-test/bin/codex";
+  const profile = projectPermissionConfig(bin).permissions.probox_project;
+  const base = projectPermissionConfig().permissions.probox_project;
+  expect(profile).toEqual({
+    filesystem: { ...base.filesystem, [bin]: "read" },
+    network: { enabled: false },
+  });
+  expect(base.filesystem).not.toHaveProperty(bin);
+  expect(base.filesystem[":workspace_roots"]).toMatchObject({
+    ".": "read",
+    "**/.ssh": "deny",
+    "**/.ssh/**": "deny",
+    "**/.git/**": "deny",
+    "**/.aws/**": "deny",
+    "**/credentials.*/**": "deny",
+    "**/*.key": "deny",
+  });
+  for (const path of [
+    "/",
+    "bin/codex",
+    "/srv/bin",
+    "/srv/*/bin/codex",
+    "/srv/../bin/codex",
+    "/srv/bin/other",
+  ])
+    expect(() => projectPermissionConfig(path)).toThrow(
+      "Invalid project CLI executable",
+    );
+});
+
 it("checks every approved path again before launch without following links or exposing host paths", async () => {
   const root = await mkdtemp(
     join(await realpath(tmpdir()), "employee-deletions-"),
