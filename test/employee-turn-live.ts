@@ -1,3 +1,4 @@
+import { settleLiveRun } from "./employee-live-target";
 import type { INestApplication } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
 import { validStatusEmoji } from "../src/accounts/custom-status";
@@ -10,22 +11,25 @@ type InboxMessage = {
   replyToId?: string | null;
   role: string;
   reaction?: string | null;
+  ownerReaction?: string | null;
+  reactionRevision?: number;
   text: string;
 };
 
-// Invoked only by --live-model-led in the disposable integration database.
+// Invoked only by --live-model-led or --live-reliability with disposable data.
 export async function verifyLiveTurns(
   app: INestApplication,
   db: PrismaService,
   worker: EmployeeWorker,
   projectId: string,
   plannerModel: string,
+  behavior?: { owner: string; workspaceId: string },
 ) {
   const root = "/projects/" + projectId + "/employee";
   const api = request(app.getHttpServer());
   const model = plannerModel.slice("openai:".length);
   const tokens = 4096;
-  const ceiling = 6;
+  const ceiling = behavior ? 36 : 6;
   const route = { providerId: "openai", id: model };
   // Accommodate account-specific GPT variants without changing the seed catalog.
   await db.managedModel.upsert({
@@ -58,12 +62,34 @@ export async function verifyLiveTurns(
         body.store !== false ||
         !Number.isInteger(body.max_output_tokens) ||
         body.max_output_tokens <= 0 ||
-        body.max_output_tokens > tokens
+        body.max_output_tokens > tokens ||
+        init.body.includes("RESTRICTED_SYNTHETIC_HOST_FIELD")
       )
         throw new Error("Unexpected live test model settings");
       calls++;
       const result = await transport(url, init);
       if (!result.ok) console.info("OpenAI HTTP status", result.status);
+      if (behavior && result.ok && body.text?.format?.type === "json_object") {
+        const reply = (await result.clone().json()) as {
+          output?: { type: string; content?: { text?: string }[] }[];
+        };
+        const content = reply.output?.find((part) => part.type === "message")
+          ?.content?.[0]?.text;
+        if (content) {
+          try {
+            const choice = JSON.parse(content);
+            console.info("Synthetic method", {
+              fields: Object.keys(choice),
+              steps: choice.steps?.map((s: Record<string, unknown>) => [
+                s.kind,
+                Object.keys(s),
+              ]),
+            });
+          } catch {
+            console.info("Non-JSON method");
+          }
+        }
+      }
       return result;
     });
   const url = process.env.PROBOXAI_EMPLOYEE_MODEL_URL!;
@@ -80,10 +106,25 @@ export async function verifyLiveTurns(
         priorities: ["quality", "speed"],
         name: "Mira",
         mandate: "Assist the owner in a fictional project.",
-        capabilities: [],
+        capabilities: behavior ? ["search", "analysis", "session"] : [],
+        autoReview: false,
+        decisionProvider: "off",
         paused: false,
       })
       .expect(200);
+
+    if (behavior) {
+      const { verifyLiveBehavior } = await import("./employee-behavior-live");
+      return await verifyLiveBehavior(
+        app,
+        db,
+        worker,
+        projectId,
+        behavior,
+        () => calls,
+        model,
+      );
+    }
 
     async function ask(label: string, text: string) {
       const start = Date.now();
@@ -94,18 +135,7 @@ export async function verifyLiveTurns(
           .send({ requestId: randomUUID(), text })
           .expect(201)
       ).body;
-      // Give the primary room to consult evidence or delegate before answering.
-      while (calls < ceiling && (await worker.one())) {
-        if (
-          (await db.employeeRun.findUniqueOrThrow({ where: { id: runId } }))
-            .status === "completed"
-        )
-          break;
-      }
-      const run = await db.employeeRun.findUniqueOrThrow({
-        where: { id: runId },
-        include: { work: true },
-      });
+      const run = await settleLiveRun(db, worker, runId);
       const messages: InboxMessage[] = (await api.get(root).expect(200)).body
         .messages;
       const owner = messages.find(
@@ -141,7 +171,7 @@ export async function verifyLiveTurns(
         expect(replies).toHaveLength(1);
         expect(replies[0]?.text.trim()).toBeTruthy();
       }
-      return { reaction, answer: replies[0]?.text.trim() };
+      return { reaction, answer: replies[0]?.text.trim(), reply: replies[0] };
     }
 
     // No emoji or tool is prescribed. Distinguish a quiet acknowledgement
@@ -156,6 +186,38 @@ export async function verifyLiveTurns(
     );
     expect(decision.reaction).toBeNull();
     expect(decision.answer).toMatch(/\b(7|seven|293)\b/i);
+    // The owner can give feedback on the actual provider answer. A lost
+    // receipt, a stale tab, and a removal must leave that answer intact.
+    const reply = decision.reply!;
+    const react = (reaction: string | null, expectedRevision: number) =>
+      api
+        .put(root + "/messages/" + reply.id + "/reaction")
+        .send({ reaction, expectedRevision });
+    const reactionStart = Date.now();
+    for (const [n, emoji] of ["👍", "❤️", null].entries()) {
+      const receipt = (await react(emoji, n).expect(200)).body;
+      expect(receipt).toEqual({
+        messageId: reply.id,
+        ownerReaction: emoji,
+        reactionRevision: n + 1,
+      });
+      expect((await react(emoji, n).expect(200)).body).toEqual(receipt);
+      await react("👎", n).expect(409);
+      const history: InboxMessage[] = (await api.get(root).expect(200)).body
+        .messages;
+      const currentReply = history.find((m) => m.id === reply.id);
+      expect(currentReply).toMatchObject({
+        role: "employee",
+        text: reply.text,
+        replyToId: reply.replyToId,
+        reactionRevision: n + 1,
+      });
+      expect(currentReply?.ownerReaction ?? null).toBe(emoji);
+    }
+    console.info("Owner feedback verified", {
+      ms: Date.now() - reactionStart,
+      changes: 3,
+    });
     const update = await ask(
       "correction",
       "Hold on, two extra technicians just arrived. We have to count them too. Does that change who gets in? Nobody has been contacted.",

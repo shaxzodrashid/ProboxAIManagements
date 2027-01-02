@@ -1,6 +1,6 @@
 {
   "name": "proboxai",
-  "version": "0.25.1",
+  "version": "0.26.0",
   "packageManager": "pnpm@10.13.1",
   "private": true,
   "description": "ProboxAI programmatic coding-session control plane",
@@ -59,7 +59,7 @@
     "rxjs": "^7.8.1",
     "sax": "1.6.1",
     "sharp": "0.35.5",
-    "ws": "^8.23.3",
+    "ws": "^8.23.4",
     "yauzl": "3.4.0"
   },
   "devDependencies": {

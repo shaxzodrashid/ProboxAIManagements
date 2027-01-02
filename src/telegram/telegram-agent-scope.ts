@@ -12,6 +12,7 @@ export async function agentScope(
   db: Tx,
   channelId: string,
   caller?: { actor: Scope; chatId: bigint },
+  deliveryRunId?: string,
 ) {
   const channel = await db.telegramAgentChannel.findFirst({
     where: {
@@ -41,7 +42,8 @@ export async function agentScope(
   });
   if (
     !channel ||
-    (await activeAgentChannel(db, channel.employeeId))?.id !== channelId
+    (await activeAgentChannel(db, channel.employeeId, deliveryRunId))?.id !==
+      channelId
   )
     throw unavailable();
   const { employee: e, chatId, employeeId } = channel;

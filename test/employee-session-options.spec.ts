@@ -12,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  captureDeletionVersions,
   projectPermissionConfig,
   verifyDeletionTargets,
 } from "../src/employees/employee-deletion-guard";
@@ -68,13 +69,17 @@ it("checks every approved path again before launch without following links or ex
     await symlink(dir, join(root, "alias"));
     await symlink(file, join(dir, "link"));
     const approved = new Date(Date.now() + 5000);
+    const versions = await captureDeletionVersions(root, ["src/old.ts"]);
     const verify = (path: string) =>
-      verifyDeletionTargets(root, ["src/old.ts", path], approved);
+      verifyDeletionTargets(root, ["src/old.ts", path], approved, [
+        ...versions,
+        versions[0]!,
+      ]);
     await expect(
-      verifyDeletionTargets(root, ["src/old.ts"], approved),
+      verifyDeletionTargets(root, ["src/old.ts"], approved, versions),
     ).resolves.toBeUndefined();
     await expect(
-      verifyDeletionTargets(root, ["src/old.ts"], null),
+      verifyDeletionTargets(root, ["src/old.ts"], null, versions),
     ).rejects.toThrow("Project file review changed");
     for (const path of [
       "alias/old.ts",
@@ -93,10 +98,19 @@ it("checks every approved path again before launch without following links or ex
     await expect(verify("src/linked.ts")).rejects.toThrow(
       "Project file review changed",
     );
+    await expect(
+      verifyDeletionTargets(root, ["src/old.ts"], approved, []),
+    ).rejects.toThrow();
+    // A changed file with the same size and a review time after both writes
+    // would pass a timestamp-only check.
+    await writeFile(file, "modified");
+    await expect(
+      verifyDeletionTargets(root, ["src/old.ts"], approved, versions),
+    ).rejects.toThrow();
     const later = new Date(approved.getTime() + 10000);
     await utimes(file, later, later);
     await expect(
-      verifyDeletionTargets(root, ["src/old.ts"], approved),
+      verifyDeletionTargets(root, ["src/old.ts"], approved, versions),
     ).rejects.toThrow("Project file review changed");
     expect(await realpath(file)).toBe(file);
   } finally {

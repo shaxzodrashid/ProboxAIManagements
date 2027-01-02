@@ -12,6 +12,7 @@ import type { PreparedFile } from "./employee-attachments";
 import type { InboxItem } from "./employee-conversation";
 import { fingerprint } from "./employee-contract";
 import { selectedChannel } from "./employee-channel-contract";
+import { noReplyRequested } from "./employee-method";
 import { waitTarget } from "./employee-calendar";
 import {
   saveMemory,
@@ -19,8 +20,19 @@ import {
   memoryVersion,
   savePersonalNotes,
 } from "./employee-memory";
-import { editReply } from "./employee-message-edit";
-import { requiredOutcomes, verifyOutcomes } from "./employee-outcomes";
+import {
+  onlyDocument,
+  recoveryInput,
+  RefreshDocument,
+  retryDocument,
+} from "./employee-document-recovery";
+import {
+  mergeOutcomes,
+  savedDraftReceipt,
+  requiredOutcomes,
+  verifyOutcomes,
+} from "./employee-outcomes";
+import { requiredFiles } from "./employee-deliverable-request";
 import { EmployeeModelError } from "./employee-model";
 import { memoryVisibility } from "./employee-sources";
 import { planningRows } from "./employee-planning";
@@ -178,7 +190,6 @@ async function changeGoal(
   });
   if (
     !prior ||
-    prior.status !== observed.status ||
     (stoppedRuns.includes(prior.status) &&
       !(prior.status === "completed" && g.action === "revise")) ||
     (prior.status !== "completed" && prior.policyRevision !== e.revision) ||
@@ -191,7 +202,64 @@ async function changeGoal(
     }))
   )
     throw new ConflictException("GOAL_CHANGED");
-  const step = prior.work.find((w) => w.key === g.stepKey);
+  const focus = (s.target as { focusRunId?: string } | null)?.focusRunId;
+  if (g.action === "revise" && s.run.message.replyToId) {
+    if (focus && focus !== prior.id)
+      throw new ConflictException("GOAL_CHANGED");
+    // An exact file quote narrows the scope even on a multi-output brief.
+    // A model-supplied key must never redirect it to a sibling document.
+    const quoted = await tx.employeeMessage.findFirst({
+      where: { id: s.run.message.replyToId, topicId: prior.topicId },
+      select: {
+        resultWork: {
+          select: { id: true, kind: true, key: true, runId: true },
+        },
+      },
+    });
+    const output = quoted?.resultWork;
+    if (
+      output?.kind === "document" &&
+      (output.runId !== prior.id ||
+        (g.stepKey && g.stepKey !== output.key) ||
+        (!g.stepKey && onlyDocument(prior.work)?.id !== output.id))
+    )
+      throw new ConflictException("GOAL_CHANGED");
+  }
+  const doc =
+    g.action === "revise" &&
+    !g.sessionChange &&
+    prior.deliveryChannel === "app" &&
+    s.run.deliveryChannel === "app" &&
+    (focus === prior.id || g.recoveryOf)
+      ? onlyDocument(prior.work)
+      : undefined;
+  const selected =
+    doc && (!g.stepKey || doc.key === g.stepKey) ? doc : undefined;
+  const stepKey = g.stepKey ?? selected?.key;
+  const step = prior.work.find((w) => w.key === stepKey);
+  const seen = observed.steps.find((w) => w.key === stepKey);
+  const moved =
+    prior.status !== observed.status ||
+    (selected &&
+      (!seen ||
+        seen.fence !== selected.fence ||
+        seen.state !== selected.state));
+  if (moved) {
+    if (
+      selected &&
+      !retryDocument(s.target) &&
+      e.revision === prior.policyRevision &&
+      ["done", "queued", "leased"].includes(selected.state)
+    )
+      throw new RefreshDocument(
+        prior.id,
+        prior.revision,
+        selected.key,
+        g.recoveryOf,
+      );
+    throw new ConflictException("GOAL_CHANGED");
+  }
+  if (g.recoveryOf && !selected) throw new ConflictException("GOAL_CHANGED");
   if (g.action === "answer" && s.run.message.replyToId) {
     const quoted = await tx.employeeMessage.findFirst({
       where: { id: s.run.message.replyToId, topicId: prior.topicId },
@@ -204,7 +272,7 @@ async function changeGoal(
       invalid();
   }
   if (
-    g.stepKey &&
+    stepKey &&
     (!step ||
       !observed.steps.some(
         (w) =>
@@ -259,7 +327,7 @@ async function changeGoal(
     return;
   }
   if (
-    (!g.stepKey &&
+    (!stepKey &&
       prior.work.some(
         (w) => w.artifactId || (w.kind === "session" && w.decision),
       )) ||
@@ -269,13 +337,42 @@ async function changeGoal(
         (step.state === "blocked" && step.kind !== "session")))
   )
     invalid();
+  const recovery =
+    g.recoveryOf && selected
+      ? await recoveryInput(
+          tx,
+          e,
+          s,
+          context,
+          refs,
+          g.recoveryOf,
+          prior,
+          selected.key,
+        )
+      : undefined;
+  if (recovery) await validateEvidence(tx, e, grants, refs);
   await tx.employeeMessage.update({
     where: { id: s.run.messageId },
     data: {
       topicId: prior.topicId,
-      replyToId: s.run.message.replyToId ?? prior.messageId,
+      replyToId:
+        s.run.message.replyToId ??
+        recovery?.receipt.messageId ??
+        prior.messageId,
     },
   });
+  // A standalone follow-up may already have a model-authored acceptance
+  // in its temporary topic. Keep its quote usable in the revised thread.
+  if (prior.topicId !== s.run.topicId)
+    await tx.employeeMessage.updateMany({
+      where: {
+        topicId: s.run.topicId,
+        replyToId: s.run.messageId,
+        role: "employee",
+        requestKey: s.runId + ":ack",
+      },
+      data: { topicId: prior.topicId },
+    });
   const next = await tx.employeeRun.update({
     where: { id: s.runId },
     data: {
@@ -283,19 +380,32 @@ async function changeGoal(
       lane: "work",
       initiativeId: prior.initiativeId,
       revision: prior.revision + 1,
+      // A standalone correction may discover its prior assignment only
+      // during goal inspection. Intersect both audiences at that point.
+      ...(prior.inboxOnly || prior.deliveryBindingId !== s.run.deliveryBindingId
+        ? { deliveryBindingId: null, deliveryChannel: "app", inboxOnly: true }
+        : {}),
     },
   });
   await queueBrief(
     tx,
     e,
     next,
-    s.run.message.text,
+    recovery
+      ? recovery.correction + "\n\nLatest owner request:\n" + s.run.message.text
+      : s.run.message.text,
     prior,
-    g.stepKey ? [g.stepKey] : undefined,
+    stepKey ? [stepKey] : undefined,
     refs,
-    { catalog, sessionChange: g.sessionChange, automatic: true },
+    {
+      catalog,
+      sessionChange: g.sessionChange,
+      automatic: true,
+      requiredOutcomes: requiredOutcomes(s.target),
+      requiredFiles: requiredFiles(s.target),
+    },
   );
-  return next;
+  return { next, recovery: recovery?.receipt };
 }
 
 function verifyDelivery(
@@ -309,6 +419,7 @@ function verifyDelivery(
   for (const d of deps) {
     if (d.state !== "done" || !keys.has(d.key)) invalid();
     const refs = sourceRefs(d.sourceRefs);
+    if (d.kind === "draft" && !savedDraftReceipt(d)) invalid();
     if (["task", "draft", "session", "document"].includes(d.kind)) {
       const type = d.kind === "document" ? "attachment" : d.kind;
       if (
@@ -360,16 +471,32 @@ export async function commitTurn(
   discoveries: PluginDiscoveries = new Map(),
 ) {
   await validateEvidence(tx, e, grants, refs);
+  const pinned = retryDocument(s.target);
+  if (
+    pinned &&
+    (!("answer" in response) ||
+      (!response.goal && !response.blocked) ||
+      (response.goal &&
+        (response.goal.action !== "revise" ||
+          response.goal.runId !== pinned.runId ||
+          response.goal.revision !== pinned.revision ||
+          response.goal.recoveryOf !== pinned.recoveryOf ||
+          (response.goal.stepKey &&
+            response.goal.stepKey !== pinned.stepKey))) ||
+      response.memory ||
+      response.resend ||
+      response.revisionIds)
+  )
+    throw new ConflictException("GOAL_CHANGED");
   const previous = await tx.employeeWork.findMany({
     where: { runId: s.runId, id: { not: s.id }, kind: { not: "progress" } },
   });
   const deps = previous.filter((w) => s.dependencies.includes(w.key));
-  const required = [
-    ...new Set([
-      ...requiredOutcomes(s.target),
-      ...("steps" in response ? (response.outcomes ?? []) : []),
-    ]),
-  ];
+  const required = mergeOutcomes(
+    requiredOutcomes(s.target),
+    "steps" in response ? (response.outcomes ?? []) : [],
+  );
+  const expectedFiles = requiredFiles(s.target);
   if (
     deps.length !== s.dependencies.length ||
     deps.some((w) => w.state !== "done")
@@ -384,6 +511,12 @@ export async function commitTurn(
     "channel" in response ? response.channel : undefined,
     context.delivery,
   );
+  if (
+    "answer" in response &&
+    response.goal?.recoveryOf &&
+    channel === "telegram"
+  )
+    throw new ConflictException("GOAL_CHANGED");
   if (context.allowNotes && response.notes?.length && !("memory" in response)) {
     await savePersonalNotes(
       tx,
@@ -401,7 +534,8 @@ export async function commitTurn(
     if (
       !context.allowReaction ||
       previous.length ||
-      (!("steps" in response) && (s.kind !== "route" || run.lane !== "chat"))
+      (!("steps" in response) &&
+        (context.acknowledged || s.kind !== "route" || run.lane !== "chat"))
     )
       invalid();
     await reactToMessage(
@@ -513,6 +647,7 @@ export async function commitTurn(
     const rows = planningRows(s, e, response, refs, previous, {
       acceptance,
       readOnly: context.readOnly,
+      ...(expectedFiles.length ? { requiredFiles: expectedFiles } : {}),
       ...(required.length ? { requiredOutcomes: required } : {}),
     });
     if (!rows) invalid();
@@ -539,6 +674,35 @@ export async function commitTurn(
         },
       },
     });
+  } else if ("silent" in response) {
+    if (
+      !context.allowReaction ||
+      context.acknowledged ||
+      previous.length ||
+      required.length ||
+      s.kind !== "route" ||
+      run.lane !== "chat" ||
+      trace.length ||
+      s.run.message.replyToId ||
+      s.run.message.role !== "owner" ||
+      !noReplyRequested(s.run.message.text) ||
+      (await tx.employeeAttachment.count({
+        where: { messageId: run.messageId },
+      }))
+    )
+      invalid();
+    await tx.employeeWork.update({
+      where: { id: s.id },
+      data: {
+        state: "done",
+        kind: "chat",
+        result: null,
+        leaseUntil: null,
+        sourceRefs: [],
+        target: { ...target, silent: true },
+        digest: fingerprint([run.messageId, "silent"]),
+      },
+    });
   } else if ("reaction" in response) {
     if (required.length) throw new ConflictException("DELIVERABLE_NOT_PLANNED");
     await tx.employeeWork.update({
@@ -559,14 +723,6 @@ export async function commitTurn(
       (!context.allowChanges || s.run.message.role !== "owner")
     )
       invalid();
-    if (
-      response.edit &&
-      (!context.allowChanges || !trace.includes("message.read"))
-    )
-      invalid();
-    const editReceipt = response.edit
-      ? await editReply(tx, s, e.id, response.edit, refs)
-      : undefined;
     const attached = await deliveredImages(tx, e, deps);
     verifyDelivery(deps, response, attached);
     const delivered = new Set(attached.values());
@@ -578,9 +734,8 @@ export async function commitTurn(
       : undefined;
     if (response.memory)
       await changeMemory(tx, e, grants, s, refs, response.memory);
-    if (response.goal)
-      run =
-        (await changeGoal(
+    const revised = response.goal
+      ? await changeGoal(
           tx,
           e,
           grants,
@@ -589,7 +744,9 @@ export async function commitTurn(
           refs,
           response.goal,
           catalog,
-        )) ?? run;
+        )
+      : undefined;
+    if (revised) run = revised.next;
     // Store source-dependent prose only on the work. Inbox reads rehydrate
     // it after checking every reference, including the delivered revision.
     const receipt = await notice(
@@ -600,14 +757,16 @@ export async function commitTurn(
       refs.length || files.length ? "" : response.answer,
       "employee",
       s.id,
-      channel,
+      revised && !run.deliveryBindingId ? "app" : channel,
     );
     mergeEvidence(
       refs,
       await attachTurnFiles(tx, e, grants, receipt.id, files),
     );
     const blocked = !!response.blocked;
-    if (!blocked)
+    // A revision transfers the commitment to _verify. Its acceptance
+    // message cannot satisfy a file delivery that still has to run.
+    if (!blocked && !revised)
       await verifyOutcomes(
         tx,
         required,
@@ -615,6 +774,7 @@ export async function commitTurn(
         receipt.id,
         run.topicId,
         run.messageId,
+        expectedFiles,
       );
     await tx.employeeWork.update({
       where: { id: s.id },
@@ -636,11 +796,20 @@ export async function commitTurn(
         target: {
           ...target,
           verifiedKeys: response.verifiedKeys ?? [],
+          ...(blocked
+            ? {
+                blockReason:
+                  response.blockReason ??
+                  (required.length
+                    ? "DELIVERY_UNVERIFIED"
+                    : "PREREQUISITE_MISSING"),
+              }
+            : {}),
           delivery: receipt.id,
           ...(resent ? { resent } : {}),
-          ...(editReceipt ? { editReceipt } : {}),
           ...(response.memory ? { memoryAction: response.memory.action } : {}),
           ...(response.goal ? { goal: response.goal } : {}),
+          ...(revised?.recovery ? { recovery: revised.recovery } : {}),
         },
       },
     });

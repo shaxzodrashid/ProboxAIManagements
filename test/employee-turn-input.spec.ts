@@ -71,6 +71,24 @@ describe("primary agent working context", () => {
     expect(reads.recent.every((o) => !o.repeated)).toBe(true);
   });
 
+  it("replaces a stale status while retaining other pages and goals", () => {
+    const reads = new TurnReads();
+    const first = { tool: "goal.inspect", runId: "g", offset: 0 };
+    reads.append({ tool: "goal.inspect", runId: "g" }, { stage: "verifying" });
+    reads.append({ ...first, offset: 12 }, { stage: "queued" });
+    reads.append({ ...first, runId: "other" }, { stage: "blocked" });
+    const fresh = { filesInChat: [{ name: "report.md" }] };
+    reads.append(first, fresh);
+    expect(reads.recent.map((o) => o.result)).toEqual([
+      { stage: "queued" },
+      { stage: "blocked" },
+      fresh,
+    ]);
+    expect(reads.trace).toHaveLength(4);
+    expect(reads.append(first, fresh)).toBe(true);
+    expect(reads.append(first, fresh)).toBe(false);
+  });
+
   it("preserves the brief, quote, latest read and original evidence during compaction", () => {
     const context = {
       event: { id: "now", replyToId: "reply" },

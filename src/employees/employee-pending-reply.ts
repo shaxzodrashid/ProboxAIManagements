@@ -8,8 +8,8 @@ export async function pendingOwnerReply(
   tx: Tx,
   run: Pick<EmployeeRun, "messageId" | "topicId" | "policyRevision">,
 ) {
-  const [reply] = await tx.$queryRaw<{ state: string }[]>`
-    SELECT w.state FROM "EmployeeMessage" m
+  const [reply] = await tx.$queryRaw<{ id: string }[]>`
+    SELECT w.id FROM "EmployeeMessage" m
     JOIN "EmployeeMessage" anchor ON anchor.id=m."replyToId" AND anchor."topicId"=m."topicId"
     JOIN "EmployeeRun" r ON r."messageId"=m.id
     JOIN "EmployeeWork" w ON w."runId"=r.id AND w.key='_route'
@@ -19,6 +19,6 @@ export async function pendingOwnerReply(
       AND r.status NOT IN ('cancelled','superseded','completed','stopping')
       AND w.kind='route' AND w.state IN ('queued','leased','blocked')
       AND (w.target->>'readOnly') IS DISTINCT FROM 'true'
-    LIMIT 1`;
-  return reply?.state;
+    ORDER BY m.sequence LIMIT 1`;
+  return reply?.id;
 }

@@ -133,6 +133,7 @@ export function planningRows(
     acceptance: string;
     readOnly: boolean;
     requiredOutcomes?: Outcome[];
+    requiredFiles?: import("./employee-deliverable-request").FileRequirement[];
   },
 ) {
   const required = requiredOutputs(step);

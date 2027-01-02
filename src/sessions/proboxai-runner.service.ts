@@ -11,6 +11,7 @@ import {
 } from "../employees/employee-tools";
 import { employeeExecutor } from "../employees/employee-session-policy";
 import type { ProjectChange } from "../employees/employee-project-files";
+import type { ProjectCheck } from "../employees/employee-project-check";
 import {
   runImageSession,
   type ImageAssignment,
@@ -73,6 +74,8 @@ import {
 export interface RunnerOptions {
   employeeProject?: boolean;
   projectChange?: ProjectChange;
+  projectCheck?: ProjectCheck;
+  projectBuild?: ProjectCheck;
   employeeExecution?: boolean;
   employeeImage?: ImageAssignment;
   employeeTool?: Delegation;
@@ -156,15 +159,25 @@ export class ProboxAiRunner implements OnModuleDestroy {
       ? workspacePaths(options.managedWorkspaceId)
       : null;
     if (
-      (options.employeeProject || options.projectChange) &&
+      (options.employeeProject ||
+        options.projectChange ||
+        options.projectCheck ||
+        options.projectBuild) &&
       (managed ||
         options.employeeExecution ||
         options.sandbox !== "read-only" ||
         !options.turnId ||
         !options.beforeSpawn ||
-        (options.projectChange && options.mode === "plan"))
+        ((options.projectCheck || options.projectBuild) &&
+          (!options.employeeProject ||
+            options.employeeTool ||
+            options.employeeImage)) ||
+        ((options.projectChange ||
+          options.projectCheck ||
+          options.projectBuild) &&
+          options.mode === "plan"))
     )
-      throw new Error("Invalid project file change scope");
+      throw new Error("Invalid project tool scope");
     if (options.employeeImage) {
       if (
         !this.plugins ||

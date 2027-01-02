@@ -1,5 +1,37 @@
 export type AgentChannel = "app" | "telegram";
 
+// This can only narrow the permitted audience. Quoted or ambiguous instructions
+// are never used to grant permission to share anything outside the inbox.
+export function appOnly(text: string) {
+  const line = text
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[’‘]/gu, "'")
+    .replace(/\s+/gu, " ");
+  // A specific in-app recipient is a delivery restriction even without
+  // the word "only". A request naming both channels still needs the owner's
+  // current Telegram binding and the ordinary per-message policy checks.
+  const inbox =
+    /\b(?:here,? in (?:this |the )?(?:app|inbox|proboxai)|(?:in|to) (?:my |the )?proboxai inbox)\b|(?:сюда|здесь|тут),? в приложени[еи](?:[.!?,\s]|$)|\bshu yer(?:da|ga),? ilova(?:da|ga)\b/u.test(
+      line,
+    );
+  return (
+    (inbox && !/(?:telegram|телеграм)/u.test(line)) ||
+    /\b(?:(?:only|just) (?:here|in (?:this |the )?(?:app|inbox|proboxai))|(?:app|inbox|proboxai) (?:only|alone)|keep (?:it|this|everything) (?:here|in (?:the )?(?:app|inbox|proboxai))|(?:no|not|without|never|don't|do not)\b[^.!?\n]{0,48}\btelegram)\b/u.test(
+      line,
+    ) ||
+    /\b(?:(?:only|just) (?:in |to )?this (?:chat|thread|conversation)|(?:this (?:chat|thread|conversation)|here) only|keep (?:it|this|everything) in this (?:chat|thread|conversation)|(?:never|don't|do not) (?:share|forward|send|post)(?: (?:it|this|anything|them))? (?:elsewhere|outside (?:this|the) (?:chat|thread|conversation)))\b/u.test(
+      line,
+    ) ||
+    /(?:только (?:здесь|тут|сюда|в приложении|в (?:этом )?чате|в (?:этот )?чат|в proboxai)|(?:не |без |никакого )[^.!?]{0,48}(?:телеграм|telegram))/u.test(
+      line,
+    ) ||
+    /(?:faqat (?:shu yer(?:da|ga)|shu chat(?:da|ga)|ilova(?:da|ga)|proboxai)|telegram(?:ga|da)? [^.!?]{0,32}(?:yuborma|jo'natma|emas))/u.test(
+      line,
+    )
+  );
+}
+
 export function isAgentChannel(value: unknown): value is AgentChannel {
   return value === "app" || value === "telegram";
 }

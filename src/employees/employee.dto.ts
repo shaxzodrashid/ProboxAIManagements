@@ -15,9 +15,13 @@ import {
   Max,
   Min,
   Matches,
+  Validate,
   ValidateIf,
   ValidateNested,
+  ValidatorConstraint,
+  ValidatorConstraintInterface,
 } from "class-validator";
+import { validStatusEmoji } from "../accounts/custom-status";
 import { priorities, type Priority } from "./employee-priorities";
 import { capabilities, Capability } from "./employee-contract";
 import { taskFilters, type TaskFilter } from "./employee-task-check";
@@ -242,6 +246,37 @@ export class EmployeeMessageDto {
   @Matches(/^[a-z][a-z0-9_-]{0,39}$/, { each: true })
   @ApiPropertyOptional({ type: [String] })
   impactKeys?: string[];
+}
+@ValidatorConstraint({ name: "ownerReaction", async: false })
+class OwnerReactionValidator implements ValidatorConstraintInterface {
+  validate(value: unknown) {
+    return value === null || validStatusEmoji(value);
+  }
+  defaultMessage() {
+    return "reaction must be one supported Unicode emoji sequence or null";
+  }
+}
+export class EmployeeReactionDto {
+  @Validate(OwnerReactionValidator)
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    minLength: 1,
+    maxLength: 32,
+    description:
+      "One Unicode emoji on this agent message. Send null to clear your reaction.",
+  })
+  reaction!: string | null;
+  @IsInt()
+  @Min(0)
+  @Max(2147483646)
+  @ApiProperty({
+    type: "integer",
+    minimum: 0,
+    maximum: 2147483646,
+    description: "Current reactionRevision from this agent message.",
+  })
+  expectedRevision!: number;
 }
 export const memoryCategories = [
   "finding",

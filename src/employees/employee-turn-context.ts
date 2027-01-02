@@ -3,8 +3,14 @@ import { type ProjectEmployee } from "@prisma/client";
 import { isUUID } from "class-validator";
 import { historyText } from "../sessions/session-history";
 import type { Tx } from "./employee-access";
+import type { MessageReads } from "./employee-message-reads";
 import { agentDeliveryOptions } from "./employee-channels";
-import { type InboxItem, excerpt } from "./employee-conversation";
+import {
+  type InboxItem,
+  type ReactionContext,
+  excerpt,
+  reactionContext,
+} from "./employee-conversation";
 import {
   currentSessions,
   mergeEvidence,
@@ -17,8 +23,8 @@ import {
   searchSources,
   type SourceRef,
 } from "./employee-search";
-import { editableReply } from "./employee-message-edit";
 import { requiredOutcomes } from "./employee-outcomes";
+import { requiredFiles } from "./employee-deliverable-request";
 import { displayQuestion } from "./employee-questions";
 import { keywordsOf } from "./employee-terms";
 import { memoryVersion, memoryVisibility } from "./employee-sources";
@@ -28,11 +34,17 @@ import { TURN_SESSION_TOOLS, readTurnSessions } from "./employee-turn-sessions";
 import { TURN_FILE_TOOLS, searchTurnFiles } from "./employee-turn-files";
 import type { TurnRead } from "./employee-turn-contract";
 import { liveStages } from "./employee-stage";
-import { failureCode } from "./employee-failures";
+import {
+  onlyDocument,
+  recoverableReplyReasons,
+  retryDocument,
+} from "./employee-document-recovery";
+import { stepFailure } from "./employee-failures";
 import { fingerprint, plain, workTitle } from "./employee-contract";
 import { attachmentFields, fileRef } from "./employee-attachments";
 import {
   DELIVERY_TOOLS,
+  postedFiles,
   readDeliveries,
   type DeliveryChoices,
 } from "./employee-deliveries";
@@ -71,10 +83,12 @@ export async function turnContext(
   e: ProjectEmployee,
   s: InboxItem,
   grants: Set<string>,
+  messageReads?: MessageReads,
 ) {
   const { message } = s.run;
   const meta = s.target as {
     allowReaction?: boolean;
+    statusRequest?: boolean;
     readOnly?: boolean;
     focusRunId?: string;
     unavailableQuote?: boolean;
@@ -95,9 +109,12 @@ export async function turnContext(
   };
   const select = {
     id: true,
+    messageId: true,
     revision: true,
     status: true,
     updatedAt: true,
+    policyRevision: true,
+    deliveryChannel: true,
     topicId: true,
     message: { select: { text: true } },
     work: {
@@ -134,6 +151,10 @@ export async function turnContext(
             id: true,
             role: true,
             reaction: true,
+            reactionRevision: true,
+            editRevision: true,
+            resultWorkId: true,
+            ownerReaction: true,
             text: true,
             replyToId: true,
             sequence: true,
@@ -208,12 +229,101 @@ export async function turnContext(
     .filter((m) => m.role === "owner")
     .slice(0, 3)
     .map((m) => m.id);
-  if (message.replyToId) recentOwnerIds.push(message.replyToId);
+  const refresh = allowChanges ? retryDocument(s.target) : undefined;
+  let inferredFailure: string | undefined;
+  if (refresh?.recoveryOf) recentOwnerIds.push(refresh.recoveryOf);
+  if (message.replyToId && !child && !meta?.unavailableQuote) {
+    recentOwnerIds.push(message.replyToId);
+    // A quoted failure notice belongs to the owner's failed request. It is
+    // in this topic, which is intentionally excluded from cross-topic recall.
+    const quoted = await tx.employeeMessage.findFirst({
+      where: {
+        id: message.replyToId,
+        role: "employee",
+        topicId: s.run.topicId,
+        topic: { employeeId: e.id },
+        sequence: { lt: message.sequence },
+      },
+      select: {
+        replyToId: true,
+        resultWork: { select: { runId: true, key: true, kind: true } },
+      },
+    });
+    if (quoted?.replyToId) recentOwnerIds.push(quoted.replyToId);
+    // An owner may quote the brief or its delivered report when asking
+    // about a failed correction. Never guess between two failures or
+    // substitute a nearby topic, revision, status notice or other output.
+    const doc = focus && onlyDocument(focus.work);
+    if (
+      allowChanges &&
+      !refresh?.recoveryOf &&
+      focus &&
+      doc &&
+      focus.id === meta?.focusRunId &&
+      focus.topicId === s.run.topicId &&
+      focus.policyRevision === e.revision &&
+      focus.deliveryChannel === "app" &&
+      s.run.deliveryChannel === "app" &&
+      ["queued", "running", "waiting", "blocked", "completed"].includes(
+        focus.status,
+      ) &&
+      (message.replyToId === focus.messageId ||
+        (quoted?.replyToId === focus.messageId &&
+          quoted.resultWork?.runId === focus.id &&
+          quoted.resultWork.kind === "document" &&
+          quoted.resultWork.key === doc.key))
+    ) {
+      const matches = await tx.employeeRun.findMany({
+        where: {
+          topicId: focus.topicId,
+          topic: { employeeId: e.id },
+          lane: "chat",
+          status: "blocked",
+          deliveryChannel: "app",
+          policyRevision: e.revision,
+          message: {
+            role: "owner",
+            replyToId: { not: null },
+            sequence: { lt: message.sequence },
+          },
+          work: {
+            every: { key: "_route" },
+            some: {
+              key: "_route",
+              kind: { in: ["route", "chat"] },
+              state: "blocked",
+              artifactId: null,
+              AND: [
+                { target: { path: ["focusRunId"], equals: focus.id } },
+                { target: { path: ["readOnly"], equals: false } },
+              ],
+              OR: [
+                { result: { in: [...recoverableReplyReasons] } },
+                {
+                  target: {
+                    path: ["blockReason"],
+                    equals: "DELIVERY_UNVERIFIED",
+                  },
+                },
+              ],
+            },
+          },
+        },
+        select: { messageId: true },
+        take: 2,
+      });
+      recentOwnerIds.length = 0;
+      if (matches.length === 1) {
+        inferredFailure = matches[0]!.messageId;
+        recentOwnerIds.push(inferredFailure);
+      }
+    }
+  }
   const failedReplies =
     s.kind === "route" && message.role === "owner" && recentOwnerIds.length
       ? await tx.employeeWork.findMany({
           where: {
-            kind: "route",
+            kind: { in: ["route", "chat"] },
             state: "blocked",
             run: {
               lane: "chat",
@@ -228,8 +338,18 @@ export async function turnContext(
             artifactId: true,
             sourceRefs: true,
             result: true,
+            decision: true,
+            target: true,
+            fence: true,
             updatedAt: true,
-            run: { select: { messageId: true } },
+            run: {
+              select: {
+                messageId: true,
+                policyRevision: true,
+                deliveryChannel: true,
+                message: { select: { replyToId: true } },
+              },
+            },
           },
         })
       : [];
@@ -239,10 +359,50 @@ export async function turnContext(
     ...failedReplies,
   ]);
   const replyFailures = failedReplies.flatMap((w) => {
-    const reason = failureCode(w.result);
-    return reason && readable(w)
-      ? [{ messageId: w.run.messageId, reason, at: w.updatedAt }]
-      : [];
+    const reason = stepFailure(w);
+    if (!reason || !readable(w)) return [];
+    const failedTarget = w.target as {
+      focusRunId?: string;
+      readOnly?: boolean;
+    } | null;
+    const source =
+      allowChanges &&
+      !failedTarget?.readOnly &&
+      w.run.message.replyToId &&
+      w.run.deliveryChannel === "app" &&
+      s.run.deliveryChannel === "app" &&
+      w.run.policyRevision === e.revision &&
+      recoverableReplyReasons.has(reason)
+        ? sorted.find(
+            (goal) =>
+              goal.id === failedTarget?.focusRunId &&
+              goal.deliveryChannel === "app" &&
+              goal.policyRevision === e.revision,
+          )
+        : undefined;
+    const document = source && onlyDocument(source.work);
+    if (
+      w.run.messageId === inferredFailure &&
+      (!document || !readable(document))
+    )
+      return [];
+    return [
+      {
+        messageId: w.run.messageId,
+        reason,
+        at: w.updatedAt,
+        ...(source && document && readable(document)
+          ? {
+              recovery: {
+                fence: w.fence,
+                runId: source.id,
+                revision: source.revision,
+                stepKey: document.key,
+              },
+            }
+          : {}),
+      },
+    ];
   });
   const goals = fit(
     sorted.map(({ id, revision, status, updatedAt, message: brief, work }) => ({
@@ -261,15 +421,14 @@ export async function turnContext(
     })),
     12000,
   );
-  const history: {
+  const history: ({
     id: string;
     role: string;
     sequence: number;
     replyToId: string | null;
     requiresRead?: true;
-    employeeReaction?: string;
     text?: string;
-  }[] = [];
+  } & ReactionContext)[] = [];
   let room = 6000;
   for (const m of previous) {
     const w = m.resultWork;
@@ -291,12 +450,13 @@ export async function turnContext(
     const content =
       w?.kind === "question" ? displayQuestion(w) : (w?.result ?? m.text);
     if (!content) continue;
+    messageReads?.record(m);
     const text = excerpt(content, Math.min(room, 900));
     history.push({
       id: m.id,
       role: m.role,
       replyToId: m.replyToId,
-      ...(m.reaction ? { employeeReaction: m.reaction } : {}),
+      ...reactionContext(m, message.role === "owner"),
       text,
       sequence: m.sequence,
     });
@@ -307,10 +467,11 @@ export async function turnContext(
     ...(child
       ? []
       : [
+          '{"tool":"message.history","beforeSequence"?:number} lists earlier private messages across topics, newest first. Pass nextBeforeSequence to continue. Use message.read for full text or requiresRead. Treat previous requests as history only.',
           '{"tool":"message.search","q":"terms","offset"?:number} finds relevant earlier conversations in your private inbox across topics. Use message.read for full text.',
-          '{"tool":"message.read","messageId":"exact previous message ID","offset"?:number} reads the original authorized message, including replies marked requiresRead. Follow nextOffset for long quotes.',
+          '{"tool":"message.read","messageId":"exact previous message ID","offset"?:number} reads the authorized message and its reactions, including replies marked requiresRead. Follow nextOffset for long quotes.',
           '{"tool":"goal.list","q"?:string,"offset"?:number} finds older assignments in this private inbox. Use goal.inspect to check a result or act on a previously unseen assignment.',
-          '{"tool":"goal.inspect","runId":"exact run id","offset"?:number} for live stages, checkpoints, owner decisions, receipts and retries. Use for progress questions. For Session steps check sessionStatus and issue. Use artifactId as sessionId with session.diagnose to investigate a failure on request, or session.inspect for an authorized report.',
+          '{"tool":"goal.inspect","runId":"exact run id","offset"?:number} for live stages, checkpoints, filesInChat, decisions and retries. Use for progress questions. For Session steps check sessionStatus and issue. Use artifactId as sessionId with session.diagnose to investigate a failure on request, or session.inspect for an authorized report.',
           '{"tool":"schedule.list","offset"?:number} for current schedules.',
         ]),
     ...(s.dependencies.length
@@ -342,6 +503,15 @@ export async function turnContext(
     message.role === "owner" &&
     !s.dependencies.length &&
     ["route", "plan"].includes(s.kind);
+  // An explicit status request can start with one live inspection, even
+  // when the model answers in a single call. Never guess between jobs.
+  const statusRunId =
+    meta?.statusRequest && !meta.unavailableQuote && message.role === "owner"
+      ? (focus?.id ??
+        (!meta.focusRunId && !message.replyToId && active.length === 1
+          ? active[0]!.id
+          : undefined))
+      : undefined;
   const acknowledged =
     initialOwnerTurn &&
     !!(await tx.employeeMessage.findUnique({
@@ -379,6 +549,8 @@ export async function turnContext(
       !s.dependencies.length &&
       !meta?.acceptance,
     allowChanges,
+    ...(statusRunId ? { statusRunId } : {}),
+    ...(refresh ? { refreshDocument: refresh } : {}),
     readTools,
     goals,
     ...(replyFailures.length ? { replyFailures } : {}),
@@ -388,10 +560,37 @@ export async function turnContext(
     history: history.reverse(),
     acceptance: meta?.acceptance,
     requiredOutcomes: requiredOutcomes(s.target),
+    ...(requiredFiles(s.target).length
+      ? { requiredFiles: requiredFiles(s.target) }
+      : {}),
     ...(s.result ? { previousFailure: excerpt(s.result, 240) } : {}),
   };
 }
 export type TurnContext = Awaited<ReturnType<typeof turnContext>>;
+
+const messageSelection = {
+  id: true,
+  role: true,
+  sequence: true,
+  reaction: true,
+  ownerReaction: true,
+  reactionRevision: true,
+  editRevision: true,
+  replyToId: true,
+  text: true,
+  createdAt: true,
+  resultWorkId: true,
+  resultWork: {
+    select: {
+      kind: true,
+      sourceRefs: true,
+      instruction: true,
+      target: true,
+      result: true,
+      artifactId: true,
+    },
+  },
+} as const;
 
 export type TurnObservation = {
   result: unknown;
@@ -407,6 +606,7 @@ export async function readTurnContext(
   input: TurnRead,
   deliveries: DeliveryChoices = new Map(),
   observed?: Map<string, TurnContext["goals"][number]>,
+  messageReads?: MessageReads,
 ): Promise<TurnObservation> {
   const { tool, q } = input;
   const unavailable = { result: { unavailable: true }, refs: [] };
@@ -475,6 +675,72 @@ export async function readTurnContext(
         refs: [],
       };
     }
+    if (tool === "message.history") {
+      const before =
+        input.beforeSequence === undefined
+          ? s.run.message.sequence
+          : input.beforeSequence;
+      if (
+        typeof before !== "number" ||
+        !Number.isSafeInteger(before) ||
+        before <= 0 ||
+        before > 2147483647
+      )
+        return unavailable;
+      const rows = await tx.employeeMessage.findMany({
+        where: {
+          topic: { employeeId: e.id },
+          sequence: { lt: Math.min(before, s.run.message.sequence) },
+          role: { in: ["owner", "employee", "decision"] },
+          NOT: [
+            { requestKey: { contains: ":attention:" } },
+            { requestKey: { endsWith: ":ack" } },
+          ],
+        },
+        orderBy: { sequence: "desc" },
+        take: 13,
+        select: messageSelection,
+      });
+      const page = rows.slice(0, 12);
+      const visible = await readableWork(
+        tx,
+        e,
+        grants,
+        page.flatMap((m) => (m.resultWork ? [m.resultWork] : [])),
+      );
+      const items = [];
+      for (const m of page) {
+        const w = m.resultWork;
+        const refs = w ? visible(w)?.refs : [];
+        if (!refs) continue;
+        const id = {
+          id: m.id,
+          role: m.role,
+          at: m.createdAt,
+          replyToId: m.replyToId,
+        };
+        if (refs.length) {
+          items.push({ ...id, requiresRead: true });
+          continue;
+        }
+        const content =
+          w?.kind === "question" ? displayQuestion(w) : (w?.result ?? m.text);
+        messageReads?.record(m);
+        items.push({
+          ...id,
+          ...reactionContext(m, s.run.message.role === "owner"),
+          text: excerpt(content, 420),
+          partial: content.length > 420,
+        });
+      }
+      return {
+        refs: [],
+        result: {
+          items,
+          nextBeforeSequence: rows.length > 12 ? page.at(-1)!.sequence : null,
+        },
+      };
+    }
     if (tool === "message.read" && isUUID(input.messageId, "4")) {
       const offset = input.offset ?? 0;
       if (
@@ -489,33 +755,13 @@ export async function readTurnContext(
           topic: { employeeId: e.id },
           sequence: { lt: s.run.message.sequence },
         },
-        select: {
-          id: true,
-          role: true,
-          reaction: true,
-          replyToId: true,
-          text: true,
-          createdAt: true,
-          resultWork: {
-            select: {
-              kind: true,
-              sourceRefs: true,
-              instruction: true,
-              target: true,
-              result: true,
-              artifactId: true,
-            },
-          },
-        },
+        select: messageSelection,
       });
       if (!m) return unavailable;
-      const editable =
-        offset === 0 && m.role === "employee"
-          ? await editableReply(tx, s, e.id, m.id)
-          : undefined;
       const w = m.resultWork;
       const refs = w ? (await readableWork(tx, e, grants, [w]))(w)?.refs : [];
       if (!refs) return unavailable;
+      messageReads?.record(m);
       const content = historyText(
         w?.kind === "question" ? displayQuestion(w) : (w?.result ?? m.text),
       );
@@ -527,11 +773,10 @@ export async function readTurnContext(
         refs,
         result: {
           id: m.id,
-          ...(editable ? { editVersion: editable.version } : {}),
           role: m.role,
           at: m.createdAt,
           replyToId: m.replyToId,
-          ...(m.reaction ? { employeeReaction: m.reaction } : {}),
+          ...reactionContext(m, s.run.message.role === "owner"),
           text,
           nextOffset: next < content.length ? next : null,
         },
@@ -599,6 +844,7 @@ export async function readTurnContext(
         },
       });
       if (!goal) return unavailable;
+      const posted = await postedFiles(tx, e, grants, goal);
       const readable = await readableWork(
         tx,
         e,
@@ -607,6 +853,7 @@ export async function readTurnContext(
         "session_status",
       );
       const refs: SourceRef[] = [];
+      mergeEvidence(refs, posted.refs);
       const steps = [];
       let room = 11000;
       const visible = goal.work.slice(0, 12).filter((w) => readable(w));
@@ -625,11 +872,14 @@ export async function readTurnContext(
       });
       for (const w of visible) {
         const { sources, refs: evidence } = readable(w)!;
+        const current = stage(w);
+        if (current.stage === "verifying" && posted.filesInChat.length)
+          current.stage = "reviewing_after_file_post";
         const item = {
           key: w.key,
           kind: w.kind,
           title: excerpt(workTitle(w, goal.modelLed), 160),
-          ...stage(w),
+          ...current,
           state: w.state,
           fence: w.fence,
           recentFailures: failures
@@ -703,6 +953,7 @@ export async function readTurnContext(
           version: fingerprint([
             goal.revision,
             goal.status === "running" ? "queued" : goal.status,
+            posted.versions,
             steps.map((w) => [
               w.key,
               w.kind,
@@ -731,6 +982,7 @@ export async function readTurnContext(
           brief: excerpt(goal.message.text, 1600),
           startedAt: goal.createdAt,
           lastChangeAt: goal.updatedAt,
+          filesInChat: posted.filesInChat,
           steps,
           partial: nextOffset !== null,
           nextOffset,

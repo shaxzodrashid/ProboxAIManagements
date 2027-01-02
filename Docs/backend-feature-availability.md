@@ -2,7 +2,7 @@
 
 Generated from package.json and backend-release-catalog.json. Run `pnpm release:docs` to update; `pnpm release:check` verifies consistency.
 
-Current package release: **0.25.1**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
+Current package release: **0.26.0**. Dev prereleases are progress snapshots, not production deployments. URL compatibility remains **/api/v1**.
 
 Baseline package snapshot: 0.1.0 at commit `31fdd5a9d9a9bf19d6268c24504496bb54b75e2a`. Observed package snapshot only. Legacy feature introduction versions and release/deployment history are unknown.
 
@@ -89,18 +89,22 @@ Available since refers to the first tracked Git release containing this bounded 
 | Project-scoped Context plugin with read-only overview, search, source reads and timelines   | 0.7.0           | supported  | [Contract](../Docs/project-plugins.md)                         |
 | Profile audiences, directed contacts and private aliases                                    | 0.2.0-dev.1     | supported  | [Contract](../Docs/profile-picker-contracts.md)                |
 | Self birthday and independently authorized date parts                                       | 0.2.0-dev.1     | foundation | [Contract](../Docs/profile-privacy-foundations.md)             |
-| Owner-scoped send receipts, acknowledgements and versioned private reply edits              | 0.25.0          | supported  | [Contract](../Docs/project-employee.md)                        |
+| Owner-scoped send receipts and acknowledgements                                             | 0.25.0          | supported  | [Contract](../Docs/project-employee.md)                        |
+| Pinned Telegram recipients, inbox-only delivery and per-message status                      | 0.26.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Receipt checks for declared outcomes and explicit PDF requests                              | 0.25.0          | foundation | [Contract](../Docs/proactive-agent-conversation.md)            |
 | Scoped project edits and exact owner approval for protected moves to Trash                  | 0.25.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Permission-checked inbox snapshots, image thumbnails and video posters                      | 0.23.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Durable failure explanations and updates after recovery                                     | 0.25.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | One-time waits that resume an assignment after a deadline and its prerequisites             | 0.21.0          | supported  | [Contract](../Docs/project-employee.md)                        |
+| Optional isolated project builds and offline browser checks                                 | 0.26.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Ordered corrections to queued and running Sessions with per-instruction receipts            | 0.24.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Personal notes with authorship, categories and source access checks                         | 0.22.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Opt-in project plugin calls with member connections and single-call reviews                 | 0.22.0          | supported  | [Contract](../Docs/project-plugins.md)                         |
 | One primary model with private delegation, relevant memory and two work priorities          | 0.20.0          | supported  | [Contract](../Docs/project-employee.md)                        |
+| Two-way private reactions and corrections in separate replies                               | 0.26.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | On-demand status and model-selected updates for long assignments                            | 0.20.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Optional Decisions filtering for progress reviews after subagent findings                   | 0.21.0          | supported  | [Contract](../Docs/employee-decisions.md)                      |
+| Project path receipts and version checks for reviewed file changes                          | 0.26.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Session follow-ups and recovery from eligible Image Editor failures                         | 0.21.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Automatic launch of delegated Sessions within workspace permissions                         | 0.21.0          | supported  | [Contract](../Docs/project-employee.md)                        |
 | Opt-in private Telegram conversations with project agents, files, questions and approvals   | 0.21.0          | supported  | [Contract](../Docs/project-employee.md)                        |
@@ -165,6 +169,7 @@ Available since refers to the first tracked Git release containing this bounded 
 
 ## Release references
 
+- **0.26.0**: `refs/tags/v0.26.0`, production, deployment-unverified.
 - **0.25.1**: `refs/tags/v0.25.1`, production, deployment-unverified.
 - **0.25.0**: `refs/tags/v0.25.0`, production, deployment-unverified.
 - **0.24.0**: `refs/tags/v0.24.0`, production, deployment-unverified.

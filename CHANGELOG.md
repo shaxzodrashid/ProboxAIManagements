@@ -1,5 +1,17 @@
 # Backend changelog
 
+## 0.26.0 — Private reactions and verified project work
+
+- Owners can add, change and remove [private reactions](Docs/project-employee.md#two-way-emoji-reactions).
+  Corrections and recovery notices arrive as separate messages, preserving the original reply.
+- Runs and schedules retain the authorized Telegram destination. The inbox
+  shows delivery status and keeps ambiguous historical deliveries private.
+- Agents recheck project paths and file versions before applying reviewed
+  changes. Linux runners can opt into isolated builds and offline browser checks.
+- Updated the WebSocket dependency to `ws` 8.23.4. The [app2 rollout](Docs/release-0.26.0-rollout.md)
+  upgrades v0.25.1 with six migrations and keeps Session CLI 0.179.0.
+  Update the matching frontend before reopening intake.
+
 ## 0.25.1 — Delegated project Sessions on Linux
 
 - The read-only project shell can start the selected CLI helper on Linux.

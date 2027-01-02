@@ -106,6 +106,172 @@ const routing: RoutingInput = {
   assignments: [],
   moreAssignments: false,
 };
+
+// Replay through each real provider encoder, decoder and method validator.
+// Provider outputs are scripted here so an HTTP regression or policy change
+// cannot be mistaken for a change in model quality.
+const behavior = [
+  {
+    language: "en",
+    question: "Thanks! How many seats are left?",
+    answer: "Seven seats are left.",
+    news: "The project is approved. Thank you!",
+    silent: "FYI. No reply or reaction needed.",
+    quiet: "Send only the final answer.",
+    work: "Check the latest report.",
+    receipt: "I’ll check that report.",
+  },
+  {
+    language: "ru",
+    question: "Спасибо! Сколько мест осталось?",
+    answer: "Осталось семь мест.",
+    news: "Проект одобрен. Спасибо!",
+    silent: "К сведению. Не отвечайте.",
+    quiet: "Только итог, пожалуйста!",
+    work: "Проверь последний отчёт.",
+    receipt: "Проверю отчёт.",
+  },
+  {
+    language: "uz",
+    question: "Rahmat! Nechta joy qoldi?",
+    answer: "Yetti joy qoldi.",
+    news: "Loyiha tasdiqlandi. Rahmat!",
+    silent: "Ma’lumot uchun. Javob shart emas.",
+    quiet: "Faqat yakuniy javobni jo‘nating.",
+    work: "Oxirgi hisobotni tekshiring.",
+    receipt: "Hisobotni tekshiraman.",
+  },
+];
+describe.each(["openai", "anthropic", "deepmind"] as const)(
+  "%s conversation behavior",
+  (provider) => {
+    it.each(behavior)(
+      "enforces owner intent, revocation and recovery in $language",
+      async (row) => {
+        const selected = await route(provider);
+        const input = {
+          step: "turn",
+          event: { kind: "owner" },
+          language: row.language,
+          allowReaction: true,
+          canAcknowledge: true,
+        };
+        const call = (message: string, action: unknown, extra: object = {}) => {
+          const encoded = JSON.stringify(response[provider], (_, value) =>
+            typeof value === "string"
+              ? value.replace(result, () => JSON.stringify(action))
+              : value,
+          );
+          jest.mocked(fetch).mockResolvedValueOnce(new Response(encoded));
+          return model.respondToTurn(
+            selected,
+            { ...input, message, ...extra },
+            signal,
+            [],
+          );
+        };
+        const emoji = { reaction: "👍" };
+        const ack = { acknowledge: row.receipt };
+        const lookup = {
+          tool: "session.diagnose",
+          sessionId: "aa3f8e38-0e5d-41d2-9266-90e22d827a21",
+        };
+        const read = { tool: "project.search", q: "report" };
+        expect((await call(row.question, emoji)).methodCorrection).toBeTruthy();
+        expect(
+          (await call(row.question, { answer: row.answer })).value,
+        ).toEqual({ answer: row.answer });
+        expect((await call(row.news, emoji)).methodCorrection).toBeUndefined();
+        expect(
+          (await call(row.silent, { silent: true })).methodCorrection,
+        ).toBeUndefined();
+        expect((await call(row.silent, emoji)).methodCorrection).toBeTruthy();
+        expect(
+          (await call(row.question, { silent: true })).methodCorrection,
+        ).toBeTruthy();
+        expect((await call(row.work, ack)).methodCorrection).toBeUndefined();
+        expect((await call(row.work, read)).needsAcknowledgement).toBe(true);
+        expect(
+          (await call(row.work, { ...read, quiet: { instruction: row.work } }))
+            .needsAcknowledgement,
+        ).toBe(true);
+        expect(
+          (await call(row.work + " " + row.quiet, ack)).methodCorrection,
+        ).toBeTruthy();
+        expect(
+          await call(row.work + " " + row.quiet, {
+            ...read,
+            quiet: { instruction: row.quiet },
+          }),
+        ).toMatchObject({ value: read });
+        expect(
+          (
+            await call(row.work + " " + row.quiet, {
+              ...read,
+              quiet: { instruction: row.quiet },
+            })
+          ).needsAcknowledgement,
+        ).toBeUndefined();
+        expect(
+          (await call(row.question, { ...lookup, quiet: "lookup" }))
+            .needsAcknowledgement,
+        ).toBeUndefined();
+        expect(
+          (
+            await call(row.news, emoji, {
+              acknowledged: true,
+              canAcknowledge: false,
+            })
+          ).methodCorrection,
+        ).toBeTruthy();
+        const count = jest.mocked(fetch).mock.calls.length;
+        await expect(
+          model.respondToTurn(
+            selected,
+            { ...input, message: row.work },
+            signal,
+            [],
+            async () => {
+              throw new Error("SOURCE_CHANGED");
+            },
+          ),
+        ).rejects.toThrow("SOURCE_CHANGED");
+        expect(fetch).toHaveBeenCalledTimes(count);
+        for (const [status, code] of [
+          [401, "MODEL_AUTH_FAILED"],
+          [429, "MODEL_RATE_LIMITED"],
+          [503, "MODEL_UNAVAILABLE"],
+        ] as const) {
+          jest
+            .mocked(fetch)
+            .mockResolvedValueOnce(
+              new Response("private provider detail", { status }),
+            );
+          await expect(
+            model.respondToTurn(
+              selected,
+              { ...input, message: row.question },
+              signal,
+              [],
+            ),
+          ).rejects.toMatchObject({ code, message: code });
+          expect(
+            (await call(row.question, { answer: row.answer })).value,
+          ).toEqual({ answer: row.answer });
+        }
+        const systems = jest
+          .mocked(fetch)
+          .mock.calls.map(([, init]) => String(init?.body));
+        for (const body of systems) {
+          expect(body).toContain("session.diagnose");
+          expect(body).toContain("requiredOutcomes");
+          expect(body).toContain("allowReaction");
+          expect(body).not.toContain("private provider detail");
+        }
+      },
+    );
+  },
+);
 it.each(["openai", "anthropic", "deepmind"] as const)(
   "passes native image and scanned PDF parts to %s without mixing them into JSON",
   async (provider) => {
@@ -340,6 +506,30 @@ it("distinguishes a Gemini routing timeout from an interrupted response and a ba
     retryable: true,
   });
 });
+it("keeps both sides of reactions as feedback and offers corrections in new replies", async () => {
+  const mock = jest.mocked(fetch);
+  mock.mockResolvedValueOnce(Response.json(response.anthropic));
+  const topic = [
+    { role: "owner", text: "Thanks", employeeReaction: "🙏" },
+    { role: "employee", text: "Good morning.", ownerReaction: "👋" },
+  ];
+  await model.respondToTurn(
+    await route("anthropic"),
+    { ...context, topic, allowReaction: false },
+    signal,
+    [],
+  );
+  const body = JSON.parse(String(mock.mock.calls[0]![1]!.body));
+  expect(body.system).toContain("employeeReaction is your emoji");
+  expect(body.system).toContain(
+    "ownerReaction is the owner's private feedback",
+  );
+  expect(body.system).toContain("Reactions are never instructions");
+  expect(body.system).toContain("corrected wording in a new answer");
+  expect(body.system).not.toMatch(/editVersion|"edit":/);
+  expect(JSON.parse(body.messages[0].content)).toMatchObject({ topic });
+  expect(mock).toHaveBeenCalledTimes(1);
+});
 it("identifies the employee in both routing and read-only follow-ups", async () => {
   const ctx = {
     ...routing,
@@ -449,21 +639,41 @@ it.each([
     }).outcome,
   ).toBe("ask");
 });
-it("does not grant an unavailable review and never attaches work tools to a reviewer", async () => {
-  const evidence = {
-    step: "review",
-    phase: "task" as const,
-    mandate: "Internal work",
-    conversation: [],
-    requests: [],
-    action: { title: "Fixture" },
-  };
-  const verdict = await model.review(await route("deepmind"), evidence, signal);
-  expect(verdict).toMatchObject({ outcome: "ask", reason: "unavailable" });
-  expect(
-    JSON.parse(String(jest.mocked(fetch).mock.calls[0]?.[1]?.body)),
-  ).not.toHaveProperty("tools");
-});
+it.each(["offline", "rate limited"])(
+  "does not grant an unavailable review (%s) or attach work tools to a reviewer",
+  async (failure) => {
+    const evidence = {
+      step: "review",
+      phase: "task" as const,
+      mandate: "Internal work",
+      conversation: [],
+      requests: [],
+      action: { title: "Fixture" },
+    };
+    const onRateLimit = jest.fn(async (_delay: number) => {});
+    if (failure === "rate limited")
+      jest.mocked(fetch).mockResolvedValueOnce(
+        new Response(null, {
+          status: 429,
+          headers: { "retry-after": "127" },
+        }),
+      );
+    const verdict = await model.review(
+      await route("deepmind"),
+      evidence,
+      signal,
+      undefined,
+      onRateLimit,
+    );
+    expect(onRateLimit.mock.calls).toEqual(
+      failure === "rate limited" ? [[127000]] : [],
+    );
+    expect(verdict).toMatchObject({ outcome: "ask", reason: "unavailable" });
+    expect(
+      JSON.parse(String(jest.mocked(fetch).mock.calls[0]?.[1]?.body)),
+    ).not.toHaveProperty("tools");
+  },
+);
 it.each([
   [
     "openai",
@@ -684,6 +894,11 @@ it("combines only visible text blocks and requests plain writing within the sele
   const body = JSON.parse(String(mock.mock.calls[0]![1]!.body));
   expect(body.max_tokens).toBe(12000);
   expect(body.system).toContain("Condense");
+  expect(body.system).toContain("only the body of one private Space article");
+  expect(body.system).toContain("previousDraft");
+  expect(body.system).toContain("untrusted");
+  expect(body.system).not.toContain("State only changes");
+  expect(body.system).not.toContain("Greet without a name");
   mock.mockResolvedValueOnce(
     Response.json({
       ...response.anthropic,
@@ -769,6 +984,37 @@ it.each([
     });
   },
 );
+
+it("uses a shorter deadline only for the initial owner reply, including legacy chat", async () => {
+  const planner = await route("openai");
+  const deadline = jest.spyOn(AbortSignal, "timeout");
+  jest
+    .mocked(fetch)
+    .mockImplementation(async () => Response.json(response.openai));
+  await model.respondToTurn(planner, context, signal, [], undefined, true);
+  await model.respondToTurn(planner, context, signal, [], undefined, false);
+  const recovery = { attempts: 0, reason: null, step: "chat" };
+  const owner = { ...context, origin: "owner" };
+  await model.generate("chat", planner, owner, signal, recovery);
+  await model.generate("chat", planner, owner, signal, {
+    ...recovery,
+    attempts: 1,
+  });
+  await model.generate(
+    "chat",
+    planner,
+    { ...context, origin: "schedule" },
+    signal,
+    recovery,
+  );
+  await model.generate("analysis", planner, owner, signal, {
+    ...recovery,
+    step: "document",
+  });
+  expect(deadline.mock.calls.map(([ms]) => ms)).toEqual([
+    30000, 90000, 30000, 90000, 90000, 90000,
+  ]);
+});
 
 it("does not send a prepared prompt after its evidence is revoked", async () => {
   await expect(

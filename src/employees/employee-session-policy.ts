@@ -256,7 +256,10 @@ export async function employeeSessionAuthority(
   const target = sessionTarget(step.target);
   if (
     !canDelegateSession(grants, target.jobId) ||
-    (target.deletePaths && !grants.has("projects.files.delete")) ||
+    (target.deletePaths &&
+      (!grants.has("projects.files.delete") ||
+        !grants.has("projects.files.read") ||
+        step.deletionVersions.length !== target.deletePaths.length)) ||
     (admissionFence !== undefined &&
       !(await assignedSessionTask(tx, e, target.taskId)))
   )
@@ -266,7 +269,16 @@ export async function employeeSessionAuthority(
     throw new ForbiddenException(
       "Unrestricted execution requires owner confirmation",
     );
-  if (step.digest !== assignmentDigest(target, step.instruction, tool))
+  if (
+    step.digest !==
+    assignmentDigest(
+      target,
+      step.instruction,
+      tool,
+      undefined,
+      step.deletionVersions,
+    )
+  )
     throw new ForbiddenException("Employee Session assignment changed");
   if (
     (target.attachmentIds?.length || target.deletePaths?.length) &&

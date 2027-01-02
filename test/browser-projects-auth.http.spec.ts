@@ -9,6 +9,21 @@ import {
 } from "./support/frontend-session-harness";
 
 describe("project browser allowlist", () => {
+  it("limits agent message feedback to PUT on one project message", () => {
+    const base = `projects/${randomUUID()}/employee/messages`;
+    const message = `${base}/${randomUUID()}`;
+    for (const verb of ["GET", "POST", "PUT", "PATCH", "DELETE"]) {
+      expect(browserProxyAllowed(verb, message + "/reaction")).toBe(
+        verb === "PUT",
+      );
+      expect(browserProxyAllowed(verb, message + "/reaction/extra")).toBe(
+        false,
+      );
+      expect(browserProxyAllowed(verb, base + "/latest/reaction")).toBe(false);
+      expect(browserProxyAllowed(verb, message + "/edit")).toBe(false);
+      expect(browserProxyAllowed(verb, message)).toBe(verb === "GET");
+    }
+  });
   it("exposes only the App Server controls by method and UUID scope", () => {
     const session = `sessions/${randomUUID()}`;
     const turn = `${session}/turns/${randomUUID()}`;

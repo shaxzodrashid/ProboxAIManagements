@@ -11,7 +11,7 @@ export const sessionFailures: ReadonlySet<string> = new Set([
 
 // Only expose known status codes to model context. A work result may
 // contain private evidence, a draft or a rejected proposal.
-const reasons = new Set([
+export const failureReasons: ReadonlySet<string> = new Set([
   "MODEL_UNCONFIGURED",
   "MODEL_REQUEST_REJECTED",
   "MODEL_AUTH_FAILED",
@@ -22,10 +22,15 @@ const reasons = new Set([
   "MODEL_PLAN_INVALID",
   "MODEL_NO_PROGRESS",
   "MODEL_CONTEXT_TOO_LONG",
+  "GOAL_CHANGED",
+  "RESOURCE_NOT_FOUND",
+  "PREREQUISITE_MISSING",
+  "DELIVERY_UNVERIFIED",
   "MODEL_JSON_INVALID",
   "MODEL_OUTPUT_TOO_LONG",
   "MODEL_OUTPUT_TRUNCATED",
   "CALL_BUDGET_EXHAUSTED",
+  "CONTEXT_BUDGET_EXHAUSTED",
   "DAILY_BUDGET_EXHAUSTED",
   "EMPLOYEE_EXECUTOR_UNAVAILABLE",
   "SESSION_SELECTION_UNAVAILABLE",
@@ -68,16 +73,29 @@ const reasons = new Set([
   "OWNER_DESIGN_LINK_REQUIRED",
 ]);
 export function failureCode(result: string | null) {
-  return result && reasons.has(result) ? result : null;
+  return result && failureReasons.has(result) ? result : null;
+}
+
+// For owner-facing blocked answers the work result holds the original prose.
+// Keep a separate, bounded classification for status, recovery and telemetry.
+export const replyBlockReasons = [
+  "RESOURCE_NOT_FOUND",
+  "PREREQUISITE_MISSING",
+  "DELIVERY_UNVERIFIED",
+] as const;
+export function replyBlockReason(target: unknown) {
+  const reason = (target as { blockReason?: unknown } | null)?.blockReason;
+  return replyBlockReasons.find((value) => reason === value);
 }
 
 export function stepFailure(step: {
   decision: string | null;
+  target?: unknown;
   result: string | null;
 }) {
   if (step.decision === "auto_denied") return "AUTO_DENIED";
   if (step.decision === "deny") return "OWNER_DECLINED";
-  return failureCode(step.result);
+  return replyBlockReason(step.target) ?? failureCode(step.result);
 }
 
 export function planningFacts(

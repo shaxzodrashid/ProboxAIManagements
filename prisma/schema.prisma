@@ -2121,12 +2121,24 @@ model LibraryInspection {
   @@unique([projectId, revisionId])
 }
 
+// A provider limit applies across this agent's conversations on one route.
+// Keep it independent of message cancellation, manual retries or restarts.
+model EmployeeModelCooldown {
+  employeeId String
+  model      String
+  until      DateTime        @db.Timestamptz(3)
+  employee   ProjectEmployee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@id([employeeId, model])
+}
+
 model ProjectEmployee {
+  modelCooldowns   EmployeeModelCooldown[]
   telegramChannels TelegramAgentChannel[]
   // Null inherits the installation policy. An explicit "off" always wins.
   decisionProvider String?
-  decisionFallback Boolean                @default(true)
-  decisionReview   Boolean                @default(false)
+  decisionFallback Boolean                 @default(true)
+  decisionReview   Boolean                 @default(false)
 
   inboxClock   EmployeeInboxClock?
   avatar       String                @default("orbit") @db.VarChar(72)
@@ -2243,25 +2255,28 @@ model EmployeeTopic {
 }
 
 model EmployeeMessage {
-  editRevision Int                  @default(0)
-  reaction     String?              @db.VarChar(32)
-  language     String               @default("en")
-  resultWorkId String?
-  resultWork   EmployeeWork?        @relation(fields: [resultWorkId], references: [id], onDelete: SetNull)
-  timezone     String               @default("UTC")
-  id           String               @id @default(uuid())
-  topicId      String
-  sequence     Int                  @unique @default(autoincrement())
-  role         String
-  authorName   String
-  text         String
-  replyToId    String?
-  requestKey   String               @unique
-  inputHash    String?
-  createdAt    DateTime             @default(now()) @db.Timestamptz(3)
-  topic        EmployeeTopic        @relation(fields: [topicId], references: [id], onDelete: Cascade)
-  run          EmployeeRun?
-  attachments  EmployeeAttachment[]
+  telegramStatus   String?
+  editRevision     Int                  @default(0)
+  reaction         String?              @db.VarChar(32)
+  ownerReaction    String?              @db.VarChar(32)
+  reactionRevision Int                  @default(0)
+  language         String               @default("en")
+  resultWorkId     String?
+  resultWork       EmployeeWork?        @relation(fields: [resultWorkId], references: [id], onDelete: SetNull)
+  timezone         String               @default("UTC")
+  id               String               @id @default(uuid())
+  topicId          String
+  sequence         Int                  @unique @default(autoincrement())
+  role             String
+  authorName       String
+  text             String
+  replyToId        String?
+  requestKey       String               @unique
+  inputHash        String?
+  createdAt        DateTime             @default(now()) @db.Timestamptz(3)
+  topic            EmployeeTopic        @relation(fields: [topicId], references: [id], onDelete: Cascade)
+  run              EmployeeRun?
+  attachments      EmployeeAttachment[]
 
   @@index([topicId, sequence])
 }
@@ -2290,6 +2305,8 @@ model EmployeeAttachment {
 
 model EmployeeRun {
   deliveryChannel    String                  @default("app")
+  deliveryBindingId  String?
+  inboxOnly          Boolean                 @default(false)
   telegramDeliveries TelegramAgentDelivery[]
   progressDueAt      DateTime?               @db.Timestamptz(3)
   modelLed           Boolean                 @default(true) @map("pro")
@@ -2358,12 +2375,13 @@ model EmployeeIssueReport {
   generation         Int          @default(1)
   reportedGeneration Int          @default(0)
   attempts           Int          @default(0)
-  dueAt              DateTime?    @default(now()) @db.Timestamptz(3)
+  dueAt              DateTime?    @default(dbgenerated("date_trunc('milliseconds'::text, statement_timestamp())")) @db.Timestamptz(3)
   messageId          String?
   inputTokens        Int          @default(0)
   outputTokens       Int          @default(0)
 
   @@index([dueAt])
+  @@index([messageId])
 }
 
 model EmployeeWork {
@@ -2373,6 +2391,8 @@ model EmployeeWork {
   // Pending grouped review and conditional permission to save one verified PNG.
   imageReviewId     String?
   imageApprovalHash String?
+  // Park the saved proposal until this exact owner turn resolves.
+  heldForReplyId    String?
   reviews           EmployeeActionReview[]
   replacesWorkId    String?
   steeringClosed    Boolean                @default(false)
@@ -2391,7 +2411,7 @@ model EmployeeWork {
   fence             Int                    @default(0)
   attempts          Int                    @default(0)
   leaseUntil        DateTime?              @db.Timestamptz(3)
-  dueAt             DateTime               @default(now()) @db.Timestamptz(3)
+  dueAt             DateTime               @default(dbgenerated("date_trunc('milliseconds'::text, CURRENT_TIMESTAMP)")) @db.Timestamptz(3)
   model             String?
   inputTokens       Int?
   outputTokens      Int?
@@ -2402,6 +2422,7 @@ model EmployeeWork {
   decision          String?
   reviewerId        String?
   reviewedAt        DateTime?              @db.Timestamptz(3)
+  deletionVersions  String[]               @default([])
   createdAt         DateTime               @default(now()) @db.Timestamptz(3)
   updatedAt         DateTime               @updatedAt @db.Timestamptz(3)
   run               EmployeeRun            @relation(fields: [runId], references: [id], onDelete: Cascade)
@@ -2432,31 +2453,33 @@ model EmployeeActionReview {
 }
 
 model EmployeeSchedule {
+  deliveryBindingId String?
+  inboxOnly         Boolean         @default(false)
   // Nominal UTC occurrence is part of the durable inbox key.
-  id              String          @id @default(uuid())
-  employeeId      String
-  brief           String
-  language        String          @default("en")
-  watch           String?
-  watchDigest     String?
-  matchCount      Int?
-  checkedAt       DateTime?       @db.Timestamptz(3)
-  quietChecks     Int             @default(0)
-  failedAt        DateTime?       @db.Timestamptz(3)
-  retryAt         DateTime?       @db.Timestamptz(3)
-  failureCount    Int             @default(0)
-  nextAt          DateTime        @db.Timestamptz(3)
-  intervalMinutes Int?
-  timezone        String
-  weekdays        Int[]           @default([])
-  localTime       String?
-  until           DateTime?       @db.Timestamptz(3)
-  remaining       Int?
-  lastRunId       String?
-  lastAt          DateTime?       @db.Timestamptz(3)
-  enabled         Boolean         @default(true)
-  inputHash       String
-  employee        ProjectEmployee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  id                String          @id @default(uuid())
+  employeeId        String
+  brief             String
+  language          String          @default("en")
+  watch             String?
+  watchDigest       String?
+  matchCount        Int?
+  checkedAt         DateTime?       @db.Timestamptz(3)
+  quietChecks       Int             @default(0)
+  failedAt          DateTime?       @db.Timestamptz(3)
+  retryAt           DateTime?       @db.Timestamptz(3)
+  failureCount      Int             @default(0)
+  nextAt            DateTime        @db.Timestamptz(3)
+  intervalMinutes   Int?
+  timezone          String
+  weekdays          Int[]           @default([])
+  localTime         String?
+  until             DateTime?       @db.Timestamptz(3)
+  remaining         Int?
+  lastRunId         String?
+  lastAt            DateTime?       @db.Timestamptz(3)
+  enabled           Boolean         @default(true)
+  inputHash         String
+  employee          ProjectEmployee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
 
   @@index([enabled, nextAt])
 }

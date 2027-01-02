@@ -37,7 +37,11 @@ export class EmployeeSockets
   private readonly logger = new Logger(EmployeeSockets.name);
   private readonly sockets = new WebSocketServer({
     noServer: true,
+    // The only client message is a one-time, 43-byte ticket. Bound both
+    // message size and the number of buffered pieces per connection.
     maxPayload: 256,
+    maxFragments: 16,
+    maxBufferedChunks: 256,
     perMessageDeflate: false,
   });
   private readonly watches = new Map<WebSocket, Watch>();
@@ -218,8 +222,12 @@ export class EmployeeSockets
     const pulse = setInterval(() => {
       if (!alive) return ws.terminate();
       alive = false;
-      if (last !== undefined && ws.readyState === WebSocket.OPEN)
+      if (last !== undefined && ws.readyState === WebSocket.OPEN) {
+        // A healthy TCP connection does not prove that every LISTEN hint
+        // arrived. Recheck the durable cursor, source expiry and grants too.
+        if (subscription?.projectId) refresh();
         ws.send('{"type":"heartbeat"}');
+      }
     }, 30000);
     ws.once("close", () => {
       clearTimeout(timeout);
@@ -314,9 +322,19 @@ export class EmployeeSockets
             cursor: null,
             deadline,
           };
-        const { e, cursor } = await inboxHead(tx, user, projectId, view);
+        const { e, cursor, nextExpiry } = await inboxHead(
+          tx,
+          user,
+          projectId,
+          view,
+        );
         if (deadline <= Date.now()) throw new UnauthorizedException();
-        return { employeeId: e?.id, userId: user.id, cursor, deadline };
+        return {
+          employeeId: e?.id,
+          userId: user.id,
+          cursor,
+          deadline: Math.min(deadline, nextExpiry),
+        };
       },
       { isolationLevel: "RepeatableRead" },
     );

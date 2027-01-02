@@ -10,6 +10,7 @@ import { fingerprint } from "./employee-contract";
 import { taskCheckRows } from "./employee-task-check";
 import { sessionEvidence, sessionReceipt } from "./employee-session-policy";
 import type { SourceRef } from "./employee-search";
+import { projectPathSources } from "./employee-project-sources";
 
 export type SourceRow = {
   type: string;
@@ -131,9 +132,12 @@ export async function memoryVisibility(
     (r) =>
       r.type !== "memory" &&
       r.type !== "session" &&
+      r.type !== "project_path" &&
       (canSearch || r.type === "attachment" || r.type === "message"),
   );
   const versions = new Map<string, string>();
+  for (const hit of await projectPathSources(tx, e, grants, refs))
+    versions.set("project_path:" + hit.id, hit.version);
   if (direct.length) {
     const scope = await allowedSources(
       tx,

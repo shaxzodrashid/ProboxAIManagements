@@ -1,4 +1,5 @@
 import type { ProjectEmployee } from "@prisma/client";
+import { validStatusEmoji } from "../accounts/custom-status";
 import type { RedisCache } from "../cache/redis-cache";
 import type { Tx } from "./employee-access";
 import { fingerprint } from "./employee-contract";
@@ -29,7 +30,18 @@ function validMessage(m: InboxMessage) {
     typeof m.kind === "string" &&
     typeof m.authorName === "string" &&
     typeof m.text === "string" &&
-    nullableText(m.reaction) &&
+    (m.telegramStatus == null ||
+      ["queued", "sent", "partial", "failed", "unknown"].includes(
+        m.telegramStatus,
+      )) &&
+    (m.reaction === null ||
+      (m.role === "owner" && validStatusEmoji(m.reaction))) &&
+    Number.isSafeInteger(m.reactionRevision) &&
+    m.reactionRevision >= 0 &&
+    (m.ownerReaction === null ||
+      (m.role === "employee" &&
+        m.reactionRevision > 0 &&
+        validStatusEmoji(m.ownerReaction))) &&
     nullableText(m.replyToId) &&
     typeof m.createdAt === "string" &&
     Number.isFinite(Date.parse(m.createdAt)) &&

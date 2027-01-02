@@ -6,6 +6,7 @@ import {
   UnauthorizedException,
 } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
+import { finalize } from "rxjs";
 import { SwaggerModule, DocumentBuilder } from "@nestjs/swagger";
 import { ConfigModule } from "@nestjs/config";
 import { SessionsModule } from "../src/sessions/sessions.module";
@@ -55,8 +56,12 @@ import { EmployeesService } from "../src/employees/employees.service";
 import { replayTurns } from "./employee-turn-replay";
 import { replayDecisions } from "./employee-decision-replay";
 import { replayDeliveries } from "./employee-delivery-replay";
+import { replayProjectJourney } from "./employee-project-journey";
+import { twoFileBrief } from "./employee-delivery-fixtures";
+import { replayConversationStress } from "./employee-conversation-stress";
 import { replayTelegramAgent } from "./telegram-agent-replay";
 import { ProjectsService } from "../src/projects/projects.service";
+import { fencedProjectFilesystem } from "../src/projects/project-lifecycle-lock";
 import {
   EmployeeModel,
   EmployeeModelError,
@@ -80,6 +85,7 @@ import { readDeliveries } from "../src/employees/employee-deliveries";
 import { employeeToolConfig, mediaFile } from "../src/employees/employee-tools";
 import { PluginWorker } from "../src/plugins/plugin-worker";
 import { topicContext, reportFailure } from "../src/employees/employee-runs";
+import { replayIssueTransitions } from "./employee-issue-scenarios";
 import { indexBatch, nearest, withHash } from "../src/employees/employee-index";
 import { encode, generation } from "../src/employees/employee-encoder";
 import { allowedSources } from "../src/employees/employee-sources";
@@ -140,6 +146,10 @@ it("validates bounded, topologically ordered work; exposes only the employee gat
   expect(
     browserProxyAllowed("POST", root + "/work/" + uuid() + "/decisions"),
   ).toBe(true);
+  const reaction = root + "/messages/" + uuid() + "/reaction";
+  expect(browserProxyAllowed("PUT", reaction)).toBe(true);
+  expect(browserProxyAllowed("POST", reaction)).toBe(false);
+  expect(browserProxyAllowed("PUT", root + "/messages/" + uuid())).toBe(false);
   expect(browserProxyAllowed("DELETE", root + "/messages")).toBe(false);
   expect(browserProxyAllowed("GET", root + "/avatar/" + "f".repeat(64))).toBe(
     true,
@@ -162,6 +172,7 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
     "articles.create",
   ];
   const root = "/projects/" + p + "/employee";
+  const httpInFlight = new Set<Promise<void>>();
   let app: INestApplication, worker: EmployeeWorker, model: Server;
   const env = {
     url: process.env.PROBOXAI_EMPLOYEE_MODEL_URL,
@@ -182,11 +193,14 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
   };
   const captures: Array<{
     message: string;
+    step?: string;
+    event?: { id: string; actor: string };
     topic: Array<{ id: string; text: string }>;
   }> = [];
   let release: (() => void) | undefined, entered: (() => void) | undefined;
   let plan: unknown;
   let turnAnswer: (ctx: any) => unknown = scriptedTurn;
+  let interceptFixture: ((ctx: any) => Promise<number | void>) | undefined;
   const usedPlans = new Map<string, unknown>();
   function scriptedTurn(ctx: any) {
     if (ctx.step === "issue")
@@ -379,6 +393,12 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       }
       const ctx = JSON.parse(content);
       captures.push(ctx);
+      const status = await interceptFixture?.(ctx);
+      if (status) {
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Fixture unavailable" }));
+        return;
+      }
       if (ctx.message === "hold at provider" && entered) {
         const ready = entered;
         entered = undefined;
@@ -388,20 +408,29 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
         });
       }
       let value =
-        ctx.step === "turn" ||
-        ctx.step === "subagent" ||
-        ctx.step === "progress" ||
-        ctx.step === "issue"
-          ? turnAnswer(ctx)
-          : ctx.step === "route"
-            ? (routed.get(ctx.message)?.(ctx) ?? decision("assign"))
-            : ctx.step === "review"
-              ? reviewResponse
-              : ctx.step === "plan"
-                ? (plan ?? { answer: "Acknowledged fixture." })
-                : ctx.step === "chat" && chatReplies.has(ctx.message)
-                  ? chatReplies.get(ctx.message)
-                  : { text: "Verified fixture output for " + ctx.instruction };
+        ctx.step === "document" &&
+        ctx.outputFile?.name === "qa-conversation-670.md"
+          ? {
+              text: ctx.instruction.includes("make the report Uzbek")
+                ? "# Test2 hisoboti · 16-dekabr"
+                : "# Test2 report",
+            }
+          : ctx.step === "turn" ||
+              ctx.step === "subagent" ||
+              ctx.step === "progress" ||
+              ctx.step === "issue"
+            ? turnAnswer(ctx)
+            : ctx.step === "route"
+              ? (routed.get(ctx.message)?.(ctx) ?? decision("assign"))
+              : ctx.step === "review"
+                ? reviewResponse
+                : ctx.step === "plan"
+                  ? (plan ?? { answer: "Acknowledged fixture." })
+                  : ctx.step === "chat" && chatReplies.has(ctx.message)
+                    ? chatReplies.get(ctx.message)
+                    : {
+                        text: "Verified fixture output for " + ctx.instruction,
+                      };
       if (
         ctx.canAcknowledge &&
         ctx.mandate?.includes(quietInstruction) &&
@@ -431,6 +460,29 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       (model.address() as AddressInfo).port +
       "/v1/chat/completions";
     process.env.PROBOXAI_EMPLOYEE_PLANNER_MODEL = "fixture-model";
+    if (process.env.EMPLOYEE_LIVE_MODEL) {
+      const { syntheticTransport } = await import("./employee-live-target");
+      const route = process.env.EMPLOYEE_LIVE_MODEL;
+      global.fetch = syntheticTransport(
+        route,
+        originalFetch,
+        16,
+        process.env.PROBOXAI_EMPLOYEE_MODEL_URL,
+      );
+      const [providerId, ...parts] = route.split(":");
+      const model = { providerId: providerId!, id: parts.join(":") };
+      await db.managedModel.upsert({
+        where: { providerId_id: model },
+        create: {
+          ...model,
+          displayName: model.id,
+          defaultReasoningEffort: "low",
+          supportedReasoningEfforts: ["low"],
+          maxOutputTokens: 4096,
+        },
+        update: { maxOutputTokens: 4096 },
+      });
+    }
     await db.workspace.create({
       data: { id: workspaceId, slug: "employee-" + workspaceId },
     });
@@ -539,6 +591,26 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       })
       .compile();
     app = module.createNestApplication();
+    if (process.env.EMPLOYEE_BROWSER_CHECKOUT) {
+      // A crashed renderer drops its socket while an authorized media read
+      // can still be awaiting final validation. Drain the real handlers before
+      // disconnecting Prisma, including when only the browser test is run.
+      app.useGlobalInterceptors({
+        intercept(_context, next) {
+          let finish!: () => void;
+          const done = new Promise<void>((resolve) => {
+            finish = resolve;
+          });
+          httpInFlight.add(done);
+          return next.handle().pipe(
+            finalize(() => {
+              httpInFlight.delete(done);
+              finish();
+            }),
+          );
+        },
+      });
+    }
     app.useGlobalPipes(
       new ValidationPipe({
         transform: true,
@@ -577,6 +649,11 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
   it("resends the original private document or PDF across work and rechecks access", async () => {
     await replayDeliveries(db, app, p, peer, drain);
   }, 30000);
+  it("replays the owner conversation stress journey with verified receipts", async () => {
+    await replayConversationStress(db, app, p, peer, drain, (reply) => {
+      turnAnswer = reply;
+    });
+  }, 30000);
   it("routes project agent conversations, documents and reviews through Telegram", async () => {
     await replayTelegramAgent(db, app, p, peer, drain, (reply) => {
       turnAnswer = reply;
@@ -601,6 +678,7 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       process.env.PROBOXAI_EMPLOYEE_MODEL_LED_PROJECTS = p;
     });
     afterEach(async () => {
+      interceptFixture = undefined;
       delete process.env.PROBOXAI_EMPLOYEE_MODEL_LED_PROJECTS;
       delete process.env.PROBOXAI_EMPLOYEE_MODEL_LED_CALLS;
       await db.employeeMemory.deleteMany({
@@ -609,6 +687,1251 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       await db.employeeTopic.deleteMany({ where: { id: { in: [...topics] } } });
       topics.clear();
       turnAnswer = scriptedTurn;
+    });
+    async function eventually(
+      check: () => Promise<boolean>,
+      description: string,
+      timeout = 25000,
+    ) {
+      const until = Date.now() + timeout;
+      while (Date.now() < until) {
+        if (await check()) return;
+        await delay(20);
+      }
+      throw new Error("Timed out waiting for " + description);
+    }
+    it("recovers one acknowledgement and one attachment after a worker restart with two competing replicas", async () => {
+      const employee = await db.projectEmployee.findFirstOrThrow({
+        where: { projectId: p, ownerId: owner },
+      });
+      const previous = await db.user.findUniqueOrThrow({
+        where: { id: owner },
+        select: {
+          telegramUserId: true,
+          telegramChatId: true,
+          verifiedAt: true,
+        },
+      });
+      const chatId = 445599n,
+        verifiedAt = new Date();
+      const text = "Acknowledge first. Prepare and attach the restart report.";
+      const requestId = uuid();
+      let interrupted = false,
+        recovered = 0,
+        nativeCalls = 0,
+        competitors = 0;
+      function gate() {
+        let resolve!: () => void;
+        const promise = new Promise<void>((done) => {
+          resolve = done;
+        });
+        return { promise, resolve };
+      }
+      const pause = gate(),
+        barrier = gate();
+      const channel = await db.telegramAgentChannel.create({
+        data: { employeeId: employee.id, chatId, verifiedAt },
+      });
+      try {
+        await db.user.update({
+          where: { id: owner },
+          data: { telegramUserId: chatId, telegramChatId: chatId, verifiedAt },
+        });
+        const intake = () => send(text, { mode: "work", requestId });
+        const item = await intake();
+        const receiptKey = item.runId + ":ack";
+        const receipts = async () =>
+          db.employeeMessage.findMany({
+            where: { role: "employee", replyToId: item.messageId },
+            orderBy: { sequence: "asc" },
+            include: { attachments: { select: { id: true, name: true } } },
+          });
+        interceptFixture = async (ctx) => {
+          if (ctx.message?.startsWith("Synchronize replacement ")) {
+            competitors++;
+            await barrier.promise;
+          } else if (
+            ctx.message === text &&
+            ctx.acknowledged &&
+            !ctx.dependencies.length
+          ) {
+            if (!interrupted) {
+              interrupted = true;
+              await pause.promise;
+            } else recovered++;
+          }
+          if (ctx.step === "document" && ctx.outputFile?.name === "Restart.txt")
+            nativeCalls++;
+        };
+        turnAnswer = (ctx) => {
+          if (ctx.message !== text) return { answer: "Ready." };
+          if (ctx.canAcknowledge)
+            return {
+              acknowledge: "I’ll prepare your restart report.",
+              channel: "telegram",
+              outcomes: ["document"],
+            };
+          if (ctx.dependencies.length)
+            return {
+              answer: "Your report is attached.",
+              verifiedKeys: ["report"],
+            };
+          return {
+            acceptance: "Attach the report",
+            steps: [
+              {
+                ...fixtureStep(
+                  "document",
+                  "report",
+                  [],
+                  "Write the restart report",
+                ),
+                target: { name: "Restart.txt" },
+              },
+            ],
+          };
+        };
+        await withWorker(async (child) => {
+          try {
+            await eventually(
+              async () => interrupted,
+              "the call immediately following the acknowledgement",
+            );
+            const acks = await receipts();
+            expect(acks).toMatchObject([
+              { requestKey: receiptKey, telegramStatus: "queued" },
+            ]);
+            expect(
+              await db.telegramAgentDelivery.count({
+                where: {
+                  channelId: channel.id,
+                  kind: "message",
+                  targetId: acks[0]!.id,
+                  runId: item.runId,
+                  status: "queued",
+                },
+              }),
+            ).toBe(1);
+            expect(nativeCalls).toBe(0);
+            expect(
+              await db.employeeWork.count({ where: { runId: item.runId } }),
+            ).toBe(1);
+            expect(child.kill("SIGKILL")).toBe(true);
+          } finally {
+            if (!child.killed) pause.resolve();
+          }
+        }, "work");
+        pause.resolve();
+        const before = await db.employeeWork.findFirstOrThrow({
+          where: { runId: item.runId },
+        });
+        expect(before.state).toBe("leased");
+        await withWorker(
+          async (first) =>
+            withWorker(async (second) => {
+              try {
+                await Promise.all(
+                  [1, 2].map((i) =>
+                    send("Synchronize replacement " + i, { mode: "work" }),
+                  ),
+                );
+                await eventually(
+                  async () => competitors === 2,
+                  "both replacement processes",
+                );
+                expect(first.exitCode).toBeNull();
+                expect(second.exitCode).toBeNull();
+                const duplicates = await Promise.all(
+                  Array.from({ length: 5 }, intake),
+                );
+                expect(
+                  duplicates.every(
+                    (copy) =>
+                      copy.messageId === item.messageId &&
+                      copy.runId === item.runId,
+                  ),
+                ).toBe(true);
+                expect(
+                  (
+                    await db.employeeWork.updateMany({
+                      where: {
+                        id: before.id,
+                        fence: before.fence,
+                        state: "leased",
+                      },
+                      data: { leaseUntil: new Date(0) },
+                    })
+                  ).count,
+                ).toBe(1);
+                barrier.resolve();
+                await eventually(
+                  async () => (await run(item.runId)).status === "completed",
+                  "fenced takeover and verified completion",
+                );
+              } finally {
+                barrier.resolve();
+              }
+            }, "work"),
+          "work",
+        );
+        const delivered = await receipts();
+        expect(delivered).toMatchObject([
+          { requestKey: receiptKey, attachments: [] },
+          { attachments: [{ name: "Restart.txt" }] },
+          { attachments: [] },
+        ]);
+        expect(recovered).toBe(1);
+        expect(nativeCalls).toBe(1);
+        expect(
+          (await run(item.runId)).work.filter((w) => w.kind === "document"),
+        ).toHaveLength(1);
+        expect(
+          await db.telegramAgentDelivery.findMany({
+            where: { runId: item.runId },
+            orderBy: { sequence: "asc" },
+          }),
+        ).toMatchObject(
+          delivered.map((message, index) => ({
+            targetId: message.id,
+            channelId: channel.id,
+            kind: index === 2 ? "result" : "message",
+          })),
+        );
+        expect((await intake()).runId).toBe(item.runId);
+        expect(await receipts()).toEqual(delivered);
+      } finally {
+        pause.resolve();
+        barrier.resolve();
+        await db.telegramAgentChannel.delete({ where: { id: channel.id } });
+        await db.user.update({ where: { id: owner }, data: previous });
+      }
+    }, 90000);
+    const soak = process.env.EMPLOYEE_TEST_SOAK === "1";
+    it(
+      "keeps independent chat responsive during sustained overload and transient work failures",
+      async () => {
+        const batches = soak ? 120 : 6;
+        let outageStarted = 0;
+        let restored = 0;
+        let recovered = 0;
+        const prefix = "Unavailable background assignment ";
+        let failedCalls = 0,
+          stop = false;
+        interceptFixture = async (ctx) => {
+          if (ctx.message?.startsWith(prefix) && !stop) {
+            failedCalls++;
+            await delay(soak ? 450 : 80);
+            return 503;
+          }
+        };
+        turnAnswer = (ctx) => ({ answer: "Ready " + ctx.message });
+        const latency: number[] = [];
+        const started = performance.now();
+        try {
+          await withWorker(
+            async (work) =>
+              withWorker(async (chat) => {
+                const jobs = await Promise.all(
+                  Array.from({ length: 24 }, (_, i) =>
+                    send(prefix + i, { mode: "work" }),
+                  ),
+                );
+                await eventually(
+                  async () => failedCalls >= 2,
+                  "overloaded work lane",
+                );
+                outageStarted = performance.now();
+                let previousFailures = failedCalls;
+                for (let batch = 0; batch < batches; batch++) {
+                  const burst = performance.now();
+                  if (soak)
+                    jobs.push(
+                      await send(prefix + jobs.length, { mode: "work" }),
+                    );
+                  await Promise.all(
+                    Array.from({ length: 4 }, async (_, i) => {
+                      const language = (["en", "ru", "uz"] as const)[
+                        (batch + i) % 3
+                      ]!;
+                      const message =
+                        {
+                          en: "Independent answer ",
+                          ru: "Отдельный ответ ",
+                          uz: "Alohida javob ",
+                        }[language] +
+                        batch +
+                        "-" +
+                        i;
+                      const start = performance.now();
+                      const job = await send(message, {
+                        mode: "chat",
+                        language,
+                      });
+                      await eventually(
+                        async () =>
+                          (await run(job.runId)).status === "completed",
+                        "independent reply",
+                        12000,
+                      );
+                      latency.push(Math.round(performance.now() - start));
+                      const replies = await db.employeeMessage.findMany({
+                        where: { replyToId: job.messageId, role: "employee" },
+                      });
+                      expect(replies).toHaveLength(1);
+                      expect(replies[0]!.requestKey).not.toMatch(/:ack$/);
+                    }),
+                  );
+                  await delay(
+                    soak
+                      ? Math.max(0, 1000 - (performance.now() - burst))
+                      : 170,
+                  );
+                  if (soak && (batch + 1) % 15 === 0) {
+                    // Verify that work is still failing throughout the load,
+                    // not just during initial warmup.
+                    expect(failedCalls - previousFailures).toBeGreaterThan(5);
+                    previousFailures = failedCalls;
+                    console.info("Outage sample", {
+                      seconds: Math.round(
+                        (performance.now() - outageStarted) / 1000,
+                      ),
+                      failedCalls,
+                      replies: latency.length,
+                    });
+                  }
+                }
+                expect(failedCalls).toBeGreaterThanOrEqual(soak ? 120 : 8);
+                expect(work.exitCode).toBeNull();
+                expect(chat.exitCode).toBeNull();
+                const ids = jobs.map((j) => j.runId);
+                expect(
+                  await db.employeeRun.count({
+                    where: { id: { in: ids }, status: "completed" },
+                  }),
+                ).toBe(0);
+                stop = true;
+                restored = performance.now();
+                if (soak) {
+                  // Use actual retry deadlines in the long run. Drive an
+                  // exhausted route through the same explicit owner control.
+                  const retried = new Set<string>();
+                  await eventually(
+                    async () => {
+                      const open = await db.employeeRun.findMany({
+                        where: {
+                          id: { in: ids },
+                          status: { not: "completed" },
+                        },
+                        select: { id: true, status: true, revision: true },
+                      });
+                      for (const job of open) {
+                        if (job.status !== "blocked" || retried.has(job.id))
+                          continue;
+                        retried.add(job.id);
+                        await api()
+                          .post(root + "/runs/" + job.id + "/control")
+                          .send({
+                            action: "retry",
+                            expectedRevision: job.revision,
+                          })
+                          .expect(201);
+                      }
+                      if (open.length) await delay(250);
+                      return open.length === 0;
+                    },
+                    "all work to recover after a sustained outage",
+                    150000,
+                  );
+                  recovered = jobs.length;
+                  const messages = await db.employeeMessage.findMany({
+                    where: {
+                      replyToId: { in: jobs.map((job) => job.messageId) },
+                      role: "employee",
+                      resultWorkId: { not: null },
+                    },
+                    select: { replyToId: true },
+                  });
+                  expect(messages).toHaveLength(jobs.length);
+                  expect(new Set(messages.map((m) => m.replyToId)).size).toBe(
+                    jobs.length,
+                  );
+                  console.info("Work recovery", {
+                    jobs: recovered,
+                    retriedByOwner: retried.size,
+                    elapsedMs: Math.round(performance.now() - restored),
+                  });
+                  return;
+                }
+                // Move only the synthetic jobs past their retry deadline.
+                await eventually(async () => {
+                  await db.employeeWork.updateMany({
+                    where: {
+                      runId: { in: ids },
+                      state: "queued",
+                      dueAt: { gt: new Date() },
+                    },
+                    data: { dueAt: new Date(0) },
+                  });
+                  return (
+                    (await db.employeeRun.count({
+                      where: { id: { in: ids }, status: "completed" },
+                    })) === jobs.length
+                  );
+                }, "the recovered queue");
+              }, "chat"),
+            "work",
+          );
+        } finally {
+          stop = true;
+        }
+        latency.sort((a, b) => a - b);
+        const p95 = latency[Math.ceil(latency.length * 0.95) - 1]!;
+        expect(latency).toHaveLength(batches * 4);
+        expect(p95).toBeLessThan(5000);
+        if (soak || process.env.EMPLOYEE_REPLAY_REPORT)
+          console.info("Independent chat latency (ms)", {
+            n: latency.length,
+            p50: latency[Math.ceil(latency.length / 2) - 1],
+            outageMs: Math.round(restored - outageStarted),
+            p95,
+            max: latency.at(-1),
+            failedCalls,
+            elapsed: Math.round(performance.now() - started),
+          });
+      },
+      soak ? 360000 : 90000,
+    );
+    it("makes immediate work due before the wake-up trigger and preserves explicit deadlines", async () => {
+      const { runId } = await send("Check the queue clock");
+      await db.$transaction(async (tx) => {
+        const [clock] = await tx.$queryRaw<{ now: Date }[]>`
+          SELECT date_trunc('milliseconds', CURRENT_TIMESTAMP) AS now`;
+        const later = new Date(+clock!.now + 123456);
+        const common = {
+          runId,
+          title: "Clock fixture",
+          instruction: "Local test only",
+        };
+        // Batch insertion used to round the immediate deadline up even when
+        // the transaction was already open, occasionally suppressing NOTIFY.
+        await tx.employeeWork.createMany({
+          data: [
+            { ...common, key: "next", kind: "analysis" },
+            { ...common, key: "future", kind: "wait", dueAt: later },
+          ],
+        });
+        const deadlines = await tx.employeeWork.findMany({
+          where: { runId, key: { in: ["future", "next"] } },
+          orderBy: { key: "asc" },
+          select: { dueAt: true },
+        });
+        expect(deadlines).toEqual([{ dueAt: later }, { dueAt: clock!.now }]);
+      });
+    });
+    describe("quoted document corrections", () => {
+      const name = "qa-conversation-670.md";
+      const original =
+        "Summarize the Test2 Session in English and attach qa-conversation-670.md";
+      const correction =
+        "Actually, make the report Uzbek, not English, and add the date of the original Session. Keep the same filename.";
+      const finish =
+        "Hmm, the Uzbek version never arrived. What happened? Can you finish it now?";
+      const originalFile = async () => {
+        turnAnswer = (ctx) =>
+          ctx.dependencies.length
+            ? { answer: "Attached.", verifiedKeys: ["report"] }
+            : {
+                acceptance: "Attach a report",
+                outcomes: ["document"],
+                steps: [
+                  {
+                    ...fixtureStep(
+                      "document",
+                      "report",
+                      [],
+                      "Summarize Test2 in English.",
+                    ),
+                    target: { name },
+                  },
+                ],
+              };
+        const source = await send(original);
+        await worker.one();
+        return source;
+      };
+      const documents = (topicId: string) =>
+        db.employeeAttachment.findMany({
+          where: { name, message: { topicId, role: "employee" } },
+          include: { message: true },
+          orderBy: { message: { sequence: "asc" } },
+        });
+      const revise = (runId: string, recovery?: string, omitKey = false) => {
+        turnAnswer = (ctx) => {
+          if (ctx.dependencies.length)
+            return {
+              answer: "The revised file is attached.",
+              verifiedKeys: ["report"],
+            };
+          if (ctx.canAcknowledge)
+            return {
+              acknowledge: "I’ll prepare the corrected report.",
+              outcomes: ["document"],
+            };
+          return {
+            answer: recovery
+              ? "The earlier revision was blocked. I’ll finish it."
+              : "I’ll keep the filename.",
+            goal: {
+              action: "revise",
+              runId,
+              revision: 1,
+              ...(!omitKey ? { stepKey: "report" } : {}),
+              ...(recovery ? { recoveryOf: recovery } : {}),
+            },
+          };
+        };
+      };
+      it.each([
+        "queued",
+        "leased",
+        "posted",
+        "completed",
+        "quoted file",
+      ] as const)(
+        "revises a %s report once with a verified new attachment and the same filename",
+        async (stage) => {
+          const source = await originalFile();
+          if (["posted", "completed", "quoted file"].includes(stage))
+            await worker.one();
+          if (["completed", "quoted file"].includes(stage)) await drain();
+          const before = await documents(source.topicId);
+          expect(before).toHaveLength(
+            ["queued", "leased"].includes(stage) ? 0 : 1,
+          );
+          const models = app.get(EmployeeModel);
+          const generate = models.generate.bind(models);
+          const respond = models.respondToTurn.bind(models);
+          let wake!: () => void, unblock!: () => void;
+          const writing = new Promise<void>((ok) => {
+            wake = ok;
+          });
+          const release = new Promise<void>((ok) => {
+            unblock = ok;
+          });
+          const writer = jest.spyOn(models, "generate");
+          const agent = jest.spyOn(models, "respondToTurn");
+          let pending: Promise<unknown> | undefined;
+          try {
+            if (stage === "leased") {
+              writer.mockImplementationOnce(async (...args) => {
+                const result = await generate(...args);
+                wake();
+                await release;
+                return result;
+              });
+              pending = worker.one();
+              await writing;
+              agent.mockImplementationOnce(async (...args) => {
+                const result = await respond(...args);
+                unblock();
+                await pending;
+                return result;
+              });
+            }
+            revise(source.runId, undefined, stage === "completed");
+            const command = await send(correction, {
+              replyToId:
+                stage === "quoted file"
+                  ? before[0]!.messageId
+                  : source.messageId,
+            });
+            await drain();
+            const revised = await run(command.runId);
+            expect(revised).toMatchObject({
+              status: "completed",
+              revision: 2,
+              topicId: source.topicId,
+            });
+            expect((await run(source.runId)).status).toBe("superseded");
+            expect(
+              revised.work.find((w) => w.key === "_verify")?.target,
+            ).toMatchObject({ requiredOutcomes: ["document"] });
+            expect(
+              revised.work.find((w) => w.key === "report")?.instruction,
+            ).toContain(correction);
+            const after = await documents(source.topicId);
+            expect(after).toHaveLength(before.length + 1);
+            expect(after.slice(0, -1)).toEqual(before);
+            expect(after.at(-1)!.message.replyToId).toBe(command.messageId);
+            expect(Buffer.from(after.at(-1)!.bytes!).toString()).toContain(
+              "16-dekabr",
+            );
+            expect(
+              (await replies(command.messageId)).filter(
+                (m: any) => m.kind === "acknowledgement",
+              ),
+            ).toHaveLength(1);
+            if (stage === "leased") {
+              expect(
+                revised.work.find((w) => w.key === "_route")?.attempts,
+              ).toBe(2);
+              expect(
+                captures.some(
+                  (c: any) =>
+                    c.event?.id === command.messageId &&
+                    c.observations?.some((o: any) => o.tool === "goal.inspect"),
+                ),
+              ).toBe(true);
+            }
+          } finally {
+            unblock();
+            await pending;
+            writer.mockRestore();
+            agent.mockRestore();
+          }
+        },
+      );
+      const failedCorrection = async (id: string) => {
+        turnAnswer = () => ({
+          answer: "The corrected report is still missing.",
+          blocked: true,
+          blockReason: "DELIVERY_UNVERIFIED",
+        });
+        const failed = await send(correction, { replyToId: id });
+        await drain();
+        expect((await run(failed.runId)).status).toBe("blocked");
+        return failed;
+      };
+      it("anchors a second correction on the quoted owner revision, never its superseded parent", async () => {
+        const source = await originalFile();
+        await drain();
+        revise(source.runId);
+        const first = await send(correction, { replyToId: source.messageId });
+        await drain();
+        turnAnswer = (ctx) =>
+          ctx.dependencies.length
+            ? { answer: "Attached.", verifiedKeys: ["report"] }
+            : ctx.canAcknowledge
+              ? {
+                  acknowledge: "I'll add the missing title.",
+                  outcomes: ["document"],
+                }
+              : {
+                  answer: "I'll keep the date.",
+                  goal: { action: "revise", runId: first.runId, revision: 2 },
+                };
+        const again = await send(
+          "Please include the exact Session title too.",
+          { replyToId: first.messageId },
+        );
+        expect((await run(again.runId)).work[0]!.target).toMatchObject({
+          focusRunId: first.runId,
+        });
+        await drain();
+        expect(await run(again.runId)).toMatchObject({
+          revision: 3,
+          status: "completed",
+          topicId: source.topicId,
+        });
+        expect(await documents(source.topicId)).toHaveLength(3);
+      });
+      it("rejects redirection of an exact file quote to the sibling output", async () => {
+        turnAnswer = (ctx) =>
+          ctx.dependencies.length
+            ? {
+                answer: "Both are attached.",
+                verifiedKeys: ["report", "notes"],
+              }
+            : {
+                acceptance: "Attach both requested files.",
+                outcomes: ["document"],
+                steps: [
+                  {
+                    ...fixtureStep(
+                      "document",
+                      "report",
+                      [],
+                      "Summarize Test2 in English.",
+                    ),
+                    target: { name },
+                  },
+                  {
+                    ...fixtureStep(
+                      "document",
+                      "notes",
+                      [],
+                      "Record the meeting agenda.",
+                    ),
+                    target: { name: "agenda-670.md" },
+                  },
+                ],
+              };
+        const source = await send(
+          original + " Attach a separate agenda-670.md too.",
+        );
+        await drain();
+        const [file] = await documents(source.topicId);
+        turnAnswer = () => ({
+          answer: "I'll revise the other file.",
+          goal: {
+            action: "revise",
+            runId: source.runId,
+            revision: 1,
+            stepKey: "notes",
+          },
+        });
+        const wrong = await send(correction, { replyToId: file!.messageId });
+        await drain();
+        expect(await run(wrong.runId)).toMatchObject({
+          status: "blocked",
+          work: [expect.objectContaining({ result: "GOAL_CHANGED" })],
+        });
+        expect((await run(source.runId)).status).toBe("completed");
+        expect(await documents(source.topicId)).toHaveLength(1);
+      });
+      it.each(["standalone", "quoted notice"])(
+        "links a %s recovery only after the exact attachment is verified",
+        async (mode) => {
+          const source = await originalFile();
+          await drain();
+          const failed = await failedCorrection(source.messageId);
+          const unrelated = await failedCorrection(source.messageId);
+          revise(source.runId, failed.messageId);
+          const notice = (await replies(failed.messageId))[0].id;
+          const job = await send(
+            finish,
+            mode === "standalone" ? {} : { replyToId: notice },
+          );
+          await worker.one();
+          expect((await run(job.runId)).revision).toBe(2);
+          expect((await run(failed.runId)).status).toBe("blocked");
+          await worker.one();
+          const posted = await documents(source.topicId);
+          expect(posted).toHaveLength(2);
+          expect(Buffer.from(posted[1]!.bytes!).toString()).toContain(
+            "16-dekabr",
+          );
+          expect((await run(failed.runId)).status).toBe("blocked");
+          await drain();
+          expect((await run(job.runId)).status).toBe("completed");
+          const resolved = await run(failed.runId);
+          expect(resolved).toMatchObject({
+            status: "superseded",
+            work: [
+              expect.objectContaining({
+                state: "superseded",
+                target: expect.objectContaining({
+                  resolvedBy: job.runId,
+                  recoveryMessageId: posted[1]!.messageId,
+                }),
+              }),
+            ],
+          });
+          expect((await run(unrelated.runId)).status).toBe("blocked");
+          const { body } = await api()
+            .get(root + "/messages/" + failed.messageId)
+            .expect(200);
+          expect(
+            body.runs.find((item: any) => item.id === failed.runId).work[0],
+          ).toMatchObject({ recoveryMessageId: posted[1]!.messageId });
+          expect(
+            await db.employeeMessage.findUnique({
+              where: { id: job.messageId },
+            }),
+          ).toMatchObject({
+            replyToId: mode === "standalone" ? failed.messageId : notice,
+          });
+          expect(
+            await db.employeeMessage.findUnique({
+              where: { requestKey: job.runId + ":ack" },
+            }),
+          ).toMatchObject({
+            topicId: source.topicId,
+            replyToId: job.messageId,
+          });
+          expect((await replies(failed.messageId))[0].text).toContain(
+            "still missing",
+          );
+          await api()
+            .delete(root + "/attachments/" + posted[1]!.id)
+            .expect(200);
+          const afterDelete = (
+            await api()
+              .get(root + "/messages/" + failed.messageId)
+              .expect(200)
+          ).body;
+          expect(
+            afterDelete.runs.find((item: any) => item.id === failed.runId)
+              .work[0],
+          ).not.toHaveProperty("recoveryMessageId");
+          expect((await run(failed.runId)).status).toBe("superseded");
+        },
+      );
+      it.each(["original request", "delivered report"])(
+        "recovers a unique failed correction when quoting the %s",
+        async (anchor) => {
+          const source = await originalFile();
+          await drain();
+          const [file] = await documents(source.topicId);
+          const failed = await failedCorrection(source.messageId);
+          // A more recent, identical request in another topic cannot win.
+          const other = await originalFile();
+          await drain();
+          const unrelated = await failedCorrection(other.messageId);
+          revise(source.runId, failed.messageId);
+          const replyToId =
+            anchor === "original request" ? source.messageId : file!.messageId;
+          const job = await send(finish, { replyToId });
+          await drain();
+          expect(captures).toContainEqual(
+            expect.objectContaining({
+              event: expect.objectContaining({ id: job.messageId }),
+              replyFailures: [
+                expect.objectContaining({
+                  messageId: failed.messageId,
+                  reason: "DELIVERY_UNVERIFIED",
+                  recovery: expect.objectContaining({
+                    runId: source.runId,
+                    revision: 1,
+                    stepKey: "report",
+                  }),
+                }),
+              ],
+            }),
+          );
+          const posted = await documents(source.topicId);
+          expect(posted).toHaveLength(2);
+          expect(Buffer.from(posted[1]!.bytes!).toString()).toContain(
+            "16-dekabr",
+          );
+          expect(await run(job.runId)).toMatchObject({
+            status: "completed",
+            revision: 2,
+          });
+          expect(await run(failed.runId)).toMatchObject({
+            status: "superseded",
+            work: [
+              expect.objectContaining({
+                target: expect.objectContaining({
+                  resolvedBy: job.runId,
+                  recoveryMessageId: posted[1]!.messageId,
+                }),
+              }),
+            ],
+          });
+          expect((await run(unrelated.runId)).status).toBe("blocked");
+        },
+      );
+      it("does not infer a correction when the report has two failed replies", async () => {
+        const source = await originalFile();
+        await drain();
+        const [file] = await documents(source.topicId);
+        const first = await failedCorrection(source.messageId);
+        const second = await failedCorrection(file!.messageId);
+        revise(source.runId, first.messageId);
+        const guessed = await send(finish, { replyToId: source.messageId });
+        await drain();
+        expect(await run(guessed.runId)).toMatchObject({
+          status: "blocked",
+          work: [expect.objectContaining({ result: "GOAL_CHANGED" })],
+        });
+        expect((await run(first.runId)).status).toBe("blocked");
+        expect((await run(second.runId)).status).toBe("blocked");
+        expect((await run(source.runId)).status).toBe("completed");
+        expect(await documents(source.topicId)).toHaveLength(1);
+      });
+      it.each(["superseded", "deleted"])(
+        "does not infer recovery from a %s report quote",
+        async (state) => {
+          const source = await originalFile();
+          await drain();
+          const [file] = await documents(source.topicId);
+          const failed = await failedCorrection(source.messageId);
+          if (state === "deleted") {
+            await api()
+              .delete(root + "/attachments/" + file!.id)
+              .expect(200);
+          } else {
+            revise(source.runId);
+            await send(correction, { replyToId: source.messageId });
+            await drain();
+            expect((await run(source.runId)).status).toBe("superseded");
+          }
+          let offered: unknown;
+          turnAnswer = (ctx) => {
+            offered = ctx.replyFailures ?? [];
+            return { answer: "Please identify the current report." };
+          };
+          await send(finish, { replyToId: file!.messageId });
+          await drain();
+          expect(offered).toEqual([]);
+          expect((await run(failed.runId)).status).toBe("blocked");
+        },
+      );
+      it("cannot link an unrelated failure or claim recovery without a receipt", async () => {
+        const source = await originalFile();
+        await drain();
+        const failed = await failedCorrection(source.messageId);
+        const other = await originalFile();
+        await drain();
+        revise(other.runId, failed.messageId);
+        const wrong = await send(finish);
+        await drain();
+        expect((await run(wrong.runId)).status).toBe("blocked");
+        expect((await run(other.runId)).status).toBe("completed");
+        expect(await documents(other.topicId)).toHaveLength(1);
+        revise(source.runId, failed.messageId);
+        const job = await send(finish, { replyToId: failed.messageId });
+        await worker.one();
+        expect((await run(job.runId)).revision).toBe(2);
+        turnAnswer = () => ({
+          answer: "Unable to verify the final document.",
+          blocked: true,
+          blockReason: "DELIVERY_UNVERIFIED",
+        });
+        await drain();
+        expect((await run(job.runId)).status).toBe("blocked");
+        expect((await run(failed.runId)).status).toBe("blocked");
+      });
+    });
+    it("keeps the exact missing-resource explanation in chat and its reason in activity", async () => {
+      const answer =
+        "I couldn't find Quasar-QX77.txt. Which folder contains it?";
+      turnAnswer = () => ({
+        answer,
+        blocked: true,
+        blockReason: "RESOURCE_NOT_FOUND",
+      });
+      const item = await send(
+        "Check for Quasar-QX77.txt and tell me only if it's missing.",
+      );
+      await drain();
+      const { body } = await api().get(root).expect(200);
+      const status = body.runs.find((r: any) => r.id === item.runId);
+      expect(status).toMatchObject({
+        status: "blocked",
+        work: [expect.objectContaining({ result: "RESOURCE_NOT_FOUND" })],
+      });
+      expect(status.activity.at(-1)).toMatchObject({
+        event: "blocked",
+        reason: "RESOURCE_NOT_FOUND",
+      });
+      expect(JSON.stringify(status.activity)).not.toContain("Quasar-QX77");
+      expect(await replies(item.messageId)).toMatchObject([{ text: answer }]);
+      turnAnswer = (ctx) => {
+        expect(ctx.replyFailures).toContainEqual(
+          expect.objectContaining({
+            messageId: item.messageId,
+            reason: "RESOURCE_NOT_FOUND",
+          }),
+        );
+        return { answer: "The file wasn't found." };
+      };
+      const explanation = await send("Why didn't I get a copy?", {
+        replyToId: item.messageId,
+      });
+      await drain();
+      expect((await run(explanation.runId)).status).toBe("completed");
+    });
+    it.each(["initial", "after acknowledgement"])(
+      "honors a new cooldown at the %s handoff without counting an unsent call",
+      async (stage) => {
+        const initial = stage === "initial";
+        const job = await send("Please investigate the Quasar schedule.");
+        const models = app.get(EmployeeModel);
+        const respond = models.respondToTurn.bind(models);
+        const until = new Date(Date.now() + 120000);
+        const first = captures.length;
+        turnAnswer = (ctx) =>
+          ctx.canAcknowledge
+            ? { acknowledge: "I’ll check the Quasar schedule." }
+            : { answer: "The schedule is missing." };
+        const hook = jest
+          .spyOn(models, "respondToTurn")
+          .mockImplementation(async (...args) => {
+            const view = args[1] as {
+              event: { employeeId: string };
+              acknowledged?: boolean;
+            };
+            if (initial || view.acknowledged)
+              await db.employeeModelCooldown.create({
+                data: {
+                  employeeId: view.event.employeeId,
+                  model: args[0].key,
+                  until,
+                },
+              });
+            return respond(...args);
+          });
+        try {
+          await worker.one();
+          expect(hook.mock.calls.map((args) => args[5])).toEqual(
+            initial ? [true] : [true, false],
+          );
+          expect(captures.slice(first)).toHaveLength(initial ? 0 : 1);
+          expect(await run(job.runId)).toMatchObject({
+            calls: initial ? 0 : 1,
+            work: [
+              expect.objectContaining({
+                state: "queued",
+                attempts: initial ? 0 : 1,
+                dueAt: until,
+                result: "MODEL_RATE_LIMITED",
+                leaseUntil: null,
+              }),
+            ],
+          });
+        } finally {
+          hook.mockRestore();
+          await db.employeeModelCooldown.deleteMany({
+            where: { employee: { projectId: p } },
+          });
+        }
+        await db.employeeWork.updateMany({
+          where: { runId: job.runId },
+          data: { dueAt: new Date(0) },
+        });
+        await drain();
+        expect(await run(job.runId)).toMatchObject({
+          status: "completed",
+          calls: 2,
+        });
+        const messages = await db.employeeMessage.findMany({
+          where: { replyToId: job.messageId, role: "employee" },
+          orderBy: { sequence: "asc" },
+        });
+        expect(messages.map((m) => m.text)).toEqual([
+          "I’ll check the Quasar schedule.",
+          "The schedule is missing.",
+        ]);
+      },
+    );
+    it("shares a progress review's Retry-After with owner replies and skips optional reviews while cooling", async () => {
+      const job = await activeAssignment();
+      const before = await run(job.runId);
+      const transport = jest.spyOn(global, "fetch");
+      try {
+        transport.mockResolvedValueOnce(
+          new Response(null, {
+            status: 429,
+            headers: { "Retry-After": "130" },
+          }),
+        );
+        expect(await worker.reviewProgress()).toBe(false);
+        await ageAssignment(job.runId);
+        expect(await worker.reviewProgress()).toBe(false);
+        const question = await send("Any progress on the booking?", {
+          mode: "status",
+          focusRunId: job.runId,
+        });
+        await worker.one();
+        expect(await run(question.runId)).toMatchObject({
+          calls: 0,
+          work: [
+            expect.objectContaining({
+              attempts: 0,
+              state: "queued",
+              result: "MODEL_RATE_LIMITED",
+            }),
+          ],
+        });
+        expect(await run(job.runId)).toMatchObject({
+          calls: before.calls + 1,
+          status: "running",
+        });
+        expect(transport).toHaveBeenCalledTimes(1);
+      } finally {
+        transport.mockRestore();
+        await db.employeeModelCooldown.deleteMany({
+          where: { employee: { projectId: p } },
+        });
+      }
+    });
+    it.each(["existing", "at handoff", "from provider"])(
+      "preserves the exact task for owner review on a cooldown (%s)",
+      async (stage) => {
+        const agent = (await api().get(root).expect(200)).body.employee;
+        const employeeId: string = agent.id;
+        const model = process.env.PROBOXAI_EMPLOYEE_PLANNER_MODEL!;
+        const until = new Date(Date.now() + 120000);
+        const limit = () =>
+          db.employeeModelCooldown.create({
+            data: { employeeId, model, until },
+          });
+        const taskCount = () =>
+          db.task.count({ where: { employeeAuthorId: employeeId } });
+        const count = await taskCount();
+        const models = app.get(EmployeeModel);
+        const review = models.review.bind(models);
+        const hook = jest.spyOn(models, "review");
+        const transport = jest.spyOn(global, "fetch");
+        try {
+          await db.projectEmployee.update({
+            where: { id: employeeId },
+            data: { autoReview: true },
+          });
+          turnAnswer = () => ({
+            steps: [fixtureStep("task", "launch", [], "Check the launch copy")],
+            acceptance: "Prepare the project task.",
+          });
+          const job = await send(
+            "Create a board task to check the launch copy.",
+            { mode: "work" },
+          );
+          await worker.one();
+          await worker.one();
+          const before = await run(job.runId);
+          const task = before.work.find((w) => w.kind === "task")!;
+          expect(task).toMatchObject({
+            state: "queued",
+            digest: expect.any(String),
+            result: expect.any(String),
+          });
+          if (stage === "existing") await limit();
+          if (stage === "at handoff")
+            hook.mockImplementationOnce(async (...args) => {
+              await limit();
+              return review(...args);
+            });
+          transport.mockClear().mockResolvedValueOnce(
+            new Response(null, {
+              status: 429,
+              headers: { "Retry-After": "120" },
+            }),
+          );
+          await worker.one();
+          const sent = stage === "from provider" ? 1 : 0;
+          expect(hook).toHaveBeenCalledTimes(stage === "existing" ? 0 : 1);
+          expect(transport).toHaveBeenCalledTimes(sent);
+          expect((await run(job.runId)).calls).toBe(before.calls + sent);
+          const deadline = await db.employeeModelCooldown.findUniqueOrThrow({
+            where: { employeeId_model: { employeeId, model } },
+          });
+          expect(+deadline.until).toBeGreaterThan(Date.now() + 110000);
+          expect(
+            await db.employeeWork.findUniqueOrThrow({
+              where: { id: task.id },
+              include: { reviews: true },
+            }),
+          ).toMatchObject({
+            state: "review",
+            decision: null,
+            artifactId: null,
+            result: task.result,
+            digest: task.digest,
+            reviews: [
+              {
+                outcome: "ask",
+                reason: "unavailable",
+                model: sent ? model : null,
+              },
+            ],
+          });
+          expect(await taskCount()).toBe(count);
+        } finally {
+          hook.mockRestore();
+          transport.mockRestore();
+          await db.employeeModelCooldown.deleteMany({ where: { employeeId } });
+          await db.projectEmployee.update({
+            where: { id: employeeId },
+            data: { autoReview: agent.autoReview },
+          });
+        }
+      },
+    );
+    it("honors a shared Retry-After, bounds owner retries and resumes exactly once", async () => {
+      const job = await send("Can you check in?");
+      turnAnswer = () => ({ answer: "Here I am." });
+      const transport = jest.spyOn(global, "fetch");
+      const limited = () =>
+        new Response(null, { status: 429, headers: { "Retry-After": "65" } });
+      const expire = async () => {
+        await db.employeeModelCooldown.deleteMany({
+          where: { employee: { projectId: p } },
+        });
+        await db.employeeWork.updateMany({
+          where: { runId: job.runId },
+          data: { dueAt: new Date(0) },
+        });
+      };
+      try {
+        transport.mockResolvedValueOnce(limited());
+        await worker.one();
+        const first = (await run(job.runId)).work[0]!;
+        expect(first).toMatchObject({
+          state: "queued",
+          attempts: 1,
+          result: "MODEL_RATE_LIMITED",
+          leaseUntil: null,
+        });
+        expect(+first.dueAt).toBeGreaterThan(Date.now() + 60000);
+        const next = await send("Any progress since then?");
+        await worker.one();
+        expect(await run(next.runId)).toMatchObject({
+          calls: 0,
+          work: [
+            expect.objectContaining({
+              result: "MODEL_RATE_LIMITED",
+              state: "queued",
+              dueAt: first.dueAt,
+              attempts: 0,
+            }),
+          ],
+        });
+        const { body } = await api().get(root).expect(200);
+        expect(
+          body.runs.find((r: any) => r.id === next.runId).work[0],
+        ).toMatchObject({
+          result: "MODEL_RATE_LIMITED",
+          retryAt: first.dueAt.toISOString(),
+        });
+        expect(transport).toHaveBeenCalledTimes(1);
+        await api()
+          .post(root + "/runs/" + next.runId + "/control")
+          .send({ action: "cancel", expectedRevision: 1 })
+          .expect(201);
+        for (let i = 2; i <= 5; i++) {
+          await expire();
+          transport.mockResolvedValueOnce(limited());
+          await worker.one();
+        }
+        expect(await run(job.runId)).toMatchObject({
+          status: "blocked",
+          calls: 5,
+          work: [
+            expect.objectContaining({
+              result: "MODEL_RATE_LIMITED",
+              state: "blocked",
+              attempts: 5,
+              leaseUntil: null,
+            }),
+          ],
+        });
+        expect(await replies(job.messageId)).toHaveLength(0);
+        expect(await worker.one()).toBe(false);
+        await api()
+          .post(root + "/runs/" + job.runId + "/control")
+          .send({ action: "retry", expectedRevision: 1 })
+          .expect(201);
+        await worker.one();
+        expect(transport).toHaveBeenCalledTimes(5);
+        expect((await run(job.runId)).work[0]).toMatchObject({
+          state: "queued",
+          attempts: 0,
+          result: "MODEL_RATE_LIMITED",
+        });
+      } finally {
+        transport.mockRestore();
+        await expire();
+      }
+      await drain();
+      expect(await run(job.runId)).toMatchObject({
+        status: "completed",
+        calls: 6,
+      });
+      expect(await replies(job.messageId)).toMatchObject([
+        { text: "Here I am." },
+      ]);
     });
     it("commits one model acknowledgement before continuing the original request", async () => {
       turnAnswer = (ctx) =>
@@ -630,6 +1953,82 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       expect(replies[0]?.requestKey).toBe(job.runId + ":ack");
       expect((await run(job.runId)).calls).toBe(2);
     });
+    it("leaves no reply or reaction on an explicit no-response FYI and requests an answer for an actual question", async () => {
+      turnAnswer = (ctx) =>
+        ctx.correction ? { silent: true } : { reaction: "👍" };
+      const fyi = await send("FYI. No reply or reaction needed.");
+      await drain();
+      expect(await run(fyi.runId)).toMatchObject({
+        status: "completed",
+        calls: 2,
+      });
+      expect(await replies(fyi.messageId)).toHaveLength(0);
+      expect(
+        (
+          await db.employeeMessage.findUniqueOrThrow({
+            where: { id: fyi.messageId },
+          })
+        ).reaction,
+      ).toBeNull();
+      turnAnswer = (ctx) =>
+        ctx.correction ? { answer: "Seven places." } : { reaction: "👍" };
+      const actual = await send("Great! How many places are left?");
+      await drain();
+      expect(await replies(actual.messageId)).toMatchObject([
+        { text: "Seven places." },
+      ]);
+      expect(
+        (
+          await db.employeeMessage.findUniqueOrThrow({
+            where: { id: actual.messageId },
+          })
+        ).reaction,
+      ).toBeNull();
+    });
+    it.each(["continue", "repeat"])(
+      "holds an acknowledged request open after a standalone emoji (%s)",
+      async (next) => {
+        const job = await send(
+          "Check the Quasar schedule and tell me what is missing.",
+        );
+        const seen: any[] = [];
+        turnAnswer = (ctx) => {
+          seen.push(ctx);
+          if (ctx.canAcknowledge)
+            return { acknowledge: "I’ll check the schedule." };
+          if (ctx.correction && next === "continue")
+            return { answer: "Which Quasar calendar should I check?" };
+          return { reaction: "👍" };
+        };
+        await drain();
+        const original = await db.employeeMessage.findUniqueOrThrow({
+          where: { id: job.messageId },
+        });
+        expect(original.reaction).toBeNull();
+        const saved = await run(job.runId);
+        expect(saved.calls).toBe(3);
+        expect(seen[2]).toMatchObject({
+          acknowledged: true,
+          canAcknowledge: false,
+          correction: expect.stringMatching(/reaction/i),
+        });
+        const ack = {
+          kind: "acknowledgement",
+          text: "I’ll check the schedule.",
+        };
+        if (next === "continue") {
+          expect(saved.status).toBe("completed");
+          expect(await replies(job.messageId)).toMatchObject([
+            ack,
+            { text: "Which Quasar calendar should I check?" },
+          ]);
+        } else {
+          expect(saved.status).toBe("blocked");
+          expect(saved.work[0]?.result).toBe("MODEL_PLAN_INVALID");
+          expect(await replies(job.messageId)).toMatchObject([ack]);
+        }
+      },
+    );
     it("does not publish a completion claim for an undelivered PDF, even with zero planned steps", async () => {
       const contexts: any[] = [];
       turnAnswer = (ctx) => {
@@ -650,6 +2049,121 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       });
       expect(await replies(job.messageId)).toHaveLength(0);
     });
+    it.each([
+      ["Could you send me two separate PDFs, please?", ["pdf", "pdf"]],
+      [twoFileBrief, ["document", "document"]],
+      ["Attach a CSV and save a private Space draft.", ["document", "draft"]],
+      ["Attach Index.pdf and another PDF.", ["pdf", "pdf"]],
+      ["Не могли бы вы прислать два PDF?", ["pdf", "pdf"]],
+      ["Ikkita PDF fayl yubora olasizmi?", ["pdf", "pdf"]],
+      [
+        "Attach a PDF and create two board tasks, not on Telegram.",
+        ["pdf", "task", "task"],
+      ],
+      ["Doskaga ikkita vazifa qo‘shing.", ["task", "task"]],
+      ["Пришлите отчёт в PDF и таблицу CSV.", ["pdf", "document"]],
+      ["Iltimos, ikkita PDF fayl yuboring.", ["pdf", "pdf"]],
+    ] as const)(
+      "blocks a paraphrased request with missing receipts, %s",
+      async (text, requiredOutcomes) => {
+        const contexts: any[] = [];
+        turnAnswer = (ctx) => {
+          contexts.push(ctx);
+          return { answer: "Everything is attached." };
+        };
+        const job = await send(text);
+        await drain();
+        expect(contexts[0]).toMatchObject({ requiredOutcomes });
+        if (text === twoFileBrief)
+          expect(contexts[0].requiredFiles).toEqual([
+            { name: "Brief.txt", mime: "text/plain" },
+            { name: "Totals.csv", mime: "text/csv" },
+          ]);
+        expect((await run(job.runId)).status).toBe("blocked");
+        expect(await replies(job.messageId)).toHaveLength(0);
+      },
+    );
+    it.each([
+      "complete",
+      "duplicate",
+      "misnamed",
+      "corrupt",
+      "wrong reply",
+    ] as const)(
+      "verifies multiple deliverables against the exact reply and stored bytes (%s)",
+      async (scenario) => {
+        const job = await send("Please attach Alpha.txt and Beta.txt.");
+        const seen: any[] = [];
+        turnAnswer = (ctx) => {
+          seen.push(ctx);
+          if (ctx.canAcknowledge)
+            return {
+              acknowledge: "I’ll prepare both files.",
+              outcomes: ["document", "document"],
+            };
+          if (!ctx.dependencies.length)
+            return {
+              acceptance: "Both attachments",
+              outcomes: ["document"],
+              steps: ["Alpha", "Beta"].map((name, i) => ({
+                ...fixtureStep(
+                  "document",
+                  name.toLowerCase(),
+                  [],
+                  scenario === "duplicate" ? "Same content" : "Write " + name,
+                ),
+                target: {
+                  name:
+                    (scenario === "misnamed" && i ? "Other" : name) + ".txt",
+                },
+              })),
+            };
+          return {
+            answer: "Both are attached.",
+            verifiedKeys: ["alpha", "beta"],
+          };
+        };
+        if (scenario === "corrupt" || scenario === "wrong reply") {
+          let changed = false;
+          interceptFixture = async (ctx) => {
+            if (!ctx.dependencies?.length || ctx.step !== "turn" || changed)
+              return;
+            changed = true;
+            const file = await db.employeeAttachment.findFirstOrThrow({
+              where: {
+                name: "Beta.txt",
+                message: { replyToId: job.messageId },
+              },
+            });
+            if (scenario === "corrupt")
+              await db.employeeAttachment.update({
+                where: { id: file.id },
+                data: { bytes: Buffer.alloc(file.size, 65) },
+              });
+            else
+              await db.employeeMessage.update({
+                where: { id: file.messageId },
+                data: { replyToId: null },
+              });
+          };
+        }
+        await drain();
+        expect(seen[0].requiredOutcomes).toEqual(["document", "document"]);
+        expect(seen.at(-1).requiredFiles).toEqual([
+          { mime: "text/plain", name: "Alpha.txt" },
+          { mime: "text/plain", name: "Beta.txt" },
+        ]);
+        const completed = scenario === "complete";
+        expect((await run(job.runId)).status).toBe(
+          completed ? "completed" : "blocked",
+        );
+        expect(
+          (await replies(job.messageId)).filter(
+            (m: any) => m.text === "Both are attached.",
+          ),
+        ).toHaveLength(completed ? 1 : 0);
+      },
+    );
     it("preserves every accepted outcome after acknowledgement and a narrower plan", async () => {
       const seen: any[] = [];
       turnAnswer = (ctx) => {
@@ -682,7 +2196,10 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       );
       await drain();
       expect((await run(job.runId)).status).toBe("blocked");
-      expect(seen.at(-1).requiredOutcomes).toEqual(["document", "task"]);
+      expect([...seen.at(-1).requiredOutcomes].sort()).toEqual([
+        "document",
+        "task",
+      ]);
       const messages = await replies(job.messageId);
       expect(
         messages.filter((m: any) => m.kind === "acknowledgement"),
@@ -740,46 +2257,111 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       expect(seen).toHaveLength(4);
     });
 
-    it("does not let a quiet local lookup bypass acknowledgement of subsequent work", async () => {
-      const seen: any[] = [];
-      turnAnswer = (ctx) => {
-        seen.push(ctx);
-        if (ctx.correction)
-          return { acknowledge: "I’ll investigate the project documents." };
-        if (!ctx.observations.length)
-          return { tool: "memory.search", q: "Quasar", quiet: "lookup" };
-        if (ctx.observations.length === 1)
-          return { tool: "project.search", q: "Quasar" };
-        return { answer: "I checked the project." };
-      };
+    it("rejects a standalone emoji in place of an acknowledgement for withheld work", async () => {
+      turnAnswer = (ctx) =>
+        ctx.correction
+          ? { reaction: "👍" }
+          : { tool: "project.search", q: "Quasar" };
       const job = await send(
-        "Acknowledge first. Find the report mentioned in the Quasar note.",
+        "Acknowledge first. Find the Quasar project report.",
       );
       await drain();
-      expect(seen).toHaveLength(5);
-      expect(seen[2]).toMatchObject({
-        canAcknowledge: true,
-        observations: [{ tool: "memory.search" }],
+      expect(await run(job.runId)).toMatchObject({
+        status: "blocked",
+        calls: 2,
+        work: [{ result: "MODEL_PLAN_INVALID" }],
       });
-      expect(seen[3]).toMatchObject({
-        canAcknowledge: false,
-        acknowledged: true,
-        observations: [{ tool: "memory.search" }],
-      });
-      expect(seen[4].observations[1].tool).toBe("project.search");
+      expect(
+        (
+          await db.employeeMessage.findUniqueOrThrow({
+            where: { id: job.messageId },
+          })
+        ).reaction,
+      ).toBeNull();
+    });
+
+    it("allows an emoji alongside work after acknowledgement and still requires the result", async () => {
+      turnAnswer = (ctx) => {
+        if (ctx.canAcknowledge)
+          return { acknowledge: "I’ll review the proposal." };
+        if (!ctx.dependencies.length)
+          return {
+            reaction: "👀",
+            acceptance: "A verified review",
+            steps: [fixtureStep("analysis", "review")],
+          };
+        return { answer: "Here is the review.", verifiedKeys: ["review"] };
+      };
+      const job = await send(
+        "Review my proposal and mark it with 👀 when you begin.",
+      );
+      await drain();
+      const saved = await run(job.runId);
+      expect(saved.status).toBe("completed");
+      expect(saved.work).toContainEqual(
+        expect.objectContaining({ key: "review", state: "done" }),
+      );
+      expect(
+        (
+          await db.employeeMessage.findUniqueOrThrow({
+            where: { id: job.messageId },
+          })
+        ).reaction,
+      ).toBe("👀");
       expect(await replies(job.messageId)).toMatchObject([
-        { kind: "acknowledgement" },
-        { text: "I checked the project." },
+        { kind: "acknowledgement", text: "I’ll review the proposal." },
+        { text: "Here is the review." },
       ]);
     });
-    it("continues a lost lease after acknowledgement without a duplicate or stale reply", async () => {
+
+    it.each([true, false])(
+      "does not let a quiet local lookup bypass acknowledgement of subsequent work (explicit receipt %s)",
+      async (explicit) => {
+        const seen: any[] = [];
+        turnAnswer = (ctx) => {
+          seen.push(ctx);
+          if (ctx.correction)
+            return { acknowledge: "I’ll investigate the project documents." };
+          const preference = ctx.canAcknowledge ? { quiet: "lookup" } : {};
+          if (!ctx.observations.length)
+            return { tool: "memory.search", q: "Quasar", ...preference };
+          if (ctx.observations.length === 1)
+            return { tool: "project.search", q: "Quasar", ...preference };
+          return { answer: "I checked the project." };
+        };
+        const job = await send(
+          (explicit ? "Acknowledge first. " : "") +
+            "Find the report mentioned in the Quasar note.",
+        );
+        await drain();
+        expect(seen).toHaveLength(5);
+        expect(seen[explicit ? 1 : 2]).toMatchObject({
+          canAcknowledge: true,
+          correction: expect.any(String),
+          observations: explicit ? [] : [{ tool: "memory.search" }],
+        });
+        expect(seen[3]).toMatchObject({
+          canAcknowledge: false,
+          acknowledged: true,
+          observations: [{ tool: "memory.search" }],
+        });
+        expect(seen[4].observations[1].tool).toBe("project.search");
+        expect(await replies(job.messageId)).toMatchObject([
+          { kind: "acknowledgement" },
+          { text: "I checked the project." },
+        ]);
+      },
+    );
+    it("continues a lost lease after acknowledgement without a duplicate or standalone emoji", async () => {
       const models = app.get(EmployeeModel);
       const respond = models.respondToTurn.bind(models);
       const job = await send("Acknowledge first. Check the Quasar schedule.");
       turnAnswer = (ctx) =>
         ctx.canAcknowledge
           ? { acknowledge: "I’ll check the schedule." }
-          : { answer: "The new worker checked it." };
+          : ctx.correction
+            ? { answer: "The new worker checked it." }
+            : { reaction: "👍" };
       const hook = jest.spyOn(models, "respondToTurn");
       let dropped = false;
       hook.mockImplementation(async (...args) => {
@@ -813,7 +2395,15 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
         expect(hook.mock.calls.at(-1)?.[1]).toMatchObject({
           canAcknowledge: false,
           acknowledged: true,
+          correction: expect.stringMatching(/reaction/i),
         });
+        expect(
+          (
+            await db.employeeMessage.findUniqueOrThrow({
+              where: { id: job.messageId },
+            })
+          ).reaction,
+        ).toBeNull();
         expect(await replies(job.messageId)).toMatchObject([
           { kind: "acknowledgement", text: "I’ll check the schedule." },
           { text: "The new worker checked it." },
@@ -1227,67 +2817,387 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
         }
       },
     );
-    it("edits only the quoted private reply and keeps the original id and a separate receipt", async () => {
+    const reactPath = (messageId: string) =>
+      root + "/messages/" + messageId + "/reaction";
+    const react = (
+      messageId: string,
+      reaction: string | null,
+      expectedRevision: number,
+    ) => api().put(reactPath(messageId)).send({ reaction, expectedRevision });
+    it("measures conversation stage latency with real HTTP and durable receipts", async () => {
+      const samples: Record<string, number[]> = {};
+      const record = (stage: string, start: number) => {
+        (samples[stage] ??= []).push(performance.now() - start);
+      };
+      const prompts = [
+        ["en", "Acknowledge first. Check Quasar, then attach Count.txt."],
+        [
+          "ru",
+          "Сначала подтвердите получение. Проверьте Quasar и прикрепите Count.txt.",
+        ],
+        [
+          "uz",
+          "Avval qabul qilganingizni tasdiqlang. Quasar ni tekshiring va Count.txt faylini biriktiring.",
+        ],
+      ] as const;
+      for (let i = 0; i < 12; i++) {
+        const [language, text] = prompts[i % prompts.length]!;
+        const requestId = uuid();
+        const started = performance.now();
+        const job = await send(text, { language, requestId });
+        record("intake", started);
+        const receiptAt = performance.now();
+        expect(
+          (
+            await api()
+              .get(root + "/receipts/" + requestId)
+              .expect(200)
+          ).body,
+        ).toEqual(job);
+        record("lookupReceipt", receiptAt);
+        let read = false;
+        turnAnswer = (ctx) => {
+          if (ctx.canAcknowledge)
+            return {
+              acknowledge: "I’ll check the count.",
+              outcomes: ["document"],
+            };
+          if (ctx.dependencies.length)
+            return { answer: "Count attached.", verifiedKeys: ["count"] };
+          if (!ctx.observations.length)
+            return { tool: "project.search", q: "Quasar" };
+          read = true;
+          record("firstToolResult", started);
+          return {
+            acceptance: "Count as an attachment",
+            steps: [
+              {
+                ...fixtureStep("document", "count", [], "Synthetic count " + i),
+                target: { name: "Count.txt" },
+              },
+            ],
+          };
+        };
+        interceptFixture = async (ctx) => {
+          if (
+            !ctx.acknowledged ||
+            ctx.observations.length ||
+            ctx.dependencies.length ||
+            ctx.step !== "turn"
+          )
+            return;
+          const ack = await db.employeeMessage.findUnique({
+            where: { requestKey: job.runId + ":ack" },
+          });
+          expect(ack?.replyToId).toBe(job.messageId);
+          record("ackVisible", started);
+        };
+        await drain();
+        record("final", started);
+        expect(read).toBe(true);
+        const readAt = performance.now();
+        const before = (
+          await api().get(root).query({ view: "conversation" }).expect(200)
+        ).body;
+        record("read", readAt);
+        const out = before.messages.filter(
+          (m: any) => m.replyToId === job.messageId && m.role === "employee",
+        );
+        expect(
+          out.filter((m: any) => m.kind === "acknowledgement"),
+        ).toHaveLength(1);
+        const files = out.flatMap((m: any) => m.attachments ?? []);
+        expect(files).toMatchObject([{ name: "Count.txt" }]);
+        const attachment = await api()
+          .get(root + "/attachments/" + files[0].id)
+          .expect(200);
+        expect(attachment.body.toString()).toContain("Synthetic count " + i);
+        record("downloadVerified", started);
+        const message = out.find((m: any) => m.text === "Count attached.");
+        const reactAt = performance.now();
+        await react(message.id, "👍", 0).expect(200);
+        record("reaction", reactAt);
+        const deltaAt = performance.now();
+        const delta = (
+          await api()
+            .get(root)
+            .query({ view: "conversation", after: before.cursor })
+            .expect(200)
+        ).body;
+        record("delta", deltaAt);
+        expect(delta.base).toBe(before.cursor);
+        expect(delta.messages).toMatchObject([
+          { id: message.id, ownerReaction: "👍", reactionRevision: 1 },
+        ]);
+        expect(
+          (await api().get(root).query({ view: "conversation" }).expect(200))
+            .body.cursor,
+        ).toBe(delta.cursor);
+      }
+      const stages = [
+        "intake",
+        "lookupReceipt",
+        "ackVisible",
+        "firstToolResult",
+        "final",
+        "read",
+        "downloadVerified",
+        "reaction",
+        "delta",
+      ];
+      const summary = Object.fromEntries(
+        stages.map((stage) => {
+          const row = samples[stage]!.sort((a, b) => a - b);
+          expect(row).toHaveLength(12);
+          return [
+            stage,
+            { p50: Math.round(row[5]!), p95: Math.round(row[11]!) },
+          ];
+        }),
+      );
+      if (process.env.EMPLOYEE_REPLAY_REPORT)
+        console.info("Conversation stage latency (ms)", {
+          samples: 12,
+          provider: "loopback",
+          languages: ["en", "ru", "uz"],
+          ...summary,
+        });
+    }, 60000);
+    it("adds, replaces and clears only the owner's feedback with one message delta and no work", async () => {
       turnAnswer = () => ({ answer: "Meet at nine." });
       const first = await send("Draft the Quasar note.");
       await drain();
       const [original] = await replies(first.messageId);
+      expect(original.reactionRevision).toBe(0);
       const before = (await api().get(root).expect(200)).body;
+      const prior = await run(first.runId);
+      const posted = captures.length;
       const agent = await db.projectEmployee.findUniqueOrThrow({
         where: { projectId_ownerId: { projectId: p, ownerId: owner } },
       });
-      const resolve = (version: string) =>
+      const resolve = () =>
         searchSources(db, agent, new Set(grants), { q: "" }, [
-          { type: "message", id: original.id, version },
-        ]);
-      const version = String(original.sequence);
-      expect(await resolve(version)).toMatchObject([
-        { excerpt: "Meet at nine." },
-      ]);
-      const read = { tool: "message.read", messageId: original.id };
-      turnAnswer = (ctx) => {
-        if (!ctx.observations.length) return read;
-        return {
-          answer: "I updated the time.",
-          edit: {
-            messageId: original.id,
-            version: ctx.observations.at(-1).result.editVersion,
-            text: "Meet at ten.",
+          {
+            type: "message",
+            id: original.id,
+            version: String(original.sequence),
           },
-        };
+        ]);
+      const sources = await resolve();
+      expect(sources).toMatchObject([{ excerpt: "Meet at nine." }]);
+      const receipt = {
+        messageId: original.id,
+        ownerReaction: "👩🏽‍💻",
+        reactionRevision: 1,
       };
-      const correction = await send("Edit the time to ten in this reply.", {
-        replyToId: original.id,
-      });
-      await drain();
-      expect(await replies(first.messageId)).toMatchObject([
-        { id: original.id, text: "Meet at ten.", editRevision: 1 },
-      ]);
-      expect(await replies(correction.messageId)).toMatchObject([
-        { text: "I updated the time." },
-      ]);
-      expect(await resolve(version)).toEqual([]);
-      expect(await resolve(version + ":1")).toMatchObject([
-        { excerpt: "Meet at ten." },
-      ]);
+      await react(original.id, "👩🏽‍💻", 0).expect(200, receipt);
       const diff = (
         await api().get(root).query({ after: before.cursor }).expect(200)
       ).body;
-      expect(diff.messages).toContainEqual(
-        expect.objectContaining({
-          id: original.id,
-          text: "Meet at ten.",
-          editRevision: 1,
-        }),
-      );
-      const prior = await run(first.runId);
-      expect(prior.work.find((w) => w.kind === "chat")?.result).toBe(
-        "Meet at ten.",
+      expect(diff.base).toBe(before.cursor);
+      expect(diff.messages).toEqual([
+        { ...original, ownerReaction: "👩🏽‍💻", reactionRevision: 1 },
+      ]);
+      expect(diff.runs).toBeUndefined();
+      await react(original.id, "👩🏽‍💻", 0).expect(200, receipt);
+      expect((await api().get(root).expect(200)).body.cursor).toBe(diff.cursor);
+      await react(original.id, "❤️", 1).expect(200, {
+        messageId: original.id,
+        ownerReaction: "❤️",
+        reactionRevision: 2,
+      });
+      await react(original.id, "👩🏽‍💻", 0).expect(409);
+      const anchor = (
+        await api()
+          .get(root + "/messages/" + original.id)
+          .expect(200)
+      ).body;
+      expect(anchor.messages).toContainEqual({
+        ...original,
+        ownerReaction: "❤️",
+        reactionRevision: 2,
+      });
+      await react(original.id, null, 2).expect(200, {
+        messageId: original.id,
+        ownerReaction: null,
+        reactionRevision: 3,
+      });
+      await react(original.id, null, 2).expect(200);
+      // Even after clearing, a delayed client cannot replay its first choice.
+      await react(original.id, "👩🏽‍💻", 0).expect(409);
+      expect(await replies(first.messageId)).toEqual([
+        { ...original, reactionRevision: 3 },
+      ]);
+      expect(await run(first.runId)).toEqual(prior);
+      expect(await resolve()).toEqual(sources);
+      expect(captures).toHaveLength(posted);
+      expect(await worker.one()).toBe(false);
+      expect((await api().get(root).expect(200)).body.messages).toHaveLength(
+        before.messages.length,
       );
     });
-    it("preserves the access checks for an edited reply grounded in a pinned owner note", async () => {
-      const id = uuid();
-      const path = root + "/memories/" + id;
+    it("rejects invalid reactions, wrong authors and foreign messages, and serializes competing tabs", async () => {
+      turnAnswer = () => ({ answer: "A note." });
+      const first = await send("Write a Quasar note.");
+      await drain();
+      const [original] = await replies(first.messageId);
+      await react(first.messageId, "👍", 0).expect(404);
+      await react(uuid(), "👍", 0).expect(404);
+      await react(original.id, "👍", 0).set("x-peer", "1").expect(404);
+      for (const reaction of ["", "yes", "👍👎", "🏽", "👍 ", 1, {}, ["👍"]])
+        await api()
+          .put(reactPath(original.id))
+          .send({ reaction, expectedRevision: 0 })
+          .expect(400);
+      for (const body of [
+        { reaction: "👍" },
+        { expectedRevision: 0 },
+        { reaction: "👍", expectedRevision: -1 },
+        { reaction: "👍", expectedRevision: 0, role: "employee" },
+        { reaction: "👍", expectedRevision: 0, text: "Replaced" },
+      ])
+        await api().put(reactPath(original.id)).send(body).expect(400);
+      const race = await Promise.all(
+        ["👍", "👎"].map((emoji) => react(original.id, emoji, 0)),
+      );
+      expect(race.map((r) => r.status).sort()).toEqual([200, 409]);
+      const winner = race.find((r) => r.status === 200)!.body;
+      expect(await replies(first.messageId)).toEqual([
+        {
+          ...original,
+          ownerReaction: winner.ownerReaction,
+          reactionRevision: 1,
+        },
+      ]);
+      const seen: any[] = [];
+      turnAnswer = (ctx) => {
+        seen.push(ctx);
+        return ctx.observations.length
+          ? { answer: "I see your feedback." }
+          : { tool: "message.read", messageId: original.id, quiet: "lookup" };
+      };
+      await send("What did I react with?", { replyToId: original.id });
+      await drain();
+      const feedback = expect.objectContaining({
+        id: original.id,
+        role: "employee",
+        text: "A note.",
+        ownerReaction: winner.ownerReaction,
+      });
+      expect(seen[0].topic).toContainEqual(feedback);
+      expect(seen[1].observations[0].result).toEqual(feedback);
+      expect(seen[1].observations[0].result).not.toHaveProperty(
+        "employeeReaction",
+      );
+      expect(seen[1].observations[0].result).not.toHaveProperty("editVersion");
+      await send("What feedback did I leave earlier?");
+      await drain();
+      expect(seen[2].history).toContainEqual(feedback);
+    });
+    it("reads earlier message pages by sequence without gaps, duplicates or a later concurrent arrival", async () => {
+      const employee = await db.projectEmployee.findFirstOrThrow({
+        where: { ownerId: owner, projectId: p },
+      });
+      const topic = await db.employeeTopic.create({
+        data: { employeeId: employee.id, title: "Quasar archive" },
+      });
+      topics.add(topic.id);
+      const rows = Array.from({ length: 28 }, (_, i) => ({
+        id: uuid(),
+        topicId: topic.id,
+        role: "owner",
+        authorName: "Owner",
+        requestKey: uuid(),
+        text: "Archive entry " + i,
+      }));
+      await db.employeeMessage.createMany({ data: rows });
+      const ids: string[] = [];
+      const cursors: number[] = [];
+      turnAnswer = (ctx) => {
+        const last = ctx.observations.at(-1)?.result;
+        if (!last) return { tool: "message.history", quiet: "lookup" };
+        ids.push(...last.items.map((m: any) => m.id));
+        if (ids.length < 28 && last.nextBeforeSequence) {
+          cursors.push(last.nextBeforeSequence);
+          return {
+            tool: "message.history",
+            beforeSequence: last.nextBeforeSequence,
+            quiet: "lookup",
+          };
+        }
+        return { answer: "Checked the archive." };
+      };
+      let late = "";
+      interceptFixture = async (ctx) => {
+        if (!ctx.observations.length || late) return;
+        late = uuid();
+        await db.employeeMessage.create({
+          data: {
+            ...rows[0]!,
+            id: late,
+            requestKey: uuid(),
+            text: "Written concurrently.",
+          },
+        });
+      };
+      const ask = await send("Read the latest 28 archive entries.");
+      await drain();
+      expect(late).toBeTruthy();
+      expect(ids.slice(0, 28)).toEqual(rows.map((r) => r.id).reverse());
+      expect(ids).not.toContain(late);
+      expect(new Set(ids).size).toBe(ids.length);
+      expect(cursors).toHaveLength(2);
+      expect(cursors[1]).toBeLessThan(cursors[0]!);
+      expect(await replies(ask.messageId)).toMatchObject([
+        { text: "Checked the archive." },
+      ]);
+    });
+    it.each(["quoted", "exact read"])(
+      "rebuilds the %s reply if feedback changes during inference",
+      async (stage) => {
+        turnAnswer = () => ({ answer: "Feedback target." });
+        const first = await send("Write the original note.");
+        await drain();
+        const [original] = await replies(first.messageId);
+        await react(original.id, "👍", 0).expect(200);
+        let changed = false;
+        const observed: string[] = [];
+        turnAnswer = (ctx) => {
+          if (stage === "exact read" && !ctx.observations.length)
+            return {
+              tool: "message.read",
+              messageId: original.id,
+              quiet: "lookup",
+            };
+          const m =
+            stage === "exact read"
+              ? ctx.observations.at(-1).result
+              : ctx.topic.find((m: any) => m.id === original.id);
+          observed.push(m?.ownerReaction);
+          return { answer: "Your feedback was " + m?.ownerReaction };
+        };
+        interceptFixture = async (ctx) => {
+          if (changed || (stage === "exact read" && !ctx.observations.length))
+            return;
+          changed = true;
+          await react(original.id, "🤔", 1).expect(200);
+        };
+        const ask = await send(
+          "Which reaction did I leave?",
+          stage === "quoted" ? { replyToId: original.id } : {},
+        );
+        await drain();
+        expect(observed).toEqual(["👍", "🤔"]);
+        expect(await replies(ask.messageId)).toMatchObject([
+          { text: "Your feedback was 🤔" },
+        ]);
+        expect(await replies(first.messageId)).toMatchObject([
+          { id: original.id, ownerReaction: "🤔", reactionRevision: 2 },
+        ]);
+      },
+    );
+    it("does not allow feedback on a redacted answer or show its prior reaction", async () => {
+      const path = root + "/memories/" + uuid();
       await api()
         .put(path)
         .send({
@@ -1299,114 +3209,82 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
         })
         .expect(200);
       turnAnswer = () => ({ answer: "Nine in the morning." });
-      const job = await send("Quasar draft");
+      const first = await send("Quasar draft");
       await drain();
-      const [original] = await replies(job.messageId);
-      turnAnswer = (ctx) =>
-        ctx.observations.length
-          ? {
-              answer: "I corrected the draft.",
-              edit: {
-                messageId: original.id,
-                version: ctx.observations[0].result.editVersion,
-                text: "Ten local time.",
-              },
-            }
-          : { tool: "message.read", messageId: original.id, quiet: "lookup" };
-      await send("Correct this reply to ten local time.", {
-        replyToId: original.id,
-      });
-      await drain();
-      expect(await replies(job.messageId)).toMatchObject([
-        { text: "Ten local time.", editRevision: 1 },
-      ]);
-      expect(
-        await db.employeeMessage.findUniqueOrThrow({
-          where: { id: original.id },
-        }),
-      ).toMatchObject({ text: "" });
+      const [original] = await replies(first.messageId);
+      await react(original.id, "👍", 0).expect(200);
       await api()
         .delete(path + "?expectedRevision=1")
         .expect(200);
-      const hidden = await replies(job.messageId);
-      expect(hidden).toMatchObject([{ kind: "source_unavailable" }]);
-      expect(JSON.stringify(hidden)).not.toContain("Ten local time.");
+      await react(original.id, "❤️", 1).expect(404);
+      const [hidden] = await replies(first.messageId);
+      expect(hidden.kind).toBe("source_unavailable");
+      expect(hidden).not.toHaveProperty("reactionRevision");
+      expect(hidden).not.toHaveProperty("ownerReaction");
+      expect(JSON.stringify(hidden)).not.toContain("Nine in the morning.");
+      const offset = captures.length;
+      turnAnswer = () => ({ answer: "I can no longer see that reply." });
+      await send("Can you still read this?", { replyToId: original.id });
+      await drain();
+      expect(JSON.stringify(captures.slice(offset))).not.toMatch(
+        /Nine in the morning|👍/,
+      );
     });
-    it("rejects a stale edit even after a successful quoted read", async () => {
-      turnAnswer = () => ({ answer: "Old time." });
-      const first = await send("Draft a Quasar invitation.");
+    it("answers a wording correction separately and rejects even a quoted model edit", async () => {
+      turnAnswer = () => ({ answer: "Meet at nine." });
+      const first = await send("Draft the Quasar note.");
       await drain();
       const [original] = await replies(first.messageId);
-      const models = app.get(EmployeeModel);
-      const respond = models.respondToTurn.bind(models);
-      turnAnswer = (ctx) =>
-        ctx.observations.length
-          ? {
-              answer: "Overwrote it.",
-              edit: {
-                messageId: original.id,
-                version: ctx.observations[0].result.editVersion,
-                text: "Stale.",
-              },
-            }
-          : { tool: "message.read", messageId: original.id, quiet: "lookup" };
-      const hook = jest
-        .spyOn(models, "respondToTurn")
-        .mockImplementation(async (...args) => {
-          const result = await respond(...args);
-          if ("edit" in result.value) {
-            await db.$transaction([
-              db.employeeMessage.update({
-                where: { id: original.id },
-                data: { text: "Newer.", editRevision: 1 },
-              }),
-              db.employeeWork.update({
-                where: { id: original.workId },
-                data: { result: "Newer." },
-              }),
-            ]);
-          }
-          return result;
-        });
-      try {
-        const edit = await send("Edit this reply.", { replyToId: original.id });
-        await worker.one();
-        expect(await replies(first.messageId)).toMatchObject([
-          { text: "Newer.", editRevision: 1 },
-        ]);
-        expect(JSON.stringify(await replies(edit.messageId))).not.toContain(
-          "Overwrote",
-        );
-        expect((await run(edit.runId)).work[0]?.result).toBe("SOURCE_CHANGED");
-      } finally {
-        hook.mockRestore();
-      }
-    });
-    it("does not issue edit versions for unquoted replies or the owner's words", async () => {
-      turnAnswer = () => ({ answer: "A note." });
-      const first = await send("Write a Quasar note.");
+      await react(original.id, "🤔", 0).expect(200);
+      turnAnswer = () => ({
+        answer: "I changed it.",
+        edit: {
+          messageId: original.id,
+          version: "0".repeat(64),
+          text: "Changed.",
+        },
+      });
+      const rejected = await send("Edit the old reply.", {
+        replyToId: original.id,
+      });
+      await worker.one();
+      expect(await replies(rejected.messageId)).toHaveLength(0);
+      await api()
+        .post(root + "/runs/" + rejected.runId + "/control")
+        .send({ action: "cancel", expectedRevision: 1 })
+        .expect(201);
+      turnAnswer = () => ({ answer: "Correction: meet at ten." });
+      const correction = await send("Please correct that time.", {
+        replyToId: original.id,
+      });
       await drain();
-      const [original] = await replies(first.messageId);
-      const seen: unknown[] = [];
-      turnAnswer = (ctx) => {
-        const index = ctx.observations.length;
-        if (index < 2)
-          return {
-            tool: "message.read",
-            messageId: [first.messageId, original.id][index],
-          };
-        seen.push(...ctx.observations.map((item: any) => item.result));
-        return { answer: "I read both." };
-      };
-      await send("Read those two messages.", { replyToId: first.messageId });
-      await drain();
-      expect(seen).toHaveLength(2);
-      for (const row of seen) expect(row).not.toHaveProperty("editVersion");
-      expect(await replies(first.messageId)).toMatchObject([
-        { id: original.id, text: "A note." },
+      expect(await replies(correction.messageId)).toMatchObject([
+        { text: "Correction: meet at ten." },
+      ]);
+      expect(await replies(first.messageId)).toEqual([
+        { ...original, ownerReaction: "🤔", reactionRevision: 1 },
       ]);
     });
-    it("explains a blocked Session once and edits the same private update after recovery", async () => {
+    it.each(["en", "ru", "uz"])(
+      "replays every recognized failure and recovery transition after lost claims in %s",
+      async (language) => {
+        const job = await activeAssignment();
+        const hook = jest.spyOn(app.get(EmployeeModel), "explainIssue");
+        try {
+          await replayIssueTransitions(
+            db,
+            () => worker.explainIssue(),
+            job.runId,
+            language,
+          );
+          expect(hook).not.toHaveBeenCalled();
+        } finally {
+          hook.mockRestore();
+        }
+      },
+      90000,
+    );
+    it("posts one separate recovery update and preserves the owner reaction on the original failure", async () => {
       const job = await activeAssignment();
       const step = await db.employeeWork.findFirstOrThrow({
         where: { runId: job.runId, key: "permit" },
@@ -1427,6 +3305,14 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
         reportFailure(db, step.run.topic.employee, step.run, blocked);
       await enqueue();
       await enqueue();
+      // A just-enqueued failure must be immediately eligible even when a
+      // millisecond column would round the server's timestamp into the future.
+      for (let i = 0; i < 24; i++) {
+        const [row] = await db.$queryRaw<{ due: boolean }[]>`
+          UPDATE "EmployeeIssueReport" SET "dueAt"=DEFAULT WHERE "workId"=${step.id}
+          RETURNING "dueAt"<=statement_timestamp() AS due`;
+        expect(row?.due).toBe(true);
+      }
       const contexts: unknown[] = [];
       turnAnswer = (ctx) => {
         contexts.push(ctx);
@@ -1460,6 +3346,36 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
           where: { workId: step.id },
           data: { dueAt: new Date(0) },
         });
+        const models = app.get(EmployeeModel);
+        const explain = models.explainIssue.bind(models);
+        const hook = jest
+          .spyOn(models, "explainIssue")
+          .mockImplementationOnce(async (...args) => {
+            await db.rolePermission.deleteMany({
+              where: { roleId: role.id, permissionKey },
+            });
+            return explain(...args);
+          });
+        try {
+          expect(await worker.explainIssue()).toBe(false);
+          expect(contexts).toHaveLength(0);
+          expect(
+            await db.employeeIssueReport.findUnique({
+              where: { workId: step.id },
+            }),
+          ).toMatchObject({
+            generation: 1,
+            reportedGeneration: 0,
+            attempts: 1,
+            dueAt: null,
+          });
+        } finally {
+          hook.mockRestore();
+        }
+        await db.rolePermission.create({
+          data: { roleId: role.id, permissionKey },
+        });
+        await Promise.all([enqueue(), enqueue()]);
         const claims = await Promise.all([
           worker.explainIssue(),
           worker.explainIssue(),
@@ -1472,17 +3388,47 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
             text: "The Session stopped after a period of inactivity.",
           }),
         ]);
+        await react(first[0].id, "👀", 0).expect(200);
         expect(JSON.stringify(contexts)).not.toMatch(/Quasar|permit|booking/);
         await enqueue();
         expect(await worker.explainIssue()).toBe(false);
+        const beforeRecovery = (
+          await api().get(root).query({ view: "conversation" }).expect(200)
+        ).body;
+        expect(
+          beforeRecovery.messages.find(
+            (m: { id: string }) => m.id === first[0].id,
+          ),
+        ).toMatchObject({ workId: step.id });
         await db.employeeWork.update({
           where: { id: step.id },
           data: { state: "done", result: "private result" },
+        });
+        const delta = (
+          await api()
+            .get(root)
+            .query({ view: "conversation", after: beforeRecovery.cursor })
+            .expect(200)
+        ).body;
+        const full = (
+          await api().get(root).query({ view: "conversation" }).expect(200)
+        ).body;
+        const prior = (m: { id: string }) => m.id === first[0].id;
+        expect(delta.base).toBe(beforeRecovery.cursor);
+        expect(delta.messages.find(prior)).toEqual(full.messages.find(prior));
+        expect(delta.messages.find(prior)).toMatchObject({
+          workId: null,
+          ownerReaction: "👀",
         });
         expect(await worker.explainIssue()).toBe(true);
         expect(await replies(job.messageId)).toEqual([
           expect.objectContaining({
             id: first[0].id,
+            text: "The Session stopped after a period of inactivity.",
+            ownerReaction: "👀",
+          }),
+          expect.objectContaining({
+            id: expect.not.stringMatching(first[0].id),
             text: "That Session step has now finished.",
           }),
         ]);
@@ -2102,6 +4048,210 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       expect(
         await db.employeeMemory.count({ where: { title: "Quasar stale" } }),
       ).toBe(0);
+    }, 30000);
+    it.each(["already posted", "posted while answering"])(
+      "reports a document %s separately from the assignment's final review",
+      async (timing) => {
+        const name = "Quasar.md";
+        turnAnswer = () => ({
+          acceptance: "Return the report.",
+          steps: [
+            {
+              ...fixtureStep("document", "report", [], "Write the report"),
+              target: { name },
+            },
+          ],
+        });
+        const job = await send("Write a Quasar report.", { mode: "work" });
+        await worker.one();
+        await worker.one();
+        const receipt = await db.employeeMessage.findFirstOrThrow({
+          where: {
+            replyToId: job.messageId,
+            requestKey: { startsWith: job.runId + ":file:" },
+          },
+        });
+        await db.employeeWork.updateMany({
+          where: { runId: job.runId, kind: "plan", state: "queued" },
+          data: { state: "leased", leaseUntil: new Date(Date.now() + 3600000) },
+        });
+        await db.employeeRun.update({
+          where: { id: job.runId },
+          data: { status: "running" },
+        });
+        const late = timing === "posted while answering";
+        if (late)
+          await db.employeeMessage.update({
+            where: { id: receipt.id },
+            data: { requestKey: uuid() },
+          });
+        const before = await run(job.runId);
+        const question = await send("How is it going so far?");
+        const views: any[] = [];
+        turnAnswer = (ctx) => {
+          if (!ctx.observations.length)
+            return { tool: "goal.inspect", runId: job.runId };
+          views.push(ctx);
+          const file = ctx.observations[0].result.filesInChat[0];
+          return {
+            answer: file
+              ? file.name + " is in the chat. The assignment remains open."
+              : "Still verifying the report.",
+          };
+        };
+        const models = app.get(EmployeeModel);
+        const original = models.respondToTurn.bind(models);
+        const mock = jest.spyOn(models, "respondToTurn");
+        let noticeId = receipt.id;
+        mock.mockImplementation(async (...args) => {
+          const result = await original(...args);
+          if (late && views.length === 1) {
+            // The completed work and its digest stay unchanged. Only the
+            // matching file post appears, after the owner's question.
+            const post = await db.employeeMessage.create({
+              data: {
+                topicId: job.topicId,
+                replyToId: job.messageId,
+                role: "employee",
+                authorName: receipt.authorName,
+                text: "",
+                requestKey: receipt.requestKey,
+                resultWorkId: receipt.resultWorkId,
+              },
+            });
+            await db.employeeAttachment.updateMany({
+              where: { messageId: receipt.id },
+              data: { messageId: post.id },
+            });
+            noticeId = post.id;
+          }
+          return result;
+        });
+        try {
+          await worker.one();
+        } finally {
+          mock.mockRestore();
+        }
+        expect(views).toHaveLength(late ? 2 : 1);
+        if (late)
+          expect(views[0].observations[0].result.filesInChat).toEqual([]);
+        expect(views.at(-1).observations).toHaveLength(1);
+        expect(views.at(-1).observations[0].result).toMatchObject({
+          status: "running",
+          filesInChat: [
+            { name, messageId: noticeId, postedAt: expect.any(String) },
+          ],
+          steps: expect.arrayContaining([
+            expect.objectContaining({
+              kind: "plan",
+              stage: "reviewing_after_file_post",
+            }),
+          ]),
+        });
+        expect(await replies(question.messageId)).toEqual([
+          expect.objectContaining({
+            text: "Quasar.md is in the chat. The assignment remains open.",
+          }),
+        ]);
+        const after = await run(job.runId);
+        expect(after.status).toBe("running");
+        expect(after.calls).toBe(before.calls);
+        expect(after.work).toEqual(expect.arrayContaining(before.work));
+      },
+      30000,
+    );
+    it("refreshes a focused status that completes during a direct answer", async () => {
+      const job = await activeAssignment();
+      const question = await send("Where are we?", {
+        mode: "status",
+        focusRunId: job.runId,
+      });
+      const contexts: any[] = [];
+      turnAnswer = (ctx) => {
+        contexts.push(ctx);
+        return { answer: ctx.observations[0]?.result.status ?? "unknown" };
+      };
+      const models = app.get(EmployeeModel);
+      const original = models.respondToTurn.bind(models);
+      const mock = jest.spyOn(models, "respondToTurn");
+      mock.mockImplementation(async (...args) => {
+        const output = await original(...args);
+        if (contexts.length === 1) {
+          await db.employeeWork.updateMany({
+            where: { runId: job.runId },
+            data: { state: "done", leaseUntil: null },
+          });
+          await db.employeeRun.update({
+            where: { id: job.runId },
+            data: { status: "completed" },
+          });
+        }
+        return output;
+      });
+      try {
+        await worker.one();
+        expect(mock.mock.calls.map((args) => args[5])).toEqual([true, false]);
+      } finally {
+        mock.mockRestore();
+      }
+      expect(contexts.map((c) => c.observations[0].result.status)).toEqual([
+        "running",
+        "completed",
+      ]);
+      expect(contexts[1].goals).toContainEqual(
+        expect.objectContaining({
+          runId: job.runId,
+          status: "completed",
+        }),
+      );
+      expect(await replies(question.messageId)).toEqual([
+        expect.objectContaining({ text: "completed" }),
+      ]);
+    }, 30000);
+    it("regenerates a queued legacy status instead of publishing stale currentWork", async () => {
+      const job = await activeAssignment();
+      const text = "Quasar status on the older chat queue";
+      const question = await send(text, {
+        mode: "status",
+        focusRunId: job.runId,
+      });
+      const { initiativeId } = await run(job.runId);
+      await db.employeeRun.update({
+        where: { id: question.runId },
+        data: { modelLed: false },
+      });
+      await db.employeeWork.updateMany({
+        where: { runId: question.runId },
+        data: { kind: "chat", target: { initiativeId, lookup: false } },
+      });
+      const models = app.get(EmployeeModel);
+      const original = models.generate.bind(models);
+      const mock = jest.spyOn(models, "generate");
+      mock.mockImplementationOnce(async (...args) => {
+        const output = await original(...args);
+        await db.employeeWork.updateMany({
+          where: { runId: job.runId, key: "permit" },
+          data: { state: "review", leaseUntil: null },
+        });
+        return output;
+      });
+      const before = captures.length;
+      try {
+        chatReplies.set(text, { text: "Still running" });
+        await worker.one();
+        expect(await replies(question.messageId)).toHaveLength(0);
+        chatReplies.set(text, { text: "Awaiting review" });
+        await worker.one();
+      } finally {
+        mock.mockRestore();
+        chatReplies.delete(text);
+      }
+      expect(
+        captures.slice(before).map((c: any) => c.currentWork.items[0].status),
+      ).toEqual(["running", "waiting"]);
+      expect(await replies(question.messageId)).toEqual([
+        expect.objectContaining({ text: "Awaiting review" }),
+      ]);
     }, 30000);
     it("answers an ordinary progress question using live work and leaves that assignment alone", async () => {
       const job = await activeAssignment();
@@ -3477,10 +5627,16 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       required: expect.arrayContaining(["requestId", "text"]),
       properties: { replyToId: { format: "uuid" } },
     });
+    expect(
+      spec.paths["/projects/{projectId}/employee/messages/{id}/reaction"]?.put
+        ?.responses["200"],
+    ).toBeDefined();
     const messages = {
       type: "array",
       items: {
         properties: {
+          ownerReaction: { type: "string" },
+          reactionRevision: { type: "integer" },
           workId: { type: "string", format: "uuid", nullable: true },
         },
         required: expect.not.arrayContaining(["workId"]),
@@ -5359,6 +7515,15 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       stepKey: "launch",
       deliverables: ["draft"],
     });
+    // Inspect the old version before requesting a revision, as a real primary
+    // does. The write must verify that version. Its dependent verifier must
+    // then check the freshly committed replacement on the same article.
+    const revise = routed.get(change)!;
+    routed.set(change, (ctx) =>
+      ctx.observations?.some((o: { tool: string }) => o.tool === "goal.inspect")
+        ? revise(ctx)
+        : { tool: "goal.inspect", runId: job.runId },
+    );
     const next = await brief(change, { replyToId: job.messageId });
     await drain();
     const updated = await db.employeeWork.findFirstOrThrow({
@@ -5383,6 +7548,15 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
     );
     expect(versions).toHaveLength(1);
     expect(versions[0].text).toBe(updated.result);
+    expect(updated.result).not.toBe(draft.result);
+    expect(
+      await db.employeeWork.findUniqueOrThrow({
+        where: { runId_key: { runId: next.runId, key: "_verify" } },
+      }),
+    ).toMatchObject({ state: "done", result: updated.result });
+    expect(
+      await db.employeeRun.findUniqueOrThrow({ where: { id: next.runId } }),
+    ).toMatchObject({ status: "completed" });
     // An owner edit to this very article, not an unrelated forest change,
     // invalidates the employee's previous receipt before the next write.
     versions[0].text = "Human replacement";
@@ -6903,7 +9077,7 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       }),
     ).toBe(0);
   });
-  it.each(["cancel", "question"])(
+  it.each(["cancel", "question", "outage retry", "outage cancel"])(
     "holds an automatic task review for an accepted quoted owner %s",
     async (action) => {
       const current = (await api().get(root)).body.employee;
@@ -6945,11 +9119,15 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
             where: { runId: job.runId, kind: "task" },
           });
         let accepted = false;
+        let followUp: Awaited<ReturnType<typeof brief>> | undefined;
         hook.mockImplementationOnce(async (...args) => {
           const verdict = await review(...args);
-          await brief(action === "cancel" ? stop : question, {
-            replyToId: job.messageId,
-          });
+          followUp = await brief(
+            action === "cancel" || action === "outage retry" ? stop : question,
+            {
+              replyToId: job.messageId,
+            },
+          );
           accepted = true;
           return verdict;
         });
@@ -6964,15 +9142,56 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
           leaseUntil: null,
         });
         expect(held.result).toBeTruthy();
-        await worker.one();
-        if (action === "cancel") {
+        if (action.startsWith("outage")) {
+          const down = jest
+            .spyOn(global, "fetch")
+            .mockImplementation(
+              async () => new Response(null, { status: 503 }),
+            );
+          try {
+            for (let attempt = 1; attempt <= 5; attempt++) {
+              await db.employeeWork.updateMany({
+                where: { runId: followUp!.runId },
+                data: { dueAt: new Date(0) },
+              });
+              await worker.one();
+            }
+            expect(down).toHaveBeenCalledTimes(5);
+            expect(await worker.one()).toBe(false);
+            expect(await task()).toMatchObject({
+              state: "queued",
+              heldForReplyId: expect.any(String),
+              result: held.result,
+              fence: held.fence,
+            });
+            const inbox = (await api().get(root).expect(200)).body;
+            const original = inbox.runs.find(
+              (item: any) => item.id === job.runId,
+            );
+            expect(original.status).toBe("queued");
+            expect(
+              original.work.find((w: any) => w.id === held.id),
+            ).toMatchObject({ result: "OWNER_REPLY_PENDING", retryAt: null });
+            expect(
+              inbox.runs.find((item: any) => item.id === followUp!.runId)
+                .status,
+            ).toBe("blocked");
+          } finally {
+            down.mockRestore();
+          }
+          await api()
+            .post(root + "/runs/" + followUp!.runId + "/control")
+            .send({
+              action: action === "outage retry" ? "retry" : "cancel",
+              expectedRevision: 1,
+            })
+            .expect(201);
+        }
+        if (action !== "outage cancel") await worker.one();
+        if (action === "cancel" || action === "outage retry") {
           expect((await task()).state).toBe("cancelled");
           expect(await taskCount()).toBe(before);
         } else {
-          await db.employeeWork.update({
-            where: { id: held.id },
-            data: { dueAt: new Date() },
-          });
           await drain();
           expect(await task()).toMatchObject({
             state: "done",
@@ -7307,7 +9526,9 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       });
     }
   }
-  it("launches two real managed Session records through native dispatch and gates delivery on verified checkpoints", async () => {
+  // The worker fixture and Chrome journey must be runnable independently,
+  // including when the test runner selects just one of them.
+  async function ensureSessionGrants() {
     const role = await db.role.findFirstOrThrow({
       where: { workspaceId, key: "employee-test" },
     });
@@ -7329,10 +9550,14 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
         },
         update: {},
       });
-      await db.rolePermission.create({
+      await db.rolePermission.createMany({
+        skipDuplicates: true,
         data: { roleId: role.id, permissionKey: key },
       });
     }
+  }
+  it("launches two real managed Session records through native dispatch and gates delivery on verified checkpoints", async () => {
+    await ensureSessionGrants();
     const initial = (await api().get(root)).body.employee;
     const container = new PluginWorker().command(
       { projectId: p, userId: owner },
@@ -8294,6 +10519,166 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       }),
     ).toBe(0);
   });
+  it("checks a live project directory from a scheduled read-only turn even when the managed Library is empty", async () => {
+    const previous = process.env.PROBOXAI_EMPLOYEE_MODEL_LED_PROJECTS;
+    const { employee } = await ownedEmployee(db, { id: owner, workspaceId }, p);
+    const role = await db.role.findFirstOrThrow({
+      where: { workspaceId, key: "employee-test" },
+    });
+    const grant = { roleId: role.id, permissionKey: "projects.files.read" };
+    const added = await db.rolePermission.createMany({
+      data: [grant],
+      skipDuplicates: true,
+    });
+    const folder = "qa-demo-" + uuid();
+    const name = "index.html";
+    const directory = join(
+      process.env.PROBOXAI_ALLOWED_WORKSPACE_ROOTS!,
+      "employee-fixture",
+      folder,
+    );
+    const schedule = await db.employeeSchedule.create({
+      data: {
+        employeeId: employee.id,
+        brief: "Check the offline demo at " + folder + " and report once.",
+        timezone: "UTC",
+        nextAt: new Date(0),
+        watch: "open",
+        remaining: 1,
+        inputHash: "project-file-fixture",
+      },
+    });
+    try {
+      await mkdir(directory);
+      await writeFile(join(directory, name), "<title>Offline Quasar</title>");
+      await writeFile(join(directory, "styles.css"), "body { color: blue }");
+      await writeFile(join(directory, "README.md"), "Open index.html locally.");
+      await writeFile(join(directory, ".env"), "PRIVATE_FIXTURE=do-not-return");
+      const script = [
+        { tool: "file.search", q: folder },
+        { tool: "file.lookup", path: folder },
+        { tool: "file.lookup", path: folder + "/" + name },
+        { tool: "file.lookup", path: folder + "/styles.css" },
+        { tool: "file.lookup", path: folder + "/README.md" },
+        { tool: "file.lookup", path: folder + "/missing.md" },
+      ];
+      const calls: any[] = [];
+      const answer =
+        "I verified the three offline demo files. I did not run the page.";
+      process.env.PROBOXAI_EMPLOYEE_MODEL_LED_PROJECTS = p;
+      turnAnswer = (ctx) => {
+        if (ctx.message !== schedule.brief) return scriptedTurn(ctx);
+        calls.push(ctx);
+        return (
+          script[ctx.observations.length] ?? {
+            answer,
+            verifiedKeys: ctx.dependencies.map((d: any) => d.key),
+          }
+        );
+      };
+      await worker.tick();
+      await drain();
+      const occurrence = await db.employeeRun.findFirstOrThrow({
+        where: { message: { requestKey: { contains: schedule.id } } },
+        include: { work: true },
+      });
+      expect(occurrence).toMatchObject({ status: "completed", modelLed: true });
+      expect(calls).toHaveLength(script.length + 1);
+      expect(calls[0]).toMatchObject({
+        readOnly: true,
+        readTools: expect.arrayContaining([
+          expect.stringContaining("file.lookup"),
+        ]),
+      });
+      expect(calls.at(-1).observations.map((o: any) => o.result)).toMatchObject(
+        [
+          { scope: "managed_library", files: [] },
+          {
+            kind: "directory",
+            entries: [{ name }, { name: "README.md" }, { name: "styles.css" }],
+          },
+          { kind: "file", text: "<title>Offline Quasar</title>" },
+          { kind: "file", text: "body { color: blue }" },
+          { kind: "file", text: "Open index.html locally." },
+          { kind: "missing" },
+        ],
+      );
+      expect(JSON.stringify(calls)).not.toContain("do-not-return");
+      expect(JSON.stringify(calls)).not.toContain(directory);
+      const result = occurrence.work.find((w) => w.result === answer)!;
+      expect(JSON.stringify(result.sourceRefs)).not.toContain("Offline Quasar");
+      const reply = async () =>
+        (
+          await api()
+            .get(root + "/messages/" + occurrence.messageId)
+            .expect(200)
+        ).body.messages.find(
+          (m: any) =>
+            m.workId === result.id || m.replyToId === occurrence.messageId,
+        );
+      const visible = await reply();
+      expect(visible).toMatchObject({
+        text: answer,
+        sources: expect.arrayContaining([
+          expect.objectContaining({
+            type: "project_path",
+            title: name,
+            href: "/projects/" + p + "/files",
+          }),
+        ]),
+      });
+      expect(JSON.stringify(visible.sources)).not.toContain("projectPath");
+      await db.rolePermission.deleteMany({ where: grant });
+      expect(await reply()).toMatchObject({
+        kind: "source_unavailable",
+        sources: [],
+      });
+      await db.rolePermission.create({ data: grant });
+      expect((await reply()).text).toBe(answer);
+      const before = (
+        await api().get(root).query({ view: "conversation" }).expect(200)
+      ).body;
+      await fencedProjectFilesystem(db, p, () =>
+        writeFile(join(directory, name), "<title>Updated Quasar</title>"),
+      );
+      const delta = (
+        await api()
+          .get(root)
+          .query({ view: "conversation", after: before.cursor })
+          .expect(200)
+      ).body;
+      expect(delta.base).toBe(before.cursor);
+      expect(delta.cursor).not.toBe(before.cursor);
+      expect(
+        delta.messages.find((m: any) => m.id === visible.id),
+      ).toMatchObject({
+        kind: "source_unavailable",
+        sources: [],
+      });
+      expect(await reply()).toMatchObject({
+        kind: "source_unavailable",
+        sources: [],
+      });
+    } finally {
+      if (previous === undefined)
+        delete process.env.PROBOXAI_EMPLOYEE_MODEL_LED_PROJECTS;
+      else process.env.PROBOXAI_EMPLOYEE_MODEL_LED_PROJECTS = previous;
+      turnAnswer = scriptedTurn;
+      await db.employeeSchedule.delete({ where: { id: schedule.id } });
+      await db.employeeTopic.deleteMany({
+        where: {
+          employeeId: employee.id,
+          messages: { some: { requestKey: { contains: schedule.id } } },
+        },
+      });
+      if (added.count) await db.rolePermission.deleteMany({ where: grant });
+      else
+        await db.rolePermission.createMany({
+          data: [grant],
+          skipDuplicates: true,
+        });
+    }
+  });
   it("disambiguates files by path and rechecks file access after embedding", async () => {
     const role = await db.role.findFirstOrThrow({
       where: { workspaceId, key: "employee-test" },
@@ -8659,13 +11044,27 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       await db.proboxAiSession.delete({ where: { id: session.id } });
     }
   });
-  it("diagnoses a failed Session without a launch and drops the observation if read access is revoked before sending", async () => {
+  it("diagnoses a failed Session without a launch and drops the observation if read access is revoked before sending or at commit", async () => {
+    await ensureSessionGrants();
     const role = await db.role.findFirstOrThrow({
       where: { workspaceId, key: "employee-test" },
     });
     const grant = { roleId: role.id, permissionKey: "sessions.read" };
-    const task = await db.task.findFirstOrThrow({
-      where: { managerId: owner, employeeAuthorName: "Mira" },
+    const status = await db.taskBoardStatus.findFirstOrThrow({
+      where: { board: { projectId: p } },
+    });
+    const task = await db.task.create({
+      data: {
+        workspaceId,
+        creatorId: owner,
+        managerId: owner,
+        title: "Session diagnostic fixture",
+        description: "Disposable synthetic report",
+        humanState: { create: { revision: 1 } },
+        boardEntry: {
+          create: { boardId: status.boardId, statusId: status.id },
+        },
+      },
     });
     const session = await db.proboxAiSession.create({
       data: {
@@ -8761,8 +11160,68 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
           where: { runId: second.runId },
         }),
       ).toMatchObject({ state: "blocked", result: "SOURCE_CHANGED" });
+      await db.rolePermission.create({ data: grant });
+      const third = await brief("Why did that Session fail now?");
+      topics.push(third.topicId);
+      let deniedDuringReply = false;
+      interceptFixture = async (ctx) => {
+        if (ctx.event?.id === third.messageId && ctx.observations.length) {
+          deniedDuringReply =
+            (await db.rolePermission.deleteMany({ where: grant })).count === 1;
+        }
+      };
+      await drain();
+      expect(deniedDuringReply).toBe(true);
+      expect(
+        await db.employeeWork.findFirstOrThrow({
+          where: { runId: third.runId },
+        }),
+      ).toMatchObject({
+        state: "blocked",
+        result: "SOURCE_CHANGED",
+      });
+      expect(
+        await db.employeeMessage.count({
+          where: { replyToId: third.messageId, role: "employee" },
+        }),
+      ).toBe(0);
+      await db.rolePermission.create({ data: grant });
+      const fourth = await brief("Check the last failed Session once more.");
+      topics.push(fourth.topicId);
+      const membership = await db.projectMember.findUniqueOrThrow({
+        where: { projectId_userId: { projectId: p, userId: owner } },
+      });
+      let removed = false;
+      interceptFixture = async (ctx) => {
+        if (ctx.event?.id === fourth.messageId && ctx.observations.length) {
+          removed =
+            (await db.projectMember.deleteMany({ where: membership })).count ===
+            1;
+        }
+      };
+      try {
+        await drain();
+        expect(removed).toBe(true);
+        await api().get(root).expect(404);
+        expect(
+          await db.employeeMessage.count({
+            where: { replyToId: fourth.messageId },
+          }),
+        ).toBe(0);
+        expect(
+          await db.employeeRun.findUniqueOrThrow({
+            where: { id: fourth.runId },
+          }),
+        ).not.toMatchObject({ status: "completed" });
+      } finally {
+        await db.projectMember.createMany({
+          data: [membership],
+          skipDuplicates: true,
+        });
+      }
       expect(starts).toHaveLength(launched);
     } finally {
+      interceptFixture = undefined;
       hook.mockRestore();
       await db.rolePermission.createMany({
         data: [grant],
@@ -8770,6 +11229,7 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       });
       await db.employeeTopic.deleteMany({ where: { id: { in: topics } } });
       await db.proboxAiSession.delete({ where: { id: session.id } });
+      await db.task.delete({ where: { id: task.id } });
     }
   });
   it("resolves a video clarification through scoped upload tools and proposes the pinned file for review", async () => {
@@ -9170,6 +11630,10 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
           if (delay)
             expect(step.dueAt.getTime()).toBeGreaterThan(Date.now() + 60000);
           seen.push(await db.employeeMessage.count({ where: messages }));
+          // Advance both the step and its provider's durable retry deadline.
+          await db.employeeModelCooldown.deleteMany({
+            where: { employee: { projectId: p } },
+          });
           await db.employeeWork.update({
             where: { id: step.id },
             data: { dueAt: new Date(0) },
@@ -9231,6 +11695,9 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
         });
         expect(step.dueAt.getTime()).toBeGreaterThan(Date.now() + 60000);
         expect(await worker.one()).toBe(false);
+        await db.employeeModelCooldown.deleteMany({
+          where: { employee: { projectId: p } },
+        });
         await db.employeeWork.update({
           where: { id: step.id },
           data: { dueAt: new Date(0) },
@@ -12089,15 +14556,42 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
     "approve",
     "deny",
     "changed file",
+    "changed during review",
     "revoked note",
     "changed after launch",
     "permission removed after launch",
   ])(
     "requires an exact deletion decision and fresh authority at Session launch (%s)",
     async (scenario) => {
+      // Run these denial checks independently of earlier task authoring
+      // and Session tests. The throwaway board is unique to this fixture.
+      await ensureSessionGrants();
+      const agent = (await api().get(root).expect(200)).body.employee;
+      if (!agent.capabilities.includes("session"))
+        await api()
+          .put(root)
+          .send({
+            ...settings,
+            expectedRevision: agent.revision,
+            capabilities: [...settings.capabilities, "session"],
+          })
+          .expect(200);
       const decision = scenario === "deny" ? "deny" : "approve";
-      const task = await db.task.findFirstOrThrow({
-        where: { employeeAuthorName: "Mira" },
+      const status = await db.taskBoardStatus.findFirstOrThrow({
+        where: { board: { projectId: p } },
+      });
+      const task = await db.task.create({
+        data: {
+          workspaceId,
+          creatorId: owner,
+          managerId: owner,
+          title: "Scoped removal fixture",
+          description: "Check the exact selected file.",
+          humanState: { create: { revision: 1 } },
+          boardEntry: {
+            create: { boardId: status.boardId, statusId: status.id },
+          },
+        },
       });
       const before = starts.length;
       const dir = join(
@@ -12171,6 +14665,8 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
             })
             .expect(409);
         }
+        if (scenario === "changed during review")
+          await writeFile(join(dir, file), "modified source");
         await api()
           .post(root + "/work/" + work.id + "/decisions")
           .send({
@@ -12181,13 +14677,31 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
               ? { approvedDeletePaths: deletePaths }
               : {}),
           })
-          .expect(201);
+          .expect(scenario === "changed during review" ? 409 : 201);
+        if (scenario === "changed during review") {
+          expect(await readFile(join(dir, file), "utf8")).toBe(
+            "modified source",
+          );
+          expect(
+            await db.employeeWork.findUniqueOrThrow({ where: { id: work.id } }),
+          ).toMatchObject({
+            state: "review",
+            decision: null,
+            deletionVersions: [],
+          });
+          expect(starts).toHaveLength(before);
+          return;
+        }
         expect(
           await db.employeeWork.findUniqueOrThrow({ where: { id: work.id } }),
         ).toMatchObject({
           state: decision === "approve" ? "queued" : "denied",
           decision,
           reviewerId: owner,
+          deletionVersions:
+            decision === "approve"
+              ? [expect.stringMatching(/^[a-f0-9]{64}$/)]
+              : [],
           target: { deletePaths },
         });
         if (decision === "deny") {
@@ -12216,8 +14730,6 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
             await db.rolePermission.deleteMany({ where: deletionGrant });
           if (scenario === "changed after launch") {
             await writeFile(join(dir, file), "changed by the owner");
-            const later = new Date(Date.now() + 60000);
-            await utimes(join(dir, file), later, later);
           }
           if (scenario === "approve") {
             await remove(file);
@@ -12702,7 +15214,9 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       [
         "-r",
         "ts-node/register/transpile-only",
-        "src/employees/employee-worker.main.ts",
+        process.env.EMPLOYEE_LIVE_MODEL
+          ? "test/employee-live-worker.ts"
+          : "src/employees/employee-worker.main.ts",
       ],
       {
         stdio: "ignore",
@@ -12847,7 +15361,15 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
             replyToId: assignment.messageId,
           });
           await waitForRun(followUp.runId);
-          expect(captures.at(-1)).toMatchObject({
+          // The independent work process can report an issue between the
+          // chat transaction and this read. Match the actual owner turn.
+          const answer = captures.findLast(
+            (c) =>
+              c.step === "turn" &&
+              c.event?.id === followUp.messageId &&
+              c.event.actor === owner,
+          );
+          expect(answer).toMatchObject({
             goals: expect.arrayContaining([
               expect.objectContaining({
                 runId: assignment.runId,
@@ -12933,6 +15455,24 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
     600000,
   );
   (process.env.EMPLOYEE_LIVE_MODEL_LED ? it : it.skip)(
+    "live reliability behavior across languages, delivery and private Session diagnostics",
+    async () => {
+      const { verifyLiveTurns } = await import("./employee-turn-live");
+      await ensureSessionGrants();
+      const before = starts.length;
+      await verifyLiveTurns(
+        app,
+        db,
+        worker,
+        p,
+        process.env.EMPLOYEE_LIVE_MODEL_LED!,
+        { owner, workspaceId },
+      );
+      expect(starts).toHaveLength(before);
+    },
+    600000,
+  );
+  (process.env.EMPLOYEE_LIVE_MODEL_LED ? it : it.skip)(
     "live model-led acknowledgements and questions with a six-request ceiling",
     async () => {
       const { verifyLiveTurns } = await import("./employee-turn-live");
@@ -12947,9 +15487,10 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
     240000,
   );
   (process.env.EMPLOYEE_LIVE_MODEL ? it : it.skip)(
-    "live synthetic employee follow-ups with an eight-request ceiling",
+    "live synthetic employee follow-ups with a twelve-request ceiling",
     async () => {
       const plannerModel = process.env.EMPLOYEE_LIVE_MODEL!;
+      const { settleLiveRun } = await import("./employee-live-target");
       const fixtureUrl = process.env.PROBOXAI_EMPLOYEE_MODEL_URL!;
       const transport = global.fetch;
       let calls = 0;
@@ -12957,7 +15498,7 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
         .spyOn(global, "fetch")
         .mockImplementation(async (url, init) => {
           if (String(url) !== fixtureUrl) {
-            if (calls >= 8)
+            if (calls >= 12)
               throw new Error("Synthetic test call allowance exhausted");
             calls++;
           }
@@ -13000,7 +15541,9 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
             where: { id: request.runId },
           });
           expect(routed.lane).toBe("chat");
-          await drain();
+          expect((await settleLiveRun(db, worker, request.runId)).status).toBe(
+            "completed",
+          );
           const reply = await db.employeeMessage.findFirstOrThrow({
             where: { role: "employee", replyToId: request.messageId },
           });
@@ -13010,32 +15553,41 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
               })
             : null;
           const answer = result?.result ?? reply.text;
-          console.info("Synthetic reply", calls, answer.slice(0, 420));
+          console.info("Synthetic reply", { calls, characters: answer.length });
           return answer;
         };
         const greeting = await ask("Hello 👋");
         expect(greeting).not.toMatch(/(?:hi|hello|hey)[,\s*]+orbit\b/iu);
         const recap = await ask("What have you been doing lately ?");
-        expect(recap).toContain("reading club");
+        expect(recap).toMatch(/reading club|book club/iu);
         const offer = await ask("Soo, do you want one ?");
         expect(offer).not.toMatch(/one what|what (?:do you|did you) mean/iu);
         expect(offer).toMatch(
           /brief|assignment|work|task|mind|ready|send|yes|sure|absolutely/iu,
         );
-        expect(await ask("/status")).toBe("I have no active assignments.");
+        const status = await ask("/status");
+        expect(status).toMatch(
+          /\b(?:no|zero|0|without|don't have any)\s+(?:(?:current|active|open|pending|ongoing|outstanding)\s+)*(?:assignments?|tasks?|work|jobs?|projects?)\b|\b(?:active|ongoing|open)\s+(?:assignments?|tasks?|work|jobs?)\s*[*:—-]*\s*(?:none|zero|0)\b|\bnothing (?:is )?(?:active|pending|in progress|on my plate)\b/iu,
+        );
+        expect(status).not.toMatch(
+          /\b(?:active|ongoing|open) (?:assignments?|tasks?|jobs?)\s*[*:—-]*\s*[1-9]|\b[1-9]\d* (?:active|ongoing|open) (?:assignments?|tasks?|jobs?)\b/iu,
+        );
+        expect(
+          await db.employeeRun.count({
+            where: { lane: "work", status: { not: "completed" } },
+          }),
+        ).toBe(0);
         const follow = await ask("Would you like one?");
         expect(follow).not.toMatch(/one what|what (?:do you|did you) mean/iu);
         expect(follow).toMatch(
           /brief|assignment|work|task|mind|ready|send|yes|sure|absolutely/iu,
         );
-        if (calls <= 6)
-          expect(await ask("Oxirgi kunlarda nimalar qildingiz?")).toContain(
-            "reading club",
-          );
-        if (calls <= 7)
-          expect(await ask("Чем ты занимался в последние дни?")).toContain(
-            "reading club",
-          );
+        expect(await ask("Oxirgi kunlarda nimalar qildingiz?")).toMatch(
+          /(?:reading|book) club|(?:kitob|mutolaa|o[ʻ‘’'ʼ]qish|kitobxon)(?:lar|xonlar|lar uchun)? (?:klub|to[ʻ‘’'ʼ]gar|guruh)/iu,
+        );
+        expect(await ask("Чем ты занимался в последние дни?")).toMatch(
+          /(?:reading|book) club|(?:книжн|читательск)[а-яё]* клуб|клуб[а-яё]* (?:чтени|читател|книг)/iu,
+        );
         expect(await db.employeeRun.count({ where: { lane: "work" } })).toBe(1);
       } finally {
         guard.mockRestore();
@@ -13069,7 +15621,7 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
       const guard = jest
         .spyOn(global, "fetch")
         .mockImplementation(async (url, init) => {
-          if (calls >= 7)
+          if (calls >= 16)
             throw new Error("Synthetic test call allowance exhausted");
           calls++;
           return transport(url, init);
@@ -13079,17 +15631,29 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
           where: { id },
           include: { work: true },
         });
+      const { settleLiveRun } = await import("./employee-live-target");
       const check = async (id: string) => {
-        const run = await runFor(id);
+        const run = await settleLiveRun(db, worker, id);
         console.info(
           "Synthetic conversation",
           run.lane,
           run.status,
-          run.work.map((w) => [
-            w.kind,
-            w.state,
-            w.state === "done" ? null : w.result?.match(/^[A-Z_]+$/)?.[0],
-          ]),
+          run.work.map((w) => ({
+            kind: w.kind,
+            state: w.state,
+            code:
+              w.state !== "done"
+                ? w.result?.match(/^[A-Z_]+$/)?.[0]
+                : undefined,
+            ...(w.kind === "draft"
+              ? {
+                  exactTitle: w.title === "Juniper",
+                  hasName: w.result?.includes("Juniper"),
+                  hasTime: /19:00|20:30/.test(w.result ?? ""),
+                  saved: !!w.artifactId,
+                }
+              : {}),
+          })),
           calls,
         );
         return run;
@@ -13099,26 +15663,33 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
           "Save a new private Space draft titled Juniper. Write a one-sentence notice for a fictional book club that meets on Monday at 19:00. Keep the exact time and the word Juniper. No other deliverables.",
         );
         await worker.one();
-        const receipt = await db.employeeMessage.findFirst({
-          where: { replyToId: first.messageId, role: "employee" },
+        const receipt = await db.employeeMessage.findUniqueOrThrow({
+          where: { requestKey: first.runId + ":ack" },
         });
-        expect(receipt?.requestKey.endsWith(":ack")).toBe(true);
+        expect(receipt).toMatchObject({
+          replyToId: first.messageId,
+          role: "employee",
+        });
         expect(
           (await runFor(first.runId)).work.some(
-            (w) => w.kind === "plan" && w.attempts === 0,
+            (w) => w.artifactId || (w.kind === "draft" && w.attempts > 0),
           ),
-        ).toBe(true);
-        await drain();
+        ).toBe(false);
         const original = await check(first.runId);
         expect(original.status).toBe("completed");
         const saved = original.work.find((w) => w.kind === "draft");
         expect(saved?.artifactId).toBeTruthy();
+        expect(saved?.title).toBe("Juniper");
         expect(saved?.result).toContain("19:00");
+        expect(saved?.result).toContain("Juniper");
+        expect(saved?.result).not.toMatch(
+          /\n|\bsave[ds]?\b|\bspace access\b|\bdraft\b/iu,
+        );
+        expect(+saved!.createdAt).toBeGreaterThanOrEqual(+receipt.createdAt);
         const edit = await brief(
           "Vaqtini 20:30 ga o‘zgartiring, Juniper nomini saqlang.",
           { replyToId: first.messageId },
         );
-        await drain();
         const updated = await check(edit.runId);
         expect(updated.status).toBe("completed");
         expect(updated.revision).toBe(2);
@@ -13127,56 +15698,68 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
         expect(change?.result).toContain("20:30");
         expect(change?.result).not.toContain("19:00");
         expect(change?.result).toContain("Juniper");
+        expect(change?.result).toBe(saved!.result!.replace("19:00", "20:30"));
+        const space = await db.articleDraftSpace.findUniqueOrThrow({
+          where: { projectId_ownerId: { projectId: p, ownerId: owner } },
+        });
+        const articles = (
+          space.forest as {
+            articles: { id: string; title: string; text: string }[];
+          }
+        ).articles;
+        expect(articles).toMatchObject([
+          { id: saved?.artifactId, title: "Juniper", text: change?.result },
+        ]);
         const status = await brief("Какой сейчас статус этой задачи?", {
           replyToId: edit.messageId,
         });
-        await drain();
-        await check(status.runId);
-        expect(
-          await db.employeeMessage.findFirst({
-            where: { replyToId: status.messageId },
-          }),
-        ).toMatchObject({ text: expect.stringContaining("Завершено") });
-        if (calls < 7) {
-          const route = plannerModel.split(":");
-          const result = await app.get(EmployeeModel).review(
-            {
-              providerId: route[0] as "openai" | "deepmind" | "anthropic",
-              model: route.slice(1).join(":"),
-              key: plannerModel,
-              displayName: "Evaluation",
-              maxTokens: 8192,
-            },
-            {
-              step: "review",
-              phase: "task",
-              mandate: "Handle internal project tasks.",
-              conversation: [],
-              requests: [
-                {
-                  role: "owner",
-                  revision: 1,
-                  text: "Create a project task called Count chairs with the description Count the chairs in the reading room.",
-                  answers: [],
-                },
-              ],
-              action: {
-                title: "Count chairs",
-                body: "Count the chairs in the reading room.",
-                destination: { column: "To do" },
-                audience: "project members",
+        expect((await check(status.runId)).status).toBe("completed");
+        const inbox = (await api().get(root).expect(200)).body;
+        const summary = inbox.messages.filter(
+          (m: { role: string; replyToId?: string }) =>
+            m.role === "employee" && m.replyToId === status.messageId,
+        );
+        expect(summary).toHaveLength(1);
+        expect(summary[0].text).toMatch(
+          /заверш|готов|выполн|сохран|обнов|измен|исправ|сделан/iu,
+        );
+        expect(summary[0].text).not.toMatch(
+          /не (?:готов|сохран|выполн|измен|заверш)|в процессе|ещ[ёе] работ/iu,
+        );
+        expect(calls).toBeLessThan(16);
+        const route = plannerModel.split(":");
+        const result = await app.get(EmployeeModel).review(
+          {
+            providerId: route[0] as "openai" | "deepmind" | "anthropic",
+            model: route.slice(1).join(":"),
+            key: plannerModel,
+            displayName: "Evaluation",
+            maxTokens: 8192,
+          },
+          {
+            step: "review",
+            phase: "task",
+            mandate: "Handle internal project tasks.",
+            conversation: [],
+            requests: [
+              {
+                role: "owner",
+                revision: 1,
+                text: "Create a project task called Count chairs with the description Count the chairs in the reading room.",
+                answers: [],
               },
+            ],
+            action: {
+              title: "Count chairs",
+              body: "Count the chairs in the reading room.",
+              destination: { column: "To do" },
+              audience: "project members",
             },
-            AbortSignal.timeout(30000),
-          );
-          console.info(
-            "Synthetic task review",
-            result.outcome,
-            result.risk,
-            result.reason,
-          );
-          expect(result.outcome).toBe("allow");
-        }
+          },
+          AbortSignal.timeout(30000),
+        );
+        console.info("Synthetic task review", result.outcome, result.risk);
+        expect(result.outcome).toBe("allow");
       } finally {
         guard.mockRestore();
         console.info("Billable request upper bound", calls);
@@ -13197,8 +15780,8 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
           ...settings,
           capabilities: ["analysis"],
           expectedRevision: current.revision,
-          maxCalls: 2,
-          dailyCalls: 2,
+          maxCalls: 4,
+          dailyCalls: 4,
           plannerModel,
           workerModel: null,
         })
@@ -13242,11 +15825,18 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
                     )
                     .join(", "),
               );
-            expect(run.calls).toBe(2);
-            expect(run.work.map((w) => w.kind).sort()).toEqual([
-              "analysis",
-              "plan",
-            ]);
+            // The primary agent may verify the completed analysis in a
+            // separate model turn. Check its receipt and the actual reply.
+            expect(run.calls).toBeGreaterThanOrEqual(2);
+            expect(run.calls).toBeLessThanOrEqual(4);
+            const analysis = run.work.filter((w) => w.kind === "analysis");
+            expect(analysis).toHaveLength(1);
+            expect(analysis[0]!.result).toContain(marker);
+            expect(analysis[0]!.result).toMatch(/\b19\b/);
+            expect(run.work.map((w) => w.kind)).toContain("plan");
+            expect(
+              run.work.every((w) => ["plan", "analysis"].includes(w.kind)),
+            ).toBe(true);
             expect(
               run.work.every(
                 (w) =>
@@ -13268,6 +15858,11 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
         (m: any) => m.role === "employee" && m.kind !== "acknowledgement",
       );
       expect(reports).toHaveLength(1);
+      const occurrences = await db.employeeRun.findMany({
+        where: { message: { role: "schedule" } },
+      });
+      expect(occurrences).toHaveLength(1);
+      expect(reports[0].replyToId).toBe(occurrences[0]!.messageId);
       expect(reports[0].text).toContain(marker);
       expect(reports[0].text).toMatch(/\b19\b/);
       expect(view.schedules).toHaveLength(0);
@@ -13275,9 +15870,33 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
     },
     240000,
   );
+  (process.env.EMPLOYEE_TEST_PROJECT_CHECK_PYTHON ? it : it.skip)(
+    "replays offline demo creation, Chromium verification, one edit and reviewed Trash",
+    async () => {
+      await ensureSessionGrants();
+      try {
+        await replayProjectJourney(
+          db,
+          app,
+          p,
+          peer,
+          drain,
+          (session, primary) => {
+            simulateChild = session;
+            turnAnswer = primary;
+          },
+        );
+      } finally {
+        simulateChild = undefined;
+        turnAnswer = scriptedTurn;
+      }
+    },
+    60000,
+  );
   (process.env.EMPLOYEE_BROWSER_CHECKOUT ? it : it.skip)(
     "serves the settings and inbox journey through Chrome",
     async () => {
+      await ensureSessionGrants();
       plan = {
         answer:
           "Tomorrow’s design review starts at 10:00. Please bring your latest mockups and flag any open questions.",
@@ -13316,6 +15935,13 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
             return new Response(null, { status: 400 });
           const ctx = JSON.parse(json ? prompt.slice(prefix.length) : prompt);
           captures.push(ctx);
+          if (
+            ctx.message === "Check progress while the provider is cooling down"
+          )
+            return new Response(null, {
+              status: 429,
+              headers: { "Retry-After": "90" },
+            });
           const hello = "Hello 👋",
             recent = "What have you been doing lately ?",
             offer = "Soo, do you want one ?";
@@ -13379,6 +16005,11 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
                   },
                 ],
               };
+            if (
+              ctx.message === "Thanks, please react with a wave." &&
+              ctx.allowReaction
+            )
+              return { reaction: "👋" };
             if (ctx.message === hello && ctx.employeeName === "Atlas")
               return { answer: "Hi! 👋 How can I help?" };
             if (ctx.message === recent)
@@ -13432,8 +16063,11 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
           });
         });
       const gateway = await startInboxGateway(db, peer, workspaceId);
+      const ticks = new Set<Promise<void>>();
       const timer = setInterval(() => {
-        void worker.tick();
+        const tick = worker.tick();
+        ticks.add(tick);
+        void tick.finally(() => ticks.delete(tick));
       }, 150);
       try {
         const checkout = process.env.EMPLOYEE_BROWSER_CHECKOUT!;
@@ -13459,12 +16093,42 @@ integration("project agent HTTP, PostgreSQL and model gateway", () => {
           },
         );
         expect(result.stdout).toContain("Chrome passed");
+        expect(result.stdout).toContain("PostgreSQL crash recovery passed");
+        const restored = await db.employeeMessage.findMany({
+          where: {
+            topic: { employee: { projectId: p, ownerId: peer } },
+            role: "owner",
+            text: "Check the crash recovery attachment.",
+          },
+          include: {
+            attachments: { select: { name: true, bytes: true } },
+            run: { select: { id: true } },
+          },
+        });
+        expect(restored).toHaveLength(1);
+        expect(restored[0]?.run?.id).toBeTruthy();
+        expect(restored[0]?.attachments).toMatchObject([
+          { name: "recovery-probe.txt" },
+        ]);
+        expect(
+          Buffer.from(restored[0]!.attachments[0]!.bytes!).toString(),
+        ).toBe("Exact recovery bytes 047");
         expect(transport).toHaveBeenCalled();
       } finally {
         clearInterval(timer);
+        await Promise.all(ticks);
+        await Promise.all(httpInFlight);
         transport.mockRestore();
         process.env = priorEnv;
         await gateway.close();
+        // The simulated 429 deliberately outlives cancellation and reload.
+        // Isolate the next provider probe, which reuses this peer and route.
+        await db.employeeModelCooldown.deleteMany({
+          where: {
+            employee: { projectId: p, ownerId: peer },
+            model: "openai:gpt-5.2",
+          },
+        });
       }
     },
     115000,

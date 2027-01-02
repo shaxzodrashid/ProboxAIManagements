@@ -56,11 +56,15 @@ export async function startInboxGateway(
       }),
     },
   });
+  // Nest disconnects its providers on close. Do not let the websocket app
+  // disconnect the API/worker pool while it still has requests in flight.
+  const datasourceUrl = process.env.EMPLOYEE_TEST_DATABASE_URL;
+  if (!datasourceUrl) throw new Error("Expected isolated employee database");
   const module = await Test.createTestingModule({
     imports: [PrismaModule, BrowserSessionModule],
   })
     .overrideProvider(PrismaService)
-    .useValue(db)
+    .useValue(new PrismaService({ datasourceUrl }))
     .overrideProvider(BROWSER_SESSION_CONFIG)
     .useValue(config)
     .compile();
@@ -102,8 +106,8 @@ export async function verifyInboxSocket(
   const sockets: WebSocket[] = [];
   try {
     const home = gateway.url + "/api/v1/browser";
-    const issue = (token = csrfToken) =>
-      fetch(home + "/projects/" + projectId + "/employee/socket-ticket", {
+    const issue = (token = csrfToken, endpoint = "socket-ticket") =>
+      fetch(home + "/projects/" + projectId + "/employee/" + endpoint, {
         method: "POST",
         headers: {
           origin,
@@ -114,6 +118,46 @@ export async function verifyInboxSocket(
         body: "{}",
       });
     expect((await issue(browserSecret())).status).toBe(403);
+    const unlock = () => issue(csrfToken, "draft-key");
+    expect((await issue(browserSecret(), "draft-key")).status).toBe(403);
+    const keys = await Promise.all([unlock(), unlock()]);
+    expect(
+      keys.every((reply) =>
+        reply.headers.get("cache-control")?.includes("no-store"),
+      ),
+    ).toBe(true);
+    const [first, second] = await Promise.all(
+      keys.map((reply) => reply.json()),
+    );
+    expect(first).toEqual({
+      employeeId: e!.id,
+      key: expect.stringMatching(/^[\w-]{43}$/),
+    });
+    expect(first).toEqual(second);
+    expect(JSON.stringify(first)).not.toContain(csrfToken);
+    const other = await startInboxGateway(db, userId, workspaceId);
+    try {
+      const separate = await fetch(
+        other.url +
+          "/api/v1/browser/projects/" +
+          projectId +
+          "/employee/draft-key",
+        {
+          method: "POST",
+          headers: {
+            origin,
+            cookie: other.cookie,
+            "x-csrf-token": other.csrfToken,
+            "content-type": "application/json",
+          },
+          body: "{}",
+        },
+      );
+      expect(separate.status).toBe(200);
+      expect(await separate.json()).not.toEqual(first);
+    } finally {
+      await other.close();
+    }
     const response = await issue();
     expect(response.status).toBe(200);
     const { ticket } = (await response.json()) as { ticket: string };
@@ -199,6 +243,7 @@ export async function verifyInboxSocket(
     try {
       expect((await denied)[0]).toBe(4403);
       expect((await issue()).status).toBe(403);
+      expect((await unlock()).status).toBe(404);
     } finally {
       await db.projectMember.create({ data: member });
     }
@@ -209,6 +254,7 @@ export async function verifyInboxSocket(
       data: { revokedAt: new Date() },
     });
     expect((await closed)[0]).toBe(4401);
+    expect((await unlock()).status).toBe(401);
   } finally {
     for (const socket of sockets) socket.terminate();
     await db.employeeTopic.delete({ where: { id: topic.id } });

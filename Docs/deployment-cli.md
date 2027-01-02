@@ -177,7 +177,11 @@ operator applies the approved migrations and verifies their checksums
 and schema before replying on standard input with `SCHEMA_READY <commit>`.
 The deployer independently checks migration status before activation.
 A closed pipe, different reply or 900-second timeout triggers runtime
-recovery. Database changes persist. Use the release script for this mode.
+recovery by default. With `PROBOX_DEPLOY_HOLD_ON_SCHEMA_FAILURE=1`,
+a failure after the window opens instead stops the service and retains
+the selected release for inspection. The [v0.26.0 operator](release-0.26.0-rollout.md)
+uses this option to avoid starting an older delivery worker after migration.
+Database changes persist. Use the release script for this mode.
 
 ## Database and in-flight work policy
 

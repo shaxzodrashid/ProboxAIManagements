@@ -18,8 +18,15 @@ import {
   validateEvidence,
   type TurnContext,
 } from "./employee-turn-context";
+import { RefreshDocument } from "./employee-document-recovery";
 import { commitTurn } from "./employee-turn-commit";
 import { readTurnFile } from "./employee-turn-files";
+import { readTurnProjectPath } from "./employee-project-sources";
+import { dependencyEvidence } from "./employee-context-summary";
+import {
+  projectChecksEnabled,
+  projectBuildsEnabled,
+} from "./employee-check-runner";
 import { Prisma, ProjectEmployee, type EmployeeWork } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
 import { lockWorkspace } from "../prisma/workspace-lock";
@@ -31,10 +38,20 @@ import { employeeAccess, ownerOf, Tx } from "./employee-access";
 import { EmployeeQueue, type Claim } from "./employee-queue";
 import { conversationLookup, type TurnRead } from "./employee-turn-contract";
 import type { TurnObservation } from "./employee-turn-context";
+import { MessageReads, ConversationChanged } from "./employee-message-reads";
 import { selectedChannel } from "./employee-channel-contract";
 import { explainIssue } from "./employee-issue-report";
+import {
+  modelCooldown,
+  recordRateLimit,
+  reviewRetryAt,
+} from "./employee-model-cooldown";
 import { pendingOwnerReply } from "./employee-pending-reply";
-import { requiredOutcomes } from "./employee-outcomes";
+import {
+  mergeOutcomes,
+  requiredOutcomes,
+  savedDraftReceipt,
+} from "./employee-outcomes";
 import { checkLongRunningWork } from "./employee-progress";
 import { turnInput, TurnReads, turnWindow } from "./employee-turn-input";
 import { workPreferences } from "./employee-priorities";
@@ -136,7 +153,12 @@ import {
 import { LibraryAssets } from "../library/library-assets.service";
 import { availableRevision } from "../library/library-policy";
 import { designTarget, ownerLinkedDesign } from "./employee-design-review";
-import { nextRetry, workProgress, type Language } from "./employee-chat";
+import {
+  nextRetry,
+  progressVersion,
+  workProgress,
+  type Language,
+} from "./employee-chat";
 import {
   checkTasks,
   reportEvidence,
@@ -181,9 +203,19 @@ const include = {
 } as const;
 type Item = Prisma.EmployeeWorkGetPayload<{ include: typeof include }>;
 
+class ModelDeferred extends Error {
+  constructor(
+    readonly until: Date,
+    readonly firstCall: boolean,
+  ) {
+    super("MODEL_RATE_LIMITED");
+  }
+}
+
 type Job =
   | {
       review: true;
+      employeeId: string;
       comparison?: DecisionJob;
       model: ModelRoute;
       request: ReviewEvidence;
@@ -193,8 +225,10 @@ type Job =
   | {
       context: Record<string, unknown>;
       parts: FilePart[];
+      progress?: { focus: { initiativeId: string } | null; version: string };
       turn?: {
         view: TurnContext;
+        messageReads: MessageReads;
         employee: ProjectEmployee;
         followup?: Followup;
         deliveryOnly?: boolean;
@@ -425,7 +459,12 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     const claims = await reserveImages(tx, s, request);
     const catalog = await EmployeeModelCatalog.load(tx);
     const { planner } = catalog.resolve(e);
-    if (request.guard || request.coveredExport || !planner) {
+    if (
+      request.guard ||
+      request.coveredExport ||
+      !planner ||
+      (await modelCooldown(tx, e.id, planner.key))
+    ) {
       await this.resolveReview(
         tx,
         s,
@@ -464,6 +503,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     );
     return {
       review: true,
+      employeeId: e.id,
       model: planner,
       request,
       refs,
@@ -482,7 +522,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     refs: SourceRef[],
     peers: EmployeeWork[],
   ) {
-    if (await this.deferForOwner(tx, s, peers)) return;
+    if (await this.deferForOwner(tx, s, e, peers)) return;
     const imageReviewId =
       request.includeImageExport &&
       !request.guard &&
@@ -638,7 +678,12 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
   }
   // Preserve the reviewed proposal and release the lease. A later claim
   // revalidates the decision after the quoted input has been interpreted.
-  private async deferForOwner(tx: Tx, s: Item, peers: EmployeeWork[] = []) {
+  private async deferForOwner(
+    tx: Tx,
+    s: Item,
+    e: ProjectEmployee,
+    peers: EmployeeWork[] = [],
+  ) {
     const pending = await pendingOwnerReply(tx, s.run);
     if (!pending) return false;
     await tx.employeeWork.updateMany({
@@ -649,10 +694,12 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       },
       data: {
         state: "queued",
-        dueAt: new Date(Date.now() + (pending === "blocked" ? 30000 : 2000)),
+        heldForReplyId: pending,
+        dueAt: new Date(),
         leaseUntil: null,
       },
     });
+    await refreshRun(tx, e, s.run);
     return true;
   }
   private async prepare(
@@ -664,7 +711,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
     if (
       !s.artifactId &&
       ["task", "draft", "document", "session", "plugin"].includes(s.kind) &&
-      (await this.deferForOwner(tx, s))
+      (await this.deferForOwner(tx, s, e))
     )
       return;
     const deps = s.dependencies.length
@@ -678,18 +725,10 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       deps.length !== s.dependencies.length
     )
       throw new ConflictException("DEPENDENCY_CHANGED");
-    const requirements = [
+    const refs = dependencyEvidence([
       ...sourceRefs(s.sourceRefs),
       ...deps.flatMap((d) => sourceRefs(d.sourceRefs)),
-    ];
-    const unique = new Map(requirements.map((r) => [r.type + ":" + r.id, r]));
-    if (
-      requirements.some(
-        (r) => unique.get(r.type + ":" + r.id)?.version !== r.version,
-      )
-    )
-      throw new ConflictException("SOURCE_CHANGED");
-    const refs = [...unique.values()];
+    ]);
     const sources = refs.length
       ? await searchSources(tx, e, grants, { q: "" }, refs)
       : [];
@@ -714,6 +753,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           (s.run.modelLed &&
             [
               "revision",
+              "project_path",
               "session_history",
               "session_status",
               "upload_handle",
@@ -1135,6 +1175,17 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       });
       return;
     }
+    // Check before reserving an attempt or preparing private inputs. A new
+    // owner message or a manual retry cannot bypass an active Retry-After.
+    const until = await modelCooldown(tx, e.id, model.key);
+    if (until) {
+      await this.settle(tx, s, e, {
+        state: "queued",
+        result: "MODEL_RATE_LIMITED",
+        dueAt: until,
+      });
+      return;
+    }
     if (!e.plannerModel && model.providerId !== "gateway") {
       await tx.projectEmployee.update({
         where: { id: e.id },
@@ -1168,12 +1219,16 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       grants.has("sessions.manage")
         ? await employeeTools(tx, e.projectId, e.ownerId)
         : [];
+    const messageReads = new MessageReads();
     const transcript = child
       ? []
       : await topicContext(tx, s.run, {
           employee: e,
           grants,
           refs,
+          // Keep private feedback out of scheduled jobs and delegated writers.
+          includeOwnerFeedback: modelLed && s.run.message.role === "owner",
+          messageReads,
         });
     const recallQuery = child ? s.instruction : s.run.message.text;
     const memories = await recallMemories(
@@ -1216,7 +1271,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         : null;
     const view =
       modelLed || deliveryOnly
-        ? await turnContext(tx, e, s, grants)
+        ? await turnContext(tx, e, s, grants, messageReads)
         : undefined;
     if (view && deliveryOnly) {
       view.readTools = capabilities.includes("search") ? [DELIVERY_TOOLS] : [];
@@ -1227,6 +1282,14 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         : undefined;
     if (view && projectPlugins) view.readTools.push(pluginInstructions);
     const attached = modelLed ? await deliveredImages(tx, e, deps) : undefined;
+    const progress =
+      kind === "chat" && !view
+        ? await workProgress(tx, e, focus, undefined, {
+            grants,
+            refs,
+            askedAt: s.run.message.createdAt,
+          })
+        : undefined;
     await this.recordAttempt(tx, s, model.key, [
       ...new Set([
         ...transcript.map((m) => m.id),
@@ -1238,7 +1301,12 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       model,
       parts,
       privateInputs,
-      ...(view ? { turn: { view, employee: e, deliveryOnly, child } } : {}),
+      ...(progress
+        ? { progress: { focus, version: progressVersion(progress) } }
+        : {}),
+      ...(view
+        ? { turn: { view, employee: e, deliveryOnly, child, messageReads } }
+        : {}),
       refs,
       ...(kind === "chat" &&
       capabilities.includes("search") &&
@@ -1291,6 +1359,8 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
                 capabilities.includes("task"),
                 modelLed,
                 grants.has("projects.files.delete"),
+                grants.has("projects.files.read") && projectChecksEnabled(),
+                grants.has("projects.files.read") && projectBuildsEnabled(),
               )),
             }
           : {}),
@@ -1319,6 +1389,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           : {}),
         employeeName: e.name,
         workPreferences: workPreferences(e.priorities),
+        ...(s.kind === "draft" ? { draftTitle: s.title } : {}),
         ...(s.kind === "draft" && s.replacesWorkId
           ? { previousDraft: await priorDraft(tx, e, s) }
           : {}),
@@ -1347,11 +1418,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         ...(s.kind === "document"
           ? { outputFile: documentTarget(s.target) }
           : {}),
-        ...(kind === "chat"
-          ? {
-              currentWork: await workProgress(tx, e, focus),
-            }
-          : {}),
+        ...(progress ? { currentWork: progress } : {}),
         memories,
         ...(pastDecisions.length ? { pastDecisions } : {}),
         now: new Date().toISOString(),
@@ -1390,6 +1457,9 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
                 digest: d.digest,
                 observedAt: d.updatedAt,
                 sourceIds: sourceRefs(d.sourceRefs).map((r) => r.id),
+                ...(d.kind === "draft"
+                  ? { savedDraft: savedDraftReceipt(d) }
+                  : {}),
                 ...(d.kind === "session" && sessionTarget(d.target).plugin
                   ? {
                       outputRevisionId: d.result,
@@ -1688,11 +1758,22 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
 
   // Evidence can be revoked during context assembly, file preparation,
   // another provider call or a retry. Never keep the lock during inference.
-  private async beforeModelSend(claim: Claim, refs: SourceRef[]) {
+  private async beforeModelSend(
+    claim: Claim,
+    refs: SourceRef[],
+    model: string,
+    firstCall: boolean,
+    messageReads?: MessageReads,
+  ) {
     const current = await this.fenced(
       claim,
       async (tx, _s, e, g) => {
         await validateEvidence(tx, e, g, refs);
+        await messageReads?.verify(tx, e.id);
+        // Another turn can hit a provider limit while this one is reading
+        // files, acknowledging the owner or preparing the next request.
+        const until = await modelCooldown(tx, e.id, model);
+        if (until) throw new ModelDeferred(until, firstCall);
         return true;
       },
       true,
@@ -1716,6 +1797,49 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       { read: TurnRead; runId: string; version: string }
     >();
     const observed = new Map(turn.view.goals.map((goal) => [goal.runId, goal]));
+    const refreshSummaries = () => {
+      // Keep the compact navigation list consistent with fresh inspections.
+      // Do not expand its bounded step list with every page read.
+      job.context.goals = turn.view.goals.map((prior) => {
+        const current = observed.get(prior.runId);
+        if (!current || prior === current) return prior;
+        return { ...current, steps: current.steps.slice(0, 12) };
+      });
+    };
+    const recordRead = (value: TurnRead, read: TurnObservation) => {
+      if (read.checkpoint) {
+        inspected.set(read.checkpoint.runId + ":" + String(value.offset ?? 0), {
+          read: value,
+          ...read.checkpoint,
+        });
+        refreshSummaries();
+      }
+      if (!reads.append(value, read.result))
+        throw new ConflictException("MODEL_NO_PROGRESS");
+    };
+    const preload = turn.view.statusRunId ?? turn.view.refreshDocument?.runId;
+    if (preload && !turn.deliveryOnly) {
+      if (turn.view.refreshDocument)
+        job.context.correction =
+          "The quoted document progressed during your previous response. No change was applied. Check the fresh inspection and revise that same document step only. If it no longer matches, explain what is needed in a new reply.";
+      const input = { tool: "goal.inspect", runId: preload };
+      const ready = await this.fenced(claim, async (tx, s, e, g) => {
+        const read = await readTurnContext(
+          tx,
+          e,
+          g,
+          s,
+          input,
+          deliveries,
+          observed,
+        );
+        mergeEvidence(refs, read.refs);
+        await validateEvidence(tx, e, g, refs);
+        recordRead(input, read);
+        return true;
+      });
+      if (!ready) return;
+    }
     let windowSize = turnWindow;
     const followup = turn.followup;
     const decision = followup?.decision;
@@ -1764,11 +1888,14 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       Object.assign(job.context, followupContext(followup));
     let clarifying = false;
     let reminded = false;
+    let firstCall = true;
     // Reads are side-effect free. Only the final fenced transaction can
     // write a reply, mutate memory or release a dependency graph.
     for (;;) {
       signal.throwIfAborted();
       const input = turnInput(job.context, reads.recent, windowSize);
+      const initial = firstCall;
+      firstCall = false;
       let output;
       try {
         output = await this.models.respondToTurn(
@@ -1776,7 +1903,20 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           input,
           signal,
           parts,
-          () => this.beforeModelSend(claim, refs),
+          () =>
+            this.beforeModelSend(
+              claim,
+              refs,
+              model.key,
+              initial,
+              turn.messageReads,
+            ),
+          initial &&
+            job.recovery.attempts === 0 &&
+            !turn.child &&
+            turn.view.event.kind === "owner" &&
+            !turn.view.acknowledged &&
+            !turn.view.acceptance,
         );
       } catch (error) {
         if (
@@ -1802,6 +1942,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       }
       const value = output.value;
       const ready = await this.fenced(claim, async (tx, s, e, g) => {
+        await turn.messageReads.verify(tx, e.id);
         // A queued legacy job can enter the same read loop solely to
         // retrieve a prior delivery. Never allow actions during a delivery lookup.
         if (
@@ -1831,11 +1972,24 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
                 : (s.outputTokens ?? 0) + output.outputTokens,
           },
         });
-        if (output.needsAcknowledgement) {
+        // A standalone emoji cannot discharge a promise already made or
+        // abandon work held back by the acknowledgement check.
+        const missingReply =
+          (turn.view.acknowledged || reminded) &&
+          "reaction" in value &&
+          !("steps" in value);
+        if (
+          output.needsAcknowledgement ||
+          missingReply ||
+          output.methodCorrection
+        ) {
           if (reminded) throw new EmployeeModelError("MODEL_PLAN_INVALID");
           await this.reserveCall(tx, s);
           job.context.correction =
-            'No work has been dispatched for this proposal. First return {"acknowledge":"brief, specific acceptance in the owner’s language"} for substantive work. For an allowed exception supply quiet with the tool or plan as instructed. You may also answer directly.';
+            output.methodCorrection ??
+            (missingReply
+              ? "You already acknowledged this work. A reaction alone cannot complete it. Continue the assignment, answer with verified findings, ask for clarification or explain the blocker."
+              : 'No work has been dispatched for this proposal. First return {"acknowledge":"brief, specific acceptance in the owner’s language"} for substantive work. For an allowed exception supply quiet with the tool or plan as instructed. You may also answer directly.');
           reminded = true;
           return "refresh";
         }
@@ -1868,9 +2022,10 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             channel,
           );
           if (value.outcomes?.length) {
-            const required = [
-              ...new Set([...requiredOutcomes(s.target), ...value.outcomes]),
-            ];
+            const required = mergeOutcomes(
+              requiredOutcomes(s.target),
+              value.outcomes,
+            );
             await tx.employeeWork.update({
               where: { id: s.id },
               data: {
@@ -1884,9 +2039,12 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
               required;
           }
           await this.reserveCall(tx, s);
-          job.context.canAcknowledge = false;
-          job.context.acknowledged = true;
-          if (reminded) delete job.context.correction;
+          job.context.canAcknowledge = turn.view.canAcknowledge = false;
+          job.context.acknowledged = turn.view.acknowledged = true;
+          if (reminded) {
+            delete job.context.correction;
+            reminded = false;
+          }
           if (turn.view.delivery) turn.view.delivery.preferred = channel;
           return "refresh";
         }
@@ -1961,6 +2119,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
               ? edit
               : undefined;
           if ((report || launching) && !clarifying) {
+            let changed = false;
             const pages = launching
               ? [
                   {
@@ -2004,12 +2163,16 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
               if (fresh.checkpoint.version === prior.version) continue;
               prior.version = fresh.checkpoint.version;
               mergeEvidence(refs, fresh.refs);
-              await validateEvidence(tx, e, g, refs);
               if (!reads.append(prior.read, fresh.result))
                 throw new ConflictException("MODEL_NO_PROGRESS");
+              changed = true;
+            }
+            if (changed) {
+              await validateEvidence(tx, e, g, refs);
+              refreshSummaries();
               job.context.correction = launching
                 ? "The selected Session was linked while you were replying. Send any correction to that same step without starting a new job."
-                : "The inspected assignment changed while you were writing. Use the latest observations to answer the owner's question.";
+                : "The assignment changed while you were writing. Use the latest inspection. Report any relevant files already posted in filesInChat separately from remaining work.";
               await this.reserveCall(tx, s);
               return "refresh";
             }
@@ -2080,6 +2243,12 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         }
         observation = { refs: [], result };
       }
+      if (value.tool === "file.lookup")
+        observation = await readTurnProjectPath(this.db, turn.employee, {
+          path: value.path,
+          offset: value.offset,
+          metadataOnly: value.metadataOnly,
+        });
       if (value.tool === "file.inspect") {
         try {
           const inspected = await readTurnFile(
@@ -2123,16 +2292,19 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       const next = await this.fenced(claim, async (tx, s, e, g) => {
         const read =
           observation ??
-          (await readTurnContext(tx, e, g, s, value, deliveries, observed));
+          (await readTurnContext(
+            tx,
+            e,
+            g,
+            s,
+            value,
+            deliveries,
+            observed,
+            turn.messageReads,
+          ));
         mergeEvidence(refs, read.refs);
         await validateEvidence(tx, e, g, refs);
-        if (read.checkpoint)
-          inspected.set(
-            read.checkpoint.runId + ":" + String(value.offset ?? 0),
-            { read: value, ...read.checkpoint },
-          );
-        if (!reads.append(value, read.result))
-          throw new ConflictException("MODEL_NO_PROGRESS");
+        recordRead(value, read);
         await this.reserveCall(tx, s);
         return true;
       });
@@ -2153,7 +2325,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         // Commit the dispatch marker first. An expired lease or ambiguous RPC
         // must never replay a potentially non-idempotent call.
         const reserved = await this.fenced(claim, async (tx, s, e, grants) => {
-          if (await this.deferForOwner(tx, s)) return false;
+          if (await this.deferForOwner(tx, s, e)) return false;
           await validateEvidence(tx, e, grants, job.refs);
           const proposal = await pluginProposal(tx, e, s);
           if (
@@ -2224,12 +2396,27 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       if ("review" in job) {
         if (job.comparison)
           this.compare(claim, job.comparison, ac.signal, job.refs);
-        const recommendation = await this.models.review(
-          job.model,
-          job.request.evidence,
-          ac.signal,
-          () => this.beforeModelSend(claim, job.refs),
-        );
+        let deferred = false;
+        const recommendation = await this.models
+          .review(
+            job.model,
+            job.request.evidence,
+            ac.signal,
+            () => this.beforeModelSend(claim, job.refs, job.model.key, false),
+            async (retryAfterMs) => {
+              await recordRateLimit(
+                this.db,
+                job.employeeId,
+                job.model.key,
+                reviewRetryAt(retryAfterMs),
+              );
+            },
+          )
+          .catch((error: unknown) => {
+            if (!(error instanceof ModelDeferred)) throw error;
+            deferred = true;
+            return askOwner;
+          });
         await this.fenced(claim, async (tx, s, e, grants) => {
           if (
             !e.autoReview ||
@@ -2252,6 +2439,11 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             current.evidenceHash !== job.request.evidenceHash
               ? { outcome: "ask", risk: "unknown", reason: "changed" }
               : (current.guard ?? recommendation);
+          if (deferred)
+            await tx.employeeRun.update({
+              where: { id: s.runId },
+              data: { calls: { decrement: 1 } },
+            });
           await this.resolveReview(
             tx,
             s,
@@ -2259,7 +2451,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             grants,
             current,
             verdict,
-            job.model.key,
+            deferred ? null : job.model.key,
             job.refs,
             peers,
           );
@@ -2406,7 +2598,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           ac.signal,
           job.recovery,
           job.parts,
-          () => this.beforeModelSend(claim, job.refs),
+          () => this.beforeModelSend(claim, job.refs, job.model.key, true),
         );
         binaryRequest = false;
         const outputName =
@@ -2419,7 +2611,7 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         await this.fenced(claim, async (tx, s, e, grants) => {
           if (
             ["draft", "document"].includes(s.kind) &&
-            (await this.deferForOwner(tx, s))
+            (await this.deferForOwner(tx, s, e))
           )
             return;
           if (
@@ -2433,6 +2625,30 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
             outputTokens: output.outputTokens,
             sourceRefs: refsJson(job.refs),
           };
+          if (job.progress && typeof output.value === "string") {
+            // Legacy queued chat jobs use currentWork instead of goal.inspect.
+            // Rebuild stale context outside this transaction, without posting.
+            const fresh = await workProgress(
+              tx,
+              e,
+              job.progress.focus,
+              undefined,
+              {
+                grants,
+                refs: [],
+                askedAt: s.run.message.createdAt,
+              },
+            );
+            if (progressVersion(fresh) !== job.progress.version) {
+              await this.settle(tx, s, e, {
+                state: "queued",
+                dueAt: new Date(),
+                inputTokens: usage.inputTokens,
+                outputTokens: usage.outputTokens,
+              });
+              return;
+            }
+          }
           if (s.kind === "plan") {
             const plan = output.value as Plan;
             if (
@@ -2641,6 +2857,23 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
       }
     } catch (err) {
       await this.fenced(claim, async (tx, s, e) => {
+        if (err instanceof ModelDeferred) {
+          // The provider saw no request for this reservation. Keep earlier
+          // calls (including an acknowledgement) and their attempt counted.
+          await tx.employeeRun.update({
+            where: { id: s.runId },
+            data: { calls: { decrement: 1 } },
+          });
+          await this.settle(tx, s, e, {
+            state: "queued",
+            result: "MODEL_RATE_LIMITED",
+            dueAt:
+              (s.model && (await modelCooldown(tx, e.id, s.model))) ||
+              err.until,
+            ...(err.firstCall ? { attempts: { decrement: 1 } } : {}),
+          });
+          return;
+        }
         if (s.kind === "plugin") {
           const code = safeFailure(err);
           await this.settle(tx, s, e, {
@@ -2673,6 +2906,39 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           return;
         }
         const failure = safeFailure(err);
+        if (
+          s.kind === "route" &&
+          err instanceof ConversationChanged &&
+          s.attempts <= 1
+        ) {
+          // Discard stale provider output and rebuild from current grants. The
+          // acknowledgement, if already committed, belongs to the original run.
+          await this.settle(tx, s, e, {
+            state: "queued",
+            result: null,
+            dueAt: new Date(),
+          });
+          return;
+        }
+        if (s.kind === "route" && err instanceof RefreshDocument) {
+          // The attempted reply rolled back. Rebuild from the authorized
+          // quote once, pinned to this exact version, never a newer brief.
+          await this.settle(tx, s, e, {
+            state: "queued",
+            result: "GOAL_CHANGED",
+            dueAt: new Date(),
+            target: {
+              ...((s.target as Prisma.JsonObject | null) ?? {}),
+              refreshDocument: {
+                runId: err.runId,
+                revision: err.revision,
+                stepKey: err.stepKey,
+                ...(err.recoveryOf ? { recoveryOf: err.recoveryOf } : {}),
+              },
+            },
+          });
+          return;
+        }
         if (
           failure === "DELIVERABLE_NOT_PLANNED" &&
           s.run.modelLed &&
@@ -2740,7 +3006,15 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
         ].includes(result);
         // A transient failure or key rotation cannot consume an initiative's
         // last attempt. Never repeat a refused action or an ambiguous effect.
+        // Repeated outages cannot keep an unanswered owner message (and
+        // any quoted work it holds) retrying in the background forever.
+        const exhausted =
+          s.kind === "route" &&
+          s.run.message.role === "owner" &&
+          s.attempts >= 5 &&
+          ["MODEL_RATE_LIMITED", "MODEL_UNAVAILABLE"].includes(result);
         const retry =
+          !exhausted &&
           !s.artifactId &&
           ((modelFault && (err.retryable || configuration)) ||
             result === "EMPLOYEE_EXECUTOR_UNAVAILABLE" ||
@@ -2754,10 +3028,13 @@ export class EmployeeWorker implements OnModuleInit, OnModuleDestroy {
           modelFault ? err.retryAfterMs : 0,
           backoff * (1 + Math.random() / 4),
         );
+        let dueAt = new Date(Date.now() + after);
+        if (result === "MODEL_RATE_LIMITED" && s.model)
+          dueAt = await recordRateLimit(tx, e.id, s.model, dueAt);
         await this.settle(tx, s, e, {
           state: retry ? "queued" : "blocked",
           result,
-          dueAt: new Date(Date.now() + after),
+          dueAt,
         });
       });
     } finally {

@@ -1,22 +1,19 @@
 import { ConflictException, ForbiddenException } from "@nestjs/common";
-import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import {
-  link,
-  lstat,
-  mkdir,
-  open,
-  realpath,
-  rename,
-  unlink,
-} from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { lstat } from "node:fs/promises";
+import { basename, join } from "node:path";
 import type { PrismaService } from "../prisma/prisma.service";
 import { DurableFileDeletion } from "../projects/durable-file-deletion";
 import { fencedProjectFilesystem } from "../projects/project-lifecycle-lock";
 import type { Tx } from "./employee-access";
 import { fingerprint } from "./employee-contract";
+import { commitProjectMutation } from "./employee-project-mutation";
+import type {
+  ProjectMutation,
+  prepareProjectReceipts,
+} from "./employee-project-receipts";
 import {
+  mutationFile,
+  mutationParents,
   validDeletionPath,
   verifyDeletionTargets,
 } from "./employee-deletion-guard";
@@ -53,8 +50,12 @@ export const projectChangeTool = {
 type Authority = {
   workId: string;
   approved: string[];
+  deletionVersions: string[];
   reviewedAt: Date | null;
   canDelete: boolean;
+  prepareChange: (
+    change: ProjectMutation,
+  ) => ReturnType<typeof prepareProjectReceipts>;
 };
 
 export type ProjectChange = (
@@ -67,7 +68,10 @@ const changed = () =>
 const denied = () => new ForbiddenException("Project file review required");
 const maxBytes = 2 * 1024 * 1024;
 
-function parse(input: unknown) {
+function parse(input: unknown): ProjectMutation & {
+  before: string;
+  after: string;
+} {
   const request = input as Record<string, unknown>;
   if (
     !request ||
@@ -81,6 +85,8 @@ function parse(input: unknown) {
     !validDeletionPath(path) ||
     typeof before !== "string" ||
     typeof after !== "string" ||
+    /\p{Cs}/u.test(before) ||
+    /\p{Cs}/u.test(after) ||
     before.includes("\0") ||
     after.includes("\0") ||
     Buffer.byteLength(before) + Buffer.byteLength(after) > maxBytes ||
@@ -94,99 +100,6 @@ function parse(input: unknown) {
   )
     throw denied();
   return { operation, path, before, after };
-}
-
-async function directory(root: string, target: string) {
-  if (
-    (await realpath(root)) !== root ||
-    (await realpath(target)) !== target ||
-    !(await lstat(target)).isDirectory()
-  )
-    throw denied();
-}
-
-async function revision(file: string) {
-  const stat = await lstat(file, { bigint: true });
-  if (!stat.isFile() || stat.nlink !== 1n || (await realpath(file)) !== file)
-    throw denied();
-  return {
-    key: [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size].join(":"),
-    size: Number(stat.size),
-    mode: Number(stat.mode) & 0o777,
-  };
-}
-
-// Write to a private sibling first. Publish a create with link(2) so an
-// intervening create cannot be overwritten, even after our last check.
-async function publish(
-  root: string,
-  file: string,
-  text: string,
-  active: () => boolean,
-  prior?: Awaited<ReturnType<typeof revision>>,
-) {
-  const tmp = join(dirname(file), ".proboxai-edit-" + randomUUID());
-  const out = await open(tmp, "wx", 0o600);
-  let moved = false;
-  try {
-    try {
-      await out.writeFile(text, "utf8");
-      if (prior) await out.chmod(prior.mode);
-      await out.sync();
-    } finally {
-      await out.close();
-    }
-    await directory(root, dirname(file));
-    if (prior && (await revision(file)).key !== prior.key) throw changed();
-    if (!active()) throw changed();
-    if (prior) {
-      await rename(tmp, file);
-      moved = true;
-    } else {
-      await link(tmp, file);
-    }
-  } finally {
-    if (!moved) await unlink(tmp);
-  }
-}
-
-async function edit(
-  root: string,
-  file: string,
-  before: string,
-  after: string,
-  active: () => boolean,
-) {
-  const prior = await revision(file);
-  if (prior.size > maxBytes) throw denied();
-  const src = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
-  let content: string;
-  try {
-    const bytes = await src.readFile();
-    content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-      bytes,
-    );
-  } finally {
-    await src.close();
-  }
-  const start = content.indexOf(before);
-  if (
-    content.includes("\0") ||
-    start < 0 ||
-    content.lastIndexOf(before) !== start
-  )
-    throw changed();
-  const next =
-    content.slice(0, start) + after + content.slice(start + before.length);
-  if (
-    !next.trim() ||
-    Buffer.byteLength(next) > maxBytes ||
-    (before.trim() === content.trim() && !after.includes(before.trim()))
-  )
-    throw denied();
-
-  await publish(root, file, next, active, prior);
-  return prior.key;
 }
 
 // One instance per native turn. A directory name alone is never evidence
@@ -204,43 +117,74 @@ export function employeeProjectChanges(
     const { operation, path, before, after } = parse(input);
     const file = join(root, path);
     if (!active()) throw denied();
-    const check = async (tx: Tx) => {
+    const check = async (tx: Tx, workId?: string) => {
       const authority = await authorize(tx);
-      await directory(root, dirname(file));
-      if (!active()) throw denied();
+      if (!active() || (workId && workId !== authority.workId)) throw denied();
       return authority;
     };
     await fencedProjectFilesystem(db, projectId, async () => {
       try {
         if (operation !== "trash") {
-          await db.$transaction(async (tx) => {
+          const result = await db.$transaction(async (tx) => {
             const authority = await check(tx);
-            // Never rewrite a target and then consume its original approval.
             if (authority.approved.includes(path)) throw denied();
-            if (operation === "mkdir") {
-              await mkdir(file);
-              return;
-            }
-            if (operation === "edit") {
-              const prior = await edit(root, file, before, after, active);
-              if (generated.get(path) === prior)
-                generated.set(path, (await revision(file)).key);
-              return;
-            }
-            await publish(root, file, after, active);
-            if (/^(?:build|dist|out|scratch|\.scratch)\//.test(path))
-              generated.set(path, (await revision(file)).key);
+            const prior =
+              operation === "edit" ? await mutationFile(root, path) : undefined;
+            const parents =
+              prior?.parents ?? (await mutationParents(root, path));
+            const refresh = await authority.prepareChange({ operation, path });
+            const published = await commitProjectMutation(
+              {
+                root,
+                path,
+                operation,
+                before,
+                after,
+                parents,
+                key: prior?.key,
+              },
+              async () => {
+                const current = await check(tx, authority.workId);
+                if (current.approved.includes(path)) throw denied();
+              },
+              active,
+            );
+            await refresh?.(published.published);
+            if (operation === "mkdir") return;
+            const current = await mutationFile(root, path);
+            if (
+              current.key !== published.key ||
+              current.parents.join("/") !== parents.join("/")
+            )
+              throw changed();
+            if (
+              prior
+                ? generated.get(path) === prior.version
+                : /^(?:build|dist|out|scratch|\.scratch)\//.test(path)
+            )
+              return current.version;
           });
+          // Register only our verified publication, after the receipt commits.
+          // A write during refresh cannot become somebody else's cleanup grant.
+          if (result) generated.set(path, result);
+          else generated.delete(path);
           return;
         }
         const authorizeTrash = async (tx: Tx) => {
           const scope = await check(tx);
-          const current = await revision(file);
-          const approved = scope.approved.includes(path) && scope.canDelete;
-          if (approved) {
-            await verifyDeletionTargets(root, [path], scope.reviewedAt);
+          const current = await mutationFile(root, path);
+          const index = scope.approved.indexOf(path);
+          if (index !== -1) {
+            if (
+              !scope.canDelete ||
+              scope.deletionVersions[index] !== current.version
+            )
+              throw denied();
+            await verifyDeletionTargets(root, [path], scope.reviewedAt, [
+              current.version,
+            ]);
           } else {
-            if (generated.get(path) !== current.key) throw denied();
+            if (generated.get(path) !== current.version) throw denied();
             const protectedTypes = await tx.projectProtectedFileType.findMany({
               where: { projectId },
               select: { extension: true },
@@ -252,35 +196,100 @@ export function employeeProjectChanges(
             )
               throw denied();
           }
+          const refresh = await scope.prepareChange({
+            operation: "trash",
+            path,
+          });
           if (!active()) throw denied();
-          return { key: current.key, workId: scope.workId };
+          return {
+            ...current,
+            workId: scope.workId,
+            refresh,
+          };
         };
         const initial = await db.$transaction(authorizeTrash);
         const trash = join(root, ".proboxai-trash");
+        let staleEvidence = false;
+        let trashParents: string[] = [];
         const paths = {
           source: async () => {
-            await directory(root, dirname(file));
-            if ((await revision(file)).key !== initial.key) throw changed();
+            if ((await mutationFile(root, path)).version !== initial.version)
+              throw changed();
             return file;
           },
-          trash: async () => {
-            await mkdir(trash, { mode: 0o700 }).catch(
-              (err: NodeJS.ErrnoException) => {
-                if (err.code !== "EEXIST") throw err;
-              },
-            );
-            await directory(root, trash);
+          trash: async (tx: Tx) => {
+            try {
+              await lstat(trash);
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+              const scope = await check(tx, initial.workId);
+              const change = {
+                operation: "mkdir" as const,
+                path: ".proboxai-trash",
+              };
+              const refresh = await scope.prepareChange(change);
+              const result = await commitProjectMutation(
+                { ...change, root, parents: initial.parents.slice(0, 1) },
+                async () => {
+                  await check(tx, initial.workId);
+                },
+                active,
+              );
+              await refresh?.(result.published);
+            }
+            trashParents = await mutationParents(root, ".proboxai-trash/item");
+            if (trashParents[0] !== initial.parents[0]) throw changed();
             return trash;
+          },
+          move: async (tx: Tx, source: string, destination: string) => {
+            if (
+              source !== file ||
+              destination !== join(trash, basename(destination))
+            )
+              throw changed();
+            await commitProjectMutation(
+              {
+                root,
+                path,
+                operation,
+                parents: initial.parents,
+                key: initial.key,
+                trash: basename(destination),
+                trashParents,
+              },
+              async () => {
+                const scope = await authorizeTrash(tx);
+                if (
+                  scope.version !== initial.version ||
+                  scope.workId !== initial.workId
+                )
+                  throw changed();
+              },
+              active,
+            );
           },
           beforeMove: async (tx: Tx) => {
             const current = await authorizeTrash(tx);
-            await directory(root, trash);
             if (
-              current.key !== initial.key ||
+              current.version !== initial.version ||
               current.workId !== initial.workId ||
               !active()
             )
               throw changed();
+            // Once the journal has verified the move, never roll it back
+            // merely because unrelated evidence changed during the rename.
+            return async () => {
+              try {
+                await current.refresh?.();
+              } catch (error) {
+                if (
+                  !(error instanceof ConflictException) ||
+                  error.message !== "SOURCE_CHANGED"
+                )
+                  throw error;
+                staleEvidence = true;
+              }
+            };
           },
         };
         // The separately reviewed list replaces an extension-only prompt.
@@ -290,7 +299,7 @@ export function employeeProjectChanges(
           "employee-trash-v1",
           initial.workId,
           path,
-          initial.key,
+          initial.version,
         ]);
         const operationId = [
           id.slice(0, 8),
@@ -310,6 +319,7 @@ export function employeeProjectChanges(
         if (!prepared.created) throw changed();
         await journal.execute(prepared.op, paths);
         generated.delete(path);
+        if (staleEvidence) throw changed();
       } catch (err) {
         // Ordinary validation failures are known non-writes. Don't leave an
         // abandoned project lifecycle fence after a missing file or conflict.

@@ -12,6 +12,7 @@ export class TurnReads {
   readonly trace: string[] = [];
   readonly recent: Observation[] = [];
   private readonly seen = new Map<string, number>();
+  private readonly goalPages = new WeakMap<Observation, string>();
   private size = 0;
 
   append(input: TurnRead, result: unknown) {
@@ -32,6 +33,17 @@ export class TurnReads {
       result,
       ...(count > 1 ? { repeated: true } : {}),
     };
+    // A refreshed status supersedes its page. Keeping both observations
+    // invites answers from the earlier state, especially after a late post.
+    if (input.tool === "goal.inspect") {
+      const page = String(input.runId) + ":" + String(input.offset ?? 0);
+      const previous = this.recent.findIndex(
+        (o) => this.goalPages.get(o) === page,
+      );
+      if (previous >= 0)
+        this.size -= JSON.stringify(this.recent.splice(previous, 1)[0]).length;
+      this.goalPages.set(item, page);
+    }
     this.recent.push(item);
     this.size += JSON.stringify(item).length;
     while (this.recent.length > 1 && this.size > 48000) {

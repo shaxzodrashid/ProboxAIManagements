@@ -2,6 +2,7 @@ import type { INestApplication } from "@nestjs/common";
 import type { InlineKeyboardMarkup, Update } from "grammy/types";
 import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
+import { EmployeeWorker } from "../src/employees/employee-worker";
 import { EmployeesService } from "../src/employees/employees.service";
 import { LibraryAssets } from "../src/library/library-assets.service";
 import type { PrismaService } from "../src/prisma/prisma.service";
@@ -40,7 +41,7 @@ export async function replayTelegramAgent(
   const updates: bigint[] = [];
   const sent: (AgentPart & { id: number; chatId: bigint })[] = [];
   const reacted = jest.fn();
-  let beforeSend: (() => Promise<boolean>) | undefined;
+  let beforeSend: (() => Promise<boolean | void>) | undefined;
   let rejectFile = false;
   let uncertain = false;
   const source = Buffer.from("The shipment contains 30 items.");
@@ -139,9 +140,10 @@ export async function replayTelegramAgent(
     },
   });
   const actor = { id: ownerId, workspaceId };
-  const web = async (text: string) => {
+  const web = async (text: string, work = false) => {
     const receipt = await employees.message(actor, projectId, {
       text,
+      ...(work ? { mode: "work" as const } : {}),
       requestId: randomUUID(),
     });
     await drain();
@@ -372,6 +374,17 @@ export async function replayTelegramAgent(
       where: { runId: reportId, kind: "message" },
     });
     expect(queued.status).toBe("queued");
+    const statusFor = async (targetId: string) => {
+      const snapshot = await employees.snapshot(
+        actor,
+        projectId,
+        targetId,
+        undefined,
+        "conversation",
+      );
+      return snapshot.messages?.find((m) => m.id === targetId)?.telegramStatus;
+    };
+    expect(await statusFor(queued.targetId)).toBe("queued");
     expect(queued.telegramIds).toEqual([BigInt(sent.at(-1)!.id)]);
     rejectFile = false;
     await db.telegramAgentDelivery.update({
@@ -380,6 +393,7 @@ export async function replayTelegramAgent(
     });
     await flush();
     expect(sent).toHaveLength(initial + 3);
+    expect(await statusFor(queued.targetId)).toBe("sent");
     const generated = await db.employeeAttachment.findFirstOrThrow({
       where: { message: { topic, role: "employee" }, name: "Shipment.txt" },
     });
@@ -393,11 +407,97 @@ export async function replayTelegramAgent(
     ).toBe(true);
     expect(sent.every((p) => p.chatId === chatId)).toBe(true);
 
-    script(() => ({ answer: "A private reply.", channel: "app" }));
-    await web("Keep this in the app.");
+    script(() => ({ answer: "A private reply.", channel: "telegram" }));
+    const directId = await web("Please answer here in the app.", true);
+    expect(
+      await db.employeeRun.findUniqueOrThrow({ where: { id: directId } }),
+    ).toMatchObject({
+      deliveryBindingId: null,
+      deliveryChannel: "app",
+      inboxOnly: true,
+    });
+    expect(
+      await db.telegramAgentDelivery.count({ where: { runId: directId } }),
+    ).toBe(0);
+    const privateId = await web("Keep this in the app.", true);
+    const alert = await db.notificationDelivery.findFirstOrThrow({
+      where: {
+        userId: ownerId,
+        dedupeKey: privateId,
+        eventType: "agent.completed",
+      },
+    });
+    // The app notification remains visible, without a future Telegram claim.
+    expect(alert).toMatchObject({
+      channel: null,
+      dueAt: null,
+      status: "PENDING",
+    });
+    expect(
+      await db.telegramAgentDelivery.count({ where: { runId: privateId } }),
+    ).toBe(0);
+    expect(
+      await db.employeeRun.findUniqueOrThrow({ where: { id: privateId } }),
+    ).toMatchObject({ deliveryBindingId: null, deliveryChannel: "app" });
+    // An apparent instruction from the model cannot widen the audience
+    // for a quoted private response, even on a new turn.
+    const privateReply = await db.employeeMessage.findFirstOrThrow({
+      where: { resultWork: { runId: privateId }, role: "employee" },
+    });
+    const follow = await employees.message(actor, projectId, {
+      text: "Please clarify that last sentence.",
+      requestId: randomUUID(),
+      replyToId: privateReply.id,
+    });
+    await drain();
+    expect(
+      await db.telegramAgentDelivery.count({ where: { runId: follow.runId } }),
+    ).toBe(0);
+    const privateRequest = received({
+      text: "Только в приложении. Не отправляй в Telegram.",
+    });
+    await bot.handle(privateRequest);
+    await drain();
+    const privateInput = await db.telegramAgentDelivery.findFirstOrThrow({
+      where: { kind: "input", telegramIds: { has: BigInt(messageId) } },
+    });
+    expect(
+      await db.telegramAgentDelivery.count({
+        where: { runId: privateInput.runId, kind: { not: "input" } },
+      }),
+    ).toBe(0);
     const count = sent.length;
     await flush();
     expect(sent).toHaveLength(count);
+    const policyId = await web("Send the policy-sensitive update.");
+    const previousMandate = (
+      await db.projectEmployee.findUniqueOrThrow({
+        where: { id: employee.id },
+        select: { mandate: true },
+      })
+    ).mandate;
+    try {
+      beforeSend = async () => {
+        await db.projectEmployee.update({
+          where: { id: employee.id },
+          data: { mandate: "Deliver only in this chat. Do not use Telegram." },
+        });
+      };
+      await flush();
+      expect(sent).toHaveLength(count);
+      expect(
+        await db.telegramAgentDelivery.findFirstOrThrow({
+          where: { runId: policyId },
+        }),
+      ).toMatchObject({ status: "failed", telegramIds: [] });
+    } finally {
+      beforeSend = undefined;
+      await db.projectEmployee.update({
+        where: { id: employee.id },
+        data: { mandate: previousMandate },
+      });
+    }
+
     // A timeout has no safe replay. The original remains in the app.
     script(() => ({ answer: "Unconfirmed.", channel: "telegram" }));
     const uncertainId = await web("Simulate network loss.");
@@ -409,6 +509,18 @@ export async function replayTelegramAgent(
         where: { runId: uncertainId, kind: "result" },
       }),
     ).toMatchObject({ status: "unknown", attempts: 1 });
+    const unknown = await db.telegramAgentDelivery.findFirstOrThrow({
+      where: { runId: uncertainId, kind: "result" },
+    });
+    expect(await statusFor(unknown.targetId)).toBe("unknown");
+    await Promise.all([flush(), flush()]);
+    expect(
+      (
+        await db.telegramAgentDelivery.findUniqueOrThrow({
+          where: { id: unknown.id },
+        })
+      ).attempts,
+    ).toBe(1);
 
     // A real owner approval advances only this review. Do not run the
     // proposed shared write in the fixture.
@@ -453,6 +565,22 @@ export async function replayTelegramAgent(
     });
     // Revoke consent after projection, while waiting in the chat send queue.
     const beforeRevoke = sent.length;
+    const scheduled = await employees.schedule(actor, projectId, {
+      requestId: randomUUID(),
+      timezone: "UTC",
+      brief: "Provide the shipment summary.",
+      nextAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    expect(
+      await db.employeeSchedule.findUniqueOrThrow({ where: scheduled }),
+    ).toMatchObject({
+      inboxOnly: false,
+      deliveryBindingId: input.channelId,
+    });
+    const pending = await employees.message(actor, projectId, {
+      text: "Please send the report update.",
+      requestId: randomUUID(),
+    });
     beforeSend = () => bot.handle(received({ text: "/agentoff" }));
     await flush();
     expect(sent).toHaveLength(beforeRevoke);
@@ -461,6 +589,47 @@ export async function replayTelegramAgent(
         where: { employeeId: employee.id, disabledAt: null },
       }),
     ).toBe(0);
+    // Even a new opt-in by the same private account cannot inherit a run
+    // admitted while the old binding was active.
+    beforeSend = undefined;
+    await bot.handle(received({ text: "/agent" }));
+    await callback("ag:" + employee.id, messageId);
+    const newLink = await db.telegramAgentChannel.findFirstOrThrow({
+      where: { employeeId: employee.id, disabledAt: null },
+    });
+    expect(newLink.id).not.toBe(input.channelId);
+    await db.employeeSchedule.update({
+      where: scheduled,
+      data: { nextAt: new Date(Date.now() - 1_000) },
+    });
+    await app.get(EmployeeWorker).tick();
+    await drain();
+    const occurrence = await db.employeeSchedule.findUniqueOrThrow({
+      where: scheduled,
+    });
+    expect(occurrence.lastRunId).toBeTruthy();
+    const report = await db.employeeRun.findUniqueOrThrow({
+      where: { id: occurrence.lastRunId! },
+    });
+    expect(report).toMatchObject({
+      status: "completed",
+      inboxOnly: true,
+      deliveryBindingId: null,
+      deliveryChannel: "app",
+    });
+    expect(
+      await db.telegramAgentDelivery.count({ where: { runId: report.id } }),
+    ).toBe(0);
+    expect(
+      await db.notificationDelivery.findFirstOrThrow({
+        where: { dedupeKey: report.id, eventType: "agent.report" },
+      }),
+    ).toMatchObject({ dueAt: null, channel: null });
+    await flush();
+    expect(
+      await db.telegramAgentDelivery.count({ where: { runId: pending.runId } }),
+    ).toBe(0);
+    expect(sent).toHaveLength(beforeRevoke);
   } finally {
     const runs = await db.employeeRun.findMany({
       where: { topic },

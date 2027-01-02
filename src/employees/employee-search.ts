@@ -29,11 +29,14 @@ import {
 } from "./employee-terms";
 import { nearest, withHash, passage } from "./employee-index";
 import { encode, searchMode } from "./employee-encoder";
+import { projectPathSources } from "./employee-project-sources";
 
 export interface SourceRef {
   type: string;
   id: string;
   version: string;
+  /** Private project-relative lookup key, omitted from hydrated SearchHit objects. */
+  projectPath?: { employeeId: string; path: string; metadataOnly?: true };
   start?: number;
   match?: "exact" | "lexical" | "semantic";
 }
@@ -237,8 +240,12 @@ async function hydrate(
   refs: SourceRef[],
   sessions?: InboxSessions,
 ) {
-  const direct = refs.filter((r) => r.type !== "session");
+  const direct = refs.filter(
+    (r) => r.type !== "session" && r.type !== "project_path",
+  );
   const byKey = new Map<string, SearchHit>();
+  for (const hit of await projectPathSources(tx, e, grants, refs))
+    byKey.set(referenceKey(hit), hit);
   if (direct.length) {
     const sources = await allowedSources(
       tx,
@@ -588,11 +595,31 @@ export function sourceRefs(data: unknown): SourceRef[] {
     : [];
 }
 
+export const sourceReceipt = ({
+  type,
+  id,
+  version,
+  projectPath,
+}: SourceRef) => ({
+  type,
+  id,
+  version,
+  ...(type === "project_path" && projectPath
+    ? {
+        projectPath: {
+          employeeId: projectPath.employeeId,
+          path: projectPath.path,
+          ...(projectPath.metadataOnly === true
+            ? { metadataOnly: true as const }
+            : {}),
+        },
+      }
+    : {}),
+});
+
 export const refsJson = (refs: SourceRef[]) =>
-  refs.map(({ type, id, version, start, match }) => ({
-    type,
-    id,
-    version,
-    ...(start !== undefined ? { start } : {}),
-    ...(match ? { match } : {}),
+  refs.map((ref) => ({
+    ...sourceReceipt(ref),
+    ...(ref.start !== undefined ? { start: ref.start } : {}),
+    ...(ref.match ? { match: ref.match } : {}),
   }));

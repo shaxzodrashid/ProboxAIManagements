@@ -130,13 +130,16 @@ check_employee_idle() {
 switched=0
 was_running=0
 previous=''
+hold_stopped=0
 finish() {
   local result=$?
   trap - EXIT INT TERM
   if (( result != 0 && switched == 1 )); then
-    log 'Candidate failed; stopping it and restoring the previous runtime selection' >&2
+    log 'Candidate failed; stopping the service before recovery' >&2
     if ! manage stop "$service" || systemctl is-active --quiet "$service"; then
       log 'ERROR: candidate stop could not be confirmed; runtime selection retained, operator intervention required' >&2
+    elif (( hold_stopped )); then
+      log 'Schema window opened. Service left stopped for operator reconciliation; do not resume old workers.' >&2
     elif [[ -n "$previous" ]]; then
       if activate "$previous"; then
         if (( was_running == 1 )); then
@@ -266,6 +269,9 @@ case "$command_name" in
       manage stop "$service"
       if systemctl is-active --quiet "$service"; then die 'Backend stop could not be confirmed'; fi
       check_employee_idle
+      # After handing control to the operator, even a timeout can mean a
+      # partially migrated database. Keep incompatible consumers stopped.
+      if [[ ${PROBOX_DEPLOY_HOLD_ON_SCHEMA_FAILURE:-0} == 1 ]]; then hold_stopped=1; fi
       log "SCHEMA_WINDOW $revision"
       IFS= read -r -t 900 approval <&6 && [[ $approval == "SCHEMA_READY $revision" ]] ||
         die 'Schema verification not confirmed by operator'

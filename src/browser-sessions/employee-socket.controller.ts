@@ -32,6 +32,34 @@ export class EmployeeSocketController {
     private readonly db: PrismaService,
   ) {}
 
+  @Post("projects/:projectId/employee/draft-key")
+  @HttpCode(200)
+  @Header("Cache-Control", "private, no-store")
+  @ApiOperation({
+    summary:
+      "Unlock local drafts for this browser session and private project agent without extending activity",
+  })
+  @ApiOkResponse({
+    schema: {
+      type: "object",
+      required: ["employeeId", "key"],
+      properties: {
+        employeeId: { type: "string", format: "uuid" },
+        key: {
+          type: "string",
+          description:
+            "Memory only. Base64url AES-256-GCM key. Never log, persist or forward.",
+        },
+      },
+    },
+  })
+  draftKey(
+    @Req() req: Request,
+    @Param("projectId", new ParseUUIDPipe({ version: "4" })) id: string,
+  ) {
+    return this.sessions.employeeDraftKey(req, id.toLowerCase());
+  }
+
   @Post("projects/:projectId/employee/socket-ticket")
   @HttpCode(200)
   @Header("Cache-Control", "private, no-store")

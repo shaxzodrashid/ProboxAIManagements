@@ -47,6 +47,8 @@ function fixture() {
     inputHash: "private-hash",
     text: "",
     reaction: null,
+    ownerReaction: "👏🏽" as string | null,
+    reactionRevision: 1,
     replyToId: "brief",
     resultWorkId: "work",
     createdAt: new Date(100),
@@ -96,7 +98,7 @@ function fixture() {
       undefined,
       "conversation",
     );
-  return { tx, read, service, actor, clock, employee, permissions };
+  return { tx, read, service, actor, clock, employee, permissions, reply };
 }
 
 describe("project agent conversation cache", () => {
@@ -107,6 +109,8 @@ describe("project agent conversation cache", () => {
     expect(first.messages?.[0]).toMatchObject({
       text: "Live result",
       runId: "linked",
+      ownerReaction: "👏🏽",
+      reactionRevision: 1,
       createdAt: new Date(100),
     });
     expect(await read(cache)).toEqual(first);
@@ -114,7 +118,10 @@ describe("project agent conversation cache", () => {
     expect(raw).not.toMatch(/private-receipt|private-hash|Live result/);
     expect(remember.mock.calls[0]![0].ttlSeconds).toBe(30);
     tx.employeeWork.findMany.mockResolvedValueOnce([]);
-    expect((await read(cache)).messages?.[0]?.kind).toBe("source_unavailable");
+    const redacted = (await read(cache)).messages?.[0];
+    expect(redacted?.kind).toBe("source_unavailable");
+    expect(redacted).not.toHaveProperty("ownerReaction");
+    expect(redacted).not.toHaveProperty("reactionRevision");
     expect(tx.employeeMessage.findMany).toHaveBeenCalledTimes(1);
     expect(tx.employeeRun.findMany).toHaveBeenCalledTimes(4);
     expect(tx.employeeWork.findMany).toHaveBeenCalledTimes(3);
@@ -122,6 +129,38 @@ describe("project agent conversation cache", () => {
     permissions.pop();
     await expect(read(cache)).rejects.toMatchObject({ status: 403 });
     expect(remember).toHaveBeenCalledTimes(3);
+  });
+
+  it("resets malformed cached reaction records and keeps the original message on clear", async () => {
+    const { read, tx, clock, reply } = fixture();
+    const { cache, values } = memoryCache();
+    const first = await read(cache);
+    const key = [...values.keys()][0]!;
+    for (const damaged of [
+      { ownerReaction: "thanks" },
+      { reactionRevision: -1 },
+      { reactionRevision: 0 },
+      { role: "owner" },
+      { reaction: "🤔" },
+    ]) {
+      const entry = JSON.parse(values.get(key)!);
+      Object.assign(entry.messages[0], damaged);
+      values.set(key, JSON.stringify(entry));
+      expect(await read(cache)).toEqual(first);
+    }
+    expect(tx.employeeMessage.findMany).toHaveBeenCalledTimes(6);
+    reply.ownerReaction = null;
+    reply.reactionRevision = 2;
+    clock.conversationRevision++;
+    const after = await read(cache);
+    expect(after.cursor).not.toBe(first.cursor);
+    expect(after.messages).toHaveLength(1);
+    expect(after.messages![0]).toMatchObject({
+      id: "reply",
+      text: "Live result",
+      reactionRevision: 2,
+    });
+    expect(after.messages![0]).not.toHaveProperty("ownerReaction");
   });
 
   it("invalidates by revision, grants, owner, project and workspace and rejects misplaced or corrupt rows", async () => {

@@ -20,6 +20,8 @@ import { validateSelection } from "./employee-session-options";
 import { assignmentDigest, delegatedTool } from "./employee-tools";
 import { fingerprint } from "./employee-contract";
 import { sourceRefs } from "./employee-search";
+import { employeeProjectRoot } from "./employee-project-sources";
+import { captureDeletionVersions } from "./employee-deletion-guard";
 
 // A fresh, isolated job can only deliver its own generated PNG. Existing
 // destinations, private inputs and edits keep their separate checkpoints.
@@ -39,6 +41,7 @@ export function isNewImage(step: EmployeeWork) {
         "attachment",
         "upload_handle",
         "revision",
+        "project_path",
         "session_history",
         "session_status",
         "draft",
@@ -90,11 +93,24 @@ export async function sessionProposal(
       throw new ForbiddenException();
     task = await reviewTask(tx, e, step.title, step.instruction);
   }
+  const deletionVersions = target.deletePaths
+    ? await captureDeletionVersions(
+        await employeeProjectRoot(tx, e, grants),
+        target.deletePaths,
+      )
+    : [];
   return {
     target,
     tool,
     task,
-    digest: assignmentDigest(target, step.instruction, tool, task?.digest),
+    deletionVersions,
+    digest: assignmentDigest(
+      target,
+      step.instruction,
+      tool,
+      task?.digest,
+      deletionVersions,
+    ),
   };
 }
 
@@ -111,12 +127,8 @@ export async function approveAssignment(
 ) {
   if (includeImageExport && (!e.autoReview || !isNewImage(step)))
     throw new ConflictException("SESSION_ASSIGNMENT_CHANGED");
-  const { target, task, tool, digest } = await sessionProposal(
-    tx,
-    e,
-    step,
-    grants,
-  );
+  const { target, task, tool, digest, deletionVersions } =
+    await sessionProposal(tx, e, step, grants);
   if (step.digest !== digest)
     throw new ConflictException("SESSION_ASSIGNMENT_CHANGED");
   validateSelection(catalog, target);
@@ -135,7 +147,7 @@ export async function approveAssignment(
       (target.jobId && (await entry(tx, p, target.jobId)).kind !== "job")
     )
       throw new ConflictException("SESSION_ASSIGNMENT_CHANGED");
-    return {};
+    return { deletionVersions };
   }
   // The planner may have read private evidence even without selecting a
   // file for the runner. Its title and prompt must not become a shared card.
@@ -192,9 +204,16 @@ export async function approveAssignment(
     });
     resolved.jobId = job.id;
   }
-  const resolvedDigest = assignmentDigest(resolved, step.instruction, tool);
+  const resolvedDigest = assignmentDigest(
+    resolved,
+    step.instruction,
+    tool,
+    undefined,
+    deletionVersions,
+  );
   return {
     target: resolved,
+    deletionVersions,
     digest: resolvedDigest,
     imageApprovalHash: includeImageExport
       ? imageApprovalHash(e, step, resolvedDigest)

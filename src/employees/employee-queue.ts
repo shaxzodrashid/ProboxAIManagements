@@ -345,6 +345,7 @@ export class EmployeeQueue {
             { requestId: s.id, text: s.brief, timezone: s.timezone, language },
             {
               occurrenceKey: "schedule:" + s.id + ":" + s.nextAt.toISOString(),
+              schedule: s,
               checked: filter && report ? { filter, report } : undefined,
             },
           );
@@ -403,12 +404,7 @@ export class EmployeeQueue {
           data: { status: confirmed ? "cancelled" : "needs_verification" },
         });
         if (confirmed || !changed.count) return;
-        await notifyAgentOwner(
-          tx,
-          r.topic.employee,
-          r.id,
-          "agent.verification",
-        );
+        await notifyAgentOwner(tx, r.topic.employee, r, "agent.verification");
       });
     }
   }
@@ -436,6 +432,16 @@ export class EmployeeQueue {
           ))
           AND ((w.state='queued' AND w."dueAt"<=statement_timestamp())
             OR (w.state='leased' AND w."leaseUntil"<=statement_timestamp()))
+          -- A quoted instruction might retract an effect. Preserve it
+          -- through cooldowns and blocked retries without leasing the
+          -- original assignment on a timer. Recheck all quotes at dispatch.
+          AND (w."heldForReplyId" IS NULL OR NOT EXISTS (
+            SELECT 1 FROM "EmployeeWork" reply JOIN "EmployeeRun" turn ON turn.id=reply."runId"
+            WHERE reply.id=w."heldForReplyId" AND turn.lane='chat'
+              AND turn."policyRevision"=r."policyRevision"
+              AND turn.status NOT IN ('cancelled','superseded','completed','stopping')
+              AND reply.kind='route' AND reply.state IN ('queued','leased','blocked')
+          ))
           -- The Session runner owns its lease. Its terminal transaction wakes
           -- the work item. Checking durable status also covers a lost NOTIFY
           -- or a finish racing the parent handing back its launch lease.
@@ -449,7 +455,7 @@ export class EmployeeQueue {
             (SELECT 1 FROM "EmployeeWork" d WHERE d."runId"=r.id AND d.key=k AND d.state='done'))
         ORDER BY w."dueAt",w."createdAt",w.id LIMIT ${capacity} FOR UPDATE OF w SKIP LOCKED
       )
-      UPDATE "EmployeeWork" w SET state='leased',fence=fence+1,
+      UPDATE "EmployeeWork" w SET state='leased',fence=fence+1,"heldForReplyId"=NULL,
         "leaseUntil"=clock_timestamp()+interval '45 seconds',"updatedAt"=clock_timestamp()
       FROM ready WHERE ready.id=w.id RETURNING w.id,w.fence,ready."workspaceId"`;
   }

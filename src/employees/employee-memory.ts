@@ -19,7 +19,7 @@ import {
   type SourceRow,
 } from "./employee-sources";
 import type { PersonalNote } from "./employee-note-contract";
-import { sourceRefs, type SourceRef } from "./employee-search";
+import { sourceReceipt, sourceRefs, type SourceRef } from "./employee-search";
 export { memoryVersion } from "./employee-sources";
 
 const select = {
@@ -225,9 +225,7 @@ export async function savePersonalNotes(
       text,
       sourceMessageId: message.id,
       agentAuthored: true,
-      sourceRefs: evidence.length
-        ? evidence.map(({ type, id, version }) => ({ type, id, version }))
-        : Prisma.DbNull,
+      sourceRefs: evidence.length ? evidence.map(sourceReceipt) : Prisma.DbNull,
     };
     if (!old || !ref) {
       const saved = await tx.employeeMemory.create({

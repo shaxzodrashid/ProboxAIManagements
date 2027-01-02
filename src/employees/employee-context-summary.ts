@@ -9,12 +9,35 @@ import {
 } from "./employee-sources";
 import { sessionTarget } from "./employee-session-policy";
 
+// A metadata preflight and a normal read have the same identity/version.
+// Once any input used the contents, no subsequent read can loosen that pin.
+function mergedReceipt(preferred: SourceRef, other: SourceRef) {
+  if (preferred.version !== other.version)
+    throw new ConflictException("SOURCE_CHANGED");
+  return preferred.type === "project_path" &&
+    preferred.projectPath?.metadataOnly &&
+    !other.projectPath?.metadataOnly
+    ? other
+    : preferred;
+}
+
+export function dependencyEvidence(requirements: SourceRef[]) {
+  const unique = new Map<string, SourceRef>();
+  for (const ref of requirements) {
+    const key = ref.type + ":" + ref.id;
+    const prior = unique.get(key);
+    unique.set(key, prior ? mergedReceipt(ref, prior) : ref);
+  }
+  return [...unique.values()];
+}
+
 export function mergeEvidence(refs: SourceRef[], additions: SourceRef[]) {
   for (const next of additions) {
-    const old = refs.find((r) => r.type === next.type && r.id === next.id);
-    if (old && old.version !== next.version)
-      throw new ConflictException("SOURCE_CHANGED");
-    if (!old) refs.push(next);
+    const index = refs.findIndex(
+      (r) => r.type === next.type && r.id === next.id,
+    );
+    if (index < 0) refs.push(next);
+    else refs[index] = mergedReceipt(refs[index]!, next);
   }
 }
 

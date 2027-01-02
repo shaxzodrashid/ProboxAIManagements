@@ -7,7 +7,7 @@ import type { TurnContext } from "../src/employees/employee-turn-context";
 import type { ModelCatalogService } from "../src/sessions/model-catalog.service";
 
 function setup(origin: "app" | "telegram") {
-  const binding = { id: "binding", chatId: 15n };
+  const binding = { id: "binding", chatId: 15n, mandate: "Prepare reports." };
   const tx = {
     $queryRaw: jest.fn().mockResolvedValue([binding]),
     telegramAgentDelivery: {
@@ -122,7 +122,9 @@ it("keeps an explicit app reply private and rechecks a revoked link at commit", 
   expect(app.tx.telegramAgentDelivery.createMany).not.toHaveBeenCalled();
   const revoked = setup("app");
   revoked.tx.$queryRaw
-    .mockResolvedValueOnce([{ id: "binding", chatId: 15n }])
+    .mockResolvedValueOnce([
+      { id: "binding", chatId: 15n, mandate: "Prepare reports." },
+    ])
     .mockResolvedValue([]);
   await revoked.commit({
     channel: "telegram",

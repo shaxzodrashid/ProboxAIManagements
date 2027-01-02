@@ -40,6 +40,7 @@ import {
   conditionalInboxResponse,
   settingsResponse,
   acceptanceResponse,
+  reactionResponse,
   memoryResponse,
   memoriesResponse,
   runIndexResponse,
@@ -64,6 +65,7 @@ import { EmployeeInteractionDto } from "./employee.dto";
 import {
   EmployeeDecisionDto,
   EmployeeMessageDto,
+  EmployeeReactionDto,
   EmployeeMemoryDto,
   EmployeeMemoriesQueryDto,
   EmployeeRunIndexDto,
@@ -199,6 +201,21 @@ export class EmployeesController {
     @UploadedFiles() files?: IncomingAttachment[],
   ) {
     return this.service.message(a, p.toLowerCase(), b, files);
+  }
+  @Put("messages/:id/reaction")
+  @ApiOkResponse({
+    schema: reactionResponse,
+    description:
+      "Set, replace or clear the owner's feedback. A retry with the current emoji returns the same receipt. Refresh on a conflicting revision.",
+  })
+  @Header("Cache-Control", "private, no-store")
+  reaction(
+    @CurrentUser() a: AuthenticatedUser,
+    @Param("projectId", uuid) p: string,
+    @Param("id", uuid) id: string,
+    @Body() b: EmployeeReactionDto,
+  ) {
+    return this.service.reaction(a, p.toLowerCase(), id.toLowerCase(), b);
   }
   @Get("receipts/:requestId")
   @ApiOkResponse({ schema: acceptanceResponse })

@@ -83,17 +83,33 @@ export class TelegramAgentRelay
         status: "sent",
         ...(d.kind === "reaction" ? { targetId: d.targetId } : {}),
       },
-      select: { telegramIds: true },
+      select: {
+        telegramIds: true,
+        targetId: true,
+        run: { select: { messageId: true } },
+      },
     });
     const id = Number(input?.telegramIds[0]);
+    if (
+      input &&
+      (input.targetId !== input.run.messageId ||
+        !Number.isSafeInteger(id) ||
+        id <= 0)
+    )
+      throw unavailable();
     return Number.isSafeInteger(id) && id > 0 ? id : undefined;
   }
 
   private async project(d: TelegramAgentDelivery) {
-    const scope = await agentScope(this.db, d.channelId);
+    const scope = await agentScope(this.db, d.channelId, undefined, d.runId);
     const { actor, projectId, employeeId, label } = scope;
     const run = await this.db.employeeRun.findFirst({
-      where: { id: d.runId, revision: d.revision, topic: { employeeId } },
+      where: {
+        id: d.runId,
+        revision: d.revision,
+        deliveryBindingId: d.channelId,
+        topic: { employeeId },
+      },
       select: { messageId: true, status: true },
     });
     if (!run || ["cancelled", "superseded", "stopping"].includes(run.status))
@@ -109,6 +125,7 @@ export class TelegramAgentRelay
     if (snapshot.employee?.id !== employeeId || snapshot.employee.paused)
       throw unavailable();
     const files: AttachmentMeta[] = [];
+    let omittedFile = false;
     let text: string;
     if (review) {
       const prompt = renderAgentReview(snapshot, review, d.id);
@@ -138,16 +155,17 @@ export class TelegramAgentRelay
           throw unavailable();
         text = message.text;
         for (const f of message.attachments) {
-          if (f.size > MAX_UPLOAD)
+          if (f.size > MAX_UPLOAD) {
+            omittedFile = true;
             text +=
               "\n\nOpen " +
               f.name +
               " in ProboxAI. It exceeds the bot’s 49 MB upload limit.";
-          else files.push(f);
+          } else files.push(f);
         }
       }
     }
-    return { scope, ...agentParts(label, { text }, files) };
+    return { scope, omittedFile, ...agentParts(label, { text }, files) };
   }
 
   async deliverOne() {
@@ -171,20 +189,31 @@ export class TelegramAgentRelay
     let sending = false;
     try {
       const delivery = await this.project(d);
-      const { scope, version } = delivery;
+      const { scope } = delivery;
       const { actor, projectId, chatId } = scope;
-      if (d.contentHash && d.contentHash !== version) throw unavailable();
       // The target is the owner's input, even when it quotes an older message.
       const replyTo = await this.inputMessageId(d);
+      // Approval callbacks validate the signed review rendering itself.
+      // Replies additionally bind multipart retries to the original input.
+      const version =
+        replyTo && !reviewOf(d)
+          ? fingerprint([delivery.version, replyTo])
+          : delivery.version;
+      if (d.contentHash && d.contentHash !== version) throw unavailable();
       if (d.kind === "reaction" && !replyTo) throw unavailable();
       const stillCurrent = async () => {
-        if ((await this.project(d)).version !== version) return false;
-        if (d.kind === "reaction" && (await this.inputMessageId(d)) !== replyTo)
-          return false;
+        if ((await this.project(d)).version !== delivery.version) return false;
+        if ((await this.inputMessageId(d)) !== replyTo) return false;
         if (
           !(await this.db.telegramAgentDelivery.count({
             where: {
               ...where,
+              channelId: d.channelId,
+              targetId: d.targetId,
+              runId: d.runId,
+              revision: d.revision,
+              kind: d.kind,
+              run: { deliveryBindingId: d.channelId, revision: d.revision },
               channel: {
                 disabledAt: null,
                 chatId,
@@ -263,7 +292,12 @@ export class TelegramAgentRelay
       }
       await this.db.telegramAgentDelivery.updateMany({
         where,
-        data: { status: "sent" },
+        data: {
+          status:
+            "omittedFile" in delivery && delivery.omittedFile
+              ? "partial"
+              : "sent",
+        },
       });
     } catch (err) {
       const error = err as {

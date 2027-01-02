@@ -152,7 +152,14 @@ type Receipt = {
   query?: string;
   steps?: string[];
 };
-type Reply = { id: string; role: string; replyToId?: string; text: string };
+type Reply = {
+  id: string;
+  role: string;
+  kind: string;
+  sequence: number;
+  replyToId?: string;
+  text: string;
+};
 export async function verifyPrimary(
   app: INestApplication,
   db: PrismaService,
@@ -362,7 +369,17 @@ export async function verifyPrimary(
               : answer.send === true
                 ? "progress"
                 : (answer.tool ??
-                  (answer.steps ? "plan" : answer.answer ? "answer" : "other"));
+                  (answer.steps
+                    ? "plan"
+                    : answer.answer
+                      ? "answer"
+                      : answer.acknowledge
+                        ? "acknowledgement"
+                        : answer.reaction
+                          ? "reaction"
+                          : answer.silent
+                            ? "silent"
+                            : "other"));
           receipt.query = answer.q;
           receipt.steps = answer.steps?.map((s: { kind: string }) => s.kind);
         } catch {
@@ -884,15 +901,22 @@ export async function verifyPrimary(
         include: { work: { orderBy: { createdAt: "asc" } } },
       });
       const messages: Reply[] = (await api.get(root).expect(200)).body.messages;
-      const posted = messages.filter(
+      const replies = messages.filter(
         (m) => m.role === "employee" && m.replyToId === messageId,
       );
+      // Acknowledgements have their own keyed receipt. Count final answers
+      // separately, and still fail on any extra unclassified visible reply.
+      const acknowledgements = replies.filter(
+        (m) => m.kind === "acknowledgement",
+      );
+      const posted = replies.filter((m) => m.kind !== "acknowledgement");
       const turn = {
         stage,
         owner: text,
         ms: Date.now() - start,
         status: run.status,
         calls: run.calls,
+        acknowledgements: acknowledgements.length,
         outputs: posted.map((m) => m.text),
         work: run.work.map((w) => ({
           key: w.key,
@@ -908,6 +932,19 @@ export async function verifyPrimary(
       console.info("Inbox", JSON.stringify(turn));
       expect(run.status).toBe("completed");
       expect(posted).toHaveLength(1);
+      expect(posted[0]!.kind).toBe("message");
+      expect(acknowledgements.length).toBeLessThanOrEqual(1);
+      for (const ack of acknowledgements) {
+        expect(ack.sequence).toBeLessThan(posted[0]!.sequence);
+        expect(ack.text.trim()).toBeTruthy();
+        expect(ack.text.trim()).not.toBe(posted[0]!.text.trim());
+        expect(
+          await db.employeeMessage.findUnique({
+            where: { requestKey: runId + ":ack" },
+            select: { id: true },
+          }),
+        ).toEqual({ id: ack.id });
+      }
       expect(posted[0]!.text.trim()).toBeTruthy();
       expect(
         run.work.filter((w) => w.model).every((w) => w.model === plannerModel),

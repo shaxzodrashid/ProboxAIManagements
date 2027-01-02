@@ -6,6 +6,10 @@ import { StringDecoder } from "node:string_decoder";
 import { backendReleaseVersion } from "../release-version";
 import { projectChangeTool } from "../employees/employee-project-files";
 import {
+  projectCheckTool,
+  projectBuildTool,
+} from "../employees/employee-project-check";
+import {
   projectPermissionConfig,
   projectPermissionId,
 } from "../employees/employee-deletion-guard";
@@ -340,15 +344,22 @@ export class AppServerSession {
       attachments,
       imageEditor,
     } = this.options;
-    const project =
-      this.options.employeeProject || !!this.options.projectChange;
+    const { employeeProject, projectChange, projectCheck, projectBuild } =
+      this.options;
+    const checks = projectCheck || projectBuild;
+    const project = employeeProject || !!projectChange || !!checks;
     if (
       project &&
       (sandbox !== "read-only" ||
-        (this.options.projectChange && mode === "plan") ||
+        ((projectChange || checks) && mode === "plan") ||
+        (checks &&
+          (!employeeProject ||
+            this.options.employeeExecution ||
+            this.options.employeeTool ||
+            this.options.employeeImage)) ||
         this.options.managedWorkspaceId)
     )
-      throw new Error("Invalid project file change scope");
+      throw new Error("Invalid project tool scope");
     const fullAccess = permissionMode === "full-access" && !project;
     // The approval presets can narrow an unrestricted sandbox. They cannot widen it.
     const codexSandbox =
@@ -474,8 +485,14 @@ export class AppServerSession {
               }
             : {}),
           ...(resumeOnFork ? {} : { model, modelProvider: providerId }),
-          ...(this.options.projectChange && !threadId
-            ? { dynamicTools: [projectChangeTool] }
+          ...((projectChange || checks) && !threadId
+            ? {
+                dynamicTools: [
+                  ...(projectChange ? [projectChangeTool] : []),
+                  ...(projectCheck ? [projectCheckTool] : []),
+                  ...(projectBuild ? [projectBuildTool] : []),
+                ],
+              }
             : {}),
           ...(this.options.contextInstalled
             ? {
@@ -1091,8 +1108,17 @@ export class AppServerSession {
   }
 
   private readonly fileCalls = new Set<string>();
-  private async changeProjectFile(wireId: string | number, params: Json) {
-    const change = this.options.projectChange;
+  private async projectToolCall(wireId: string | number, params: Json) {
+    const change =
+      params.tool === projectChangeTool.name
+        ? this.options.projectChange
+        : undefined;
+    const check =
+      params.tool === projectCheckTool.name
+        ? this.options.projectCheck
+        : params.tool === projectBuildTool.name
+          ? this.options.projectBuild
+          : undefined;
     const { threadId, turnId, callId } = params;
     const active = () =>
       !this.closing &&
@@ -1102,8 +1128,7 @@ export class AppServerSession {
       typeof turnId === "string" &&
       this.active.get(threadId) === turnId;
     if (
-      !change ||
-      params.tool !== projectChangeTool.name ||
+      (!change && !check) ||
       params.namespace != null ||
       typeof callId !== "string" ||
       !callId ||
@@ -1118,9 +1143,22 @@ export class AppServerSession {
     // Never replay ambiguous writes or expose the host's error details.
     this.fileCalls.add(callId);
     let success = false;
+    let text = check
+      ? "Project check unavailable. No result was verified. Do not claim that the check passed or failed."
+      : "Project change not confirmed. Recheck the file and its permissions. Request owner review before protected deletions. Do not assume success or repeat an uncertain operation.";
     try {
-      await change(params.arguments, active);
-      success = true;
+      if (check) {
+        const evidence = await check(params.arguments, active);
+        // A negative browser finding is a completed check, not an RPC failure.
+        if (active()) {
+          text = evidence;
+          success = true;
+        }
+      } else if (change) {
+        await change(params.arguments, active);
+        text = "Project change confirmed.";
+        success = true;
+      }
     } catch {
       // The original operation may already have reached the filesystem.
     }
@@ -1129,14 +1167,7 @@ export class AppServerSession {
       id: wireId,
       result: {
         success,
-        contentItems: [
-          {
-            type: "inputText",
-            text: success
-              ? "Project change confirmed."
-              : "Project change not confirmed. Recheck the file and its permissions. Request owner review before protected deletions. Do not assume success or repeat an uncertain operation.",
-          },
-        ],
+        contentItems: [{ type: "inputText", text }],
       },
     });
   }
@@ -1147,7 +1178,7 @@ export class AppServerSession {
     params: Json,
   ) {
     if (method === "item/tool/call")
-      return this.changeProjectFile(wireId, params);
+      return this.projectToolCall(wireId, params);
     const threadId = params.threadId;
     const turnId = params.turnId;
     const kind =

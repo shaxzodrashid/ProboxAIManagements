@@ -8,11 +8,21 @@ type Anchor = Pick<
   "id" | "topicId" | "sequence" | "replyToId"
 > | null;
 
+export function messageLink(
+  m: Pick<EmployeeMessage, "id" | "resultWorkId" | "requestKey">,
+) {
+  return {
+    id: m.id,
+    resultWorkId: m.resultWorkId,
+    fileNotice: m.requestKey.endsWith(":file:" + m.resultWorkId),
+  };
+}
+
 // Only carry the public message fields and the minimum needed to recheck links.
 // In particular, never copy intake request keys or input hashes to Redis.
 function inboxMessage(m: EmployeeMessage) {
   return {
-    id: m.id,
+    ...messageLink(m),
     topicId: m.topicId,
     sequence: m.sequence,
     role: m.role,
@@ -31,12 +41,12 @@ function inboxMessage(m: EmployeeMessage) {
                 : "message",
     authorName: m.authorName,
     text: m.text,
-    ...(m.editRevision ? { editRevision: m.editRevision } : {}),
     reaction: m.reaction,
+    ownerReaction: m.ownerReaction,
+    reactionRevision: m.reactionRevision,
+    telegramStatus: m.telegramStatus,
     replyToId: m.replyToId,
     createdAt: m.createdAt.toISOString(),
-    resultWorkId: m.resultWorkId,
-    fileNotice: m.requestKey.endsWith(":file:" + m.resultWorkId),
     answerKey: m.role === "decision" ? fingerprint([m.requestKey]) : null,
   };
 }
@@ -126,7 +136,9 @@ export async function linkedRuns(
   lastIds: string[] = [],
 ) {
   const replyIds = messages.flatMap((m) =>
-    m.role === "employee" && m.replyToId ? [m.replyToId] : [],
+    (m.role === "employee" || m.role === "system") && m.replyToId
+      ? [m.replyToId]
+      : [],
   );
   if (!replyIds.length && !lastIds.length) return [];
   return tx.employeeRun.findMany({

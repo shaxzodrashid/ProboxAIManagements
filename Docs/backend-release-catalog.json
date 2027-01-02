@@ -6,6 +6,12 @@
   },
   "releases": [
     {
+      "version": "0.26.0",
+      "gitRef": "refs/tags/v0.26.0",
+      "channel": "production",
+      "deployment": "deployment-unverified"
+    },
+    {
       "version": "0.25.1",
       "gitRef": "refs/tags/v0.25.1",
       "channel": "production",
@@ -482,8 +488,36 @@
   ],
   "features": [
     {
+      "id": "project-agent-private-reactions",
+      "title": "Two-way private reactions and corrections in separate replies",
+      "since": "0.26.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "project-agent-delivery-binding",
+      "title": "Pinned Telegram recipients, inbox-only delivery and per-message status",
+      "since": "0.26.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "project-agent-project-receipts",
+      "title": "Project path receipts and version checks for reviewed file changes",
+      "since": "0.26.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
+      "id": "project-agent-offline-checks",
+      "title": "Optional isolated project builds and offline browser checks",
+      "since": "0.26.0",
+      "state": "supported",
+      "contract": "Docs/project-employee.md"
+    },
+    {
       "id": "project-agent-conversation-receipts",
-      "title": "Owner-scoped send receipts, acknowledgements and versioned private reply edits",
+      "title": "Owner-scoped send receipts and acknowledgements",
       "since": "0.25.0",
       "state": "supported",
       "contract": "Docs/project-employee.md"

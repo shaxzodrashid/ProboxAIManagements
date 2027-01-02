@@ -1,4 +1,5 @@
 import { priorityPair } from "./employee-priorities";
+import { visibleRecoveries } from "./employee-document-recovery";
 import {
   recordAgentInput,
   requireAgentLink,
@@ -28,6 +29,7 @@ import {
 import {
   EmployeeDecisionDto,
   EmployeeMessageDto,
+  EmployeeReactionDto,
   EmployeeMemoryDto,
   EmployeeRunControlDto,
   EmployeeRunIndexDto,
@@ -48,6 +50,7 @@ import {
 import { fingerprint, resolvedRuns, workTitle } from "./employee-contract";
 import { scheduleRule, scheduleHash, saveSchedule } from "./employee-calendar";
 import {
+  sourceReceipt,
   searchSources,
   searchProject,
   resolveSources,
@@ -60,10 +63,12 @@ import {
   type InboxMessage,
   interactionWindow,
   linkedRuns,
+  messageLink,
   messageWindow,
   runWindow,
 } from "./employee-inbox-window";
 import { conversationWindow } from "./employee-inbox-cache";
+import { inboxEvidence } from "./employee-inbox-evidence";
 import { inboxHead, type InboxView } from "./employee-inbox-cursor";
 import { EmployeeModelCatalog } from "./employee-model-catalog";
 import {
@@ -71,7 +76,6 @@ import {
   sessionReceipt,
   imageExecutor,
   employeeSessionAuthority,
-  inboxSessions,
   type InboxSessions,
   sessionEvidence,
 } from "./employee-session-policy";
@@ -89,11 +93,10 @@ import { approveAssignment, isNewImage } from "./employee-delegation";
 import { matchesImageReview } from "./employee-image-review";
 import { employeeTools } from "./employee-tools";
 import { checkedMedia } from "./employee-output";
-import { mediaReceipts } from "./employee-revisions";
-import { resentFiles } from "./employee-deliveries";
 import { sessionTarget } from "./employee-session-policy";
 import { designTarget } from "./employee-design-review";
 import { activeState, nextRetry } from "./employee-chat";
+import { replyBlockReason } from "./employee-failures";
 import { prepareAvatar } from "./employee-avatar";
 import { browserConfig, browserTarget } from "./employee-browser";
 import { listMemories, saveMemory, forgetMemory } from "./employee-memory";
@@ -128,7 +131,11 @@ function pendingImageReview(w: EmployeeWork) {
   );
 }
 
-const messageView = (m: InboxMessage, runId: string | null) => ({
+const messageView = (
+  m: InboxMessage,
+  runId: string | null,
+  readable: boolean,
+) => ({
   runId,
   workId: null,
   id: m.id,
@@ -138,8 +145,16 @@ const messageView = (m: InboxMessage, runId: string | null) => ({
   kind: m.kind,
   authorName: m.authorName,
   text: m.text,
-  ...(m.editRevision ? { editRevision: m.editRevision } : {}),
-  ...(m.reaction ? { reaction: m.reaction } : {}),
+  ...(readable && m.telegramStatus ? { telegramStatus: m.telegramStatus } : {}),
+  ...(readable && m.role === "owner" && m.reaction
+    ? { reaction: m.reaction }
+    : {}),
+  ...(readable && m.role === "employee"
+    ? {
+        reactionRevision: m.reactionRevision,
+        ...(m.ownerReaction ? { ownerReaction: m.ownerReaction } : {}),
+      }
+    : {}),
   replyToId: m.replyToId,
   createdAt: new Date(m.createdAt),
 });
@@ -191,6 +206,7 @@ export class EmployeesService {
         )
       : [];
     const prompts = await interactionWindow(tx, sessionWork);
+    const recoveries = await visibleRecoveries(tx, e, grants, runs);
     return Promise.all(
       runs.map(async (r) => {
         const deadlines: number[] = [];
@@ -233,7 +249,8 @@ export class EmployeesService {
                 session.startupRetryAt > now
                   ? session.startupRetryAt
                   : null;
-              let result = w.result;
+              const held = state === "queued" && !!w.heldForReplyId;
+              let result = held ? "OWNER_REPLY_PENDING" : w.result;
               let blockedSessionId: string | undefined;
               if (queuedMedia) {
                 result =
@@ -241,6 +258,7 @@ export class EmployeesService {
                   "MEDIA_SESSION_QUEUED";
                 if (retryAt) deadlines.push(+retryAt);
               } else if (readable && state === "blocked") {
+                result = replyBlockReason(w.target) ?? result;
                 if (
                   result === "SESSION_NEEDS_VERIFICATION" &&
                   session?.employeeWorkId === w.id
@@ -325,6 +343,9 @@ export class EmployeesService {
                 outputTokens: readable ? w.outputTokens : null,
                 model: readable ? w.model : null,
                 result: readable ? result : "SOURCE_CHANGED",
+                ...(readable && recoveries.has(w.id)
+                  ? { recoveryMessageId: recoveries.get(w.id) }
+                  : {}),
                 question:
                   readable && w.kind === "question"
                     ? {
@@ -342,7 +363,7 @@ export class EmployeesService {
                   ? { wakeAt: w.dueAt }
                   : {}),
                 retryAt:
-                  readable && state === "queued"
+                  readable && state === "queued" && !held
                     ? (retryAt ?? nextRetry(w, now))
                     : null,
                 target: readable && w.kind === "session" ? w.target : null,
@@ -591,28 +612,18 @@ export class EmployeesService {
               select: attachmentFields,
               orderBy: { position: "asc" },
             });
-        const workSources = [
-          ...results.values(),
-          { sourceRefs: files.filter((f) => f.libraryRevisionId).map(fileRef) },
-        ];
-        const sessions = await inboxSessions(tx, e, grants, [
-          ...runs.flatMap((r) =>
+        const { sessions, resolve, readResult } = await inboxEvidence(
+          tx,
+          e,
+          grants,
+          messages,
+          results,
+          files,
+          runs.flatMap((r) =>
             r.work.flatMap((w) =>
               w.kind === "session" && w.artifactId ? [w.artifactId] : [],
             ),
           ),
-          ...workSources.flatMap((w) =>
-            sourceRefs(w.sourceRefs).flatMap((ref) =>
-              ref.type === "session" ? [ref.id] : [],
-            ),
-          ),
-        ]);
-        const resolve = await resolveSources(
-          tx,
-          e,
-          grants,
-          workSources,
-          sessions,
         );
         const links = conversation
           ? []
@@ -657,23 +668,6 @@ export class EmployeesService {
                 messageId: run.messageId,
                 workId: work.id,
               });
-        // Document replies share the file key but have native attachments.
-        const isMediaNotice = (
-          m: InboxMessage,
-          work: Pick<EmployeeWork, "kind">,
-        ) => work.kind === "session" && m.fileNotice;
-        const mediaNotices = new Map<
-          string,
-          Pick<EmployeeWork, "sourceRefs">
-        >();
-        for (const m of messages) {
-          if (!m.resultWorkId) continue;
-          const work = results.get(m.resultWorkId);
-          if (work && isMediaNotice(m, work))
-            mediaNotices.set(m.resultWorkId, work);
-        }
-        const receipts = await mediaReceipts(tx, e, mediaNotices);
-        const resent = await resentFiles(tx, e, grants, messages, results);
         const attachmentView = (f: AttachmentMeta) => ({
           ...f,
           href: f.libraryRevisionId
@@ -719,11 +713,13 @@ export class EmployeesService {
             : [],
         );
         const projectedMessages = messages.map((m) => {
+          const result = readResult(m);
           const message = messageView(
             m,
-            m.role === "employee" && m.replyToId
+            (m.role === "employee" || m.role === "system") && m.replyToId
               ? (replies.get(m.replyToId) ?? null)
               : null,
+            !m.resultWorkId || !!result,
           );
           const attachments = files
             .filter(
@@ -748,11 +744,7 @@ export class EmployeesService {
               sources: [],
             };
           }
-          const work = results.get(m.resultWorkId);
-          if (
-            !work ||
-            (work.kind === "task_check" && !e.capabilities.includes("search"))
-          )
+          if (!result)
             return {
               ...message,
               kind: "source_unavailable",
@@ -760,19 +752,10 @@ export class EmployeesService {
               attachments: [],
               sources: [],
             };
-          const refs = sourceRefs(work.sourceRefs);
-          const sources = resolve(refs).sort(
-            (a, b) => b.at.localeCompare(a.at) || a.id.localeCompare(b.id),
-          );
-          const receipt = receipts.get(m.resultWorkId);
-          const previous = resent.get(m.id);
-          const readable =
-            previous !== null &&
-            refs.length === sources.length &&
-            (!isMediaNotice(m, work) || receipt?.messageId === m.id);
+          const { work, sources, receipt, previous } = result;
           // Keep evidence in the run details after checking every original
           // reference. The file notice itself only needs the preview.
-          if (readable && receipt?.messageId === m.id)
+          if (receipt?.messageId === m.id)
             return {
               ...message,
               workId: m.resultWorkId,
@@ -784,17 +767,15 @@ export class EmployeesService {
             ...message,
             // Multiple questions can share a run and reply target. Only the
             // authorized result relation identifies the exact step.
-            workId: readable ? m.resultWorkId : null,
-            kind: readable ? message.kind : "source_unavailable",
-            attachments: readable
-              ? (previous?.map(attachmentView) ?? attachments)
-              : [],
-            text: !readable
-              ? "Source unavailable"
-              : work.kind === "question"
+            workId: m.resultWorkId,
+            attachments: previous?.map(attachmentView) ?? attachments,
+            text:
+              work.kind === "question"
                 ? displayQuestion(work)
                 : (work.result ?? m.text),
-            sources: readable ? sources : [],
+            sources: sources.sort(
+              (a, b) => b.at.localeCompare(a.at) || a.id.localeCompare(b.id),
+            ),
           };
         });
         // Ordered IDs are authoritative for removals and window eviction.
@@ -1133,6 +1114,67 @@ export class EmployeesService {
       return employeeSettings(e);
     });
   }
+  reaction(actor: Scope, p: string, id: string, dto: EmployeeReactionDto) {
+    return this.db.$transaction(async (tx) => {
+      const { employee, grants } = await ownedEmployee(tx, actor, p, true);
+      const topic = { employeeId: employee.id };
+      const target = { id, role: "employee", topic };
+      const message = await tx.employeeMessage.findFirst({
+        where: {
+          ...target,
+          OR: [{ resultWorkId: null }, { resultWork: { run: { topic } } }],
+        },
+        select: {
+          id: true,
+          requestKey: true,
+          ownerReaction: true,
+          reactionRevision: true,
+          resultWorkId: true,
+          resultWork: {
+            select: { kind: true, target: true, sourceRefs: true },
+          },
+        },
+      });
+      if (!message) throw unavailable();
+      if (message.resultWorkId) {
+        if (!message.resultWork) throw unavailable();
+        const link = messageLink(message);
+        const { readResult } = await inboxEvidence(
+          tx,
+          employee,
+          grants,
+          [link],
+          new Map([[message.resultWorkId, message.resultWork]]),
+        );
+        if (!readResult(link)) throw unavailable();
+      }
+      // Desired state makes a lost-response retry harmless. An old change
+      // must never overwrite a newer choice, even after a removal.
+      const { reaction, expectedRevision } = dto;
+      if (message.ownerReaction === reaction)
+        return {
+          messageId: id,
+          ownerReaction: reaction,
+          reactionRevision: message.reactionRevision,
+        };
+      if (message.reactionRevision !== expectedRevision)
+        throw new ConflictException("REACTION_CHANGED");
+      const changed = await tx.employeeMessage.updateMany({
+        where: {
+          ...target,
+          resultWorkId: message.resultWorkId,
+          reactionRevision: expectedRevision,
+        },
+        data: { ownerReaction: reaction, reactionRevision: { increment: 1 } },
+      });
+      if (changed.count !== 1) throw new ConflictException("REACTION_CHANGED");
+      return {
+        messageId: id,
+        ownerReaction: reaction,
+        reactionRevision: expectedRevision + 1,
+      };
+    });
+  }
   receipt(actor: Scope, p: string, requestId: string) {
     return this.db.$transaction(
       async (tx) => {
@@ -1422,7 +1464,7 @@ export class EmployeesService {
             fingerprint([s.run.revision, scheduleHash(normalized), first])
         )
           throw new ConflictException("Schedule proposal changed");
-        await saveSchedule(tx, e, s.id, normalized, first);
+        await saveSchedule(tx, e, s.id, normalized, first, s.run);
       }
       if (
         dto.decision === "approve" &&
@@ -1491,14 +1533,7 @@ export class EmployeesService {
           ...(answer ? { result: answer } : {}),
           ...(verified
             ? {
-                sourceRefs: [
-                  ...refs.map(({ type, id, version }) => ({
-                    type,
-                    id,
-                    version,
-                  })),
-                  verified,
-                ],
+                sourceRefs: [...refs.map(sourceReceipt), verified],
               }
             : {}),
           dueAt: new Date(),
@@ -1619,6 +1654,7 @@ export class EmployeesService {
               "CALL_BUDGET_EXHAUSTED",
               "CONTEXT_BUDGET_EXHAUSTED",
               "MODEL_CONTEXT_TOO_LONG",
+              "GOAL_CHANGED",
               "MODEL_NO_PROGRESS",
               "EMPLOYEE_EXECUTOR_UNAVAILABLE",
               "TASK_BOARD_UNAVAILABLE",

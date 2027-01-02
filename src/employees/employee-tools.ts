@@ -89,6 +89,7 @@ export function assignmentDigest(
   instruction: string,
   tool?: Delegation,
   taskDigest?: string,
+  deletionVersions?: readonly string[],
 ) {
   const parts = tool
     ? [
@@ -103,7 +104,13 @@ export function assignmentDigest(
     : taskDigest
       ? [target, instruction, taskDigest]
       : [target, instruction];
-  return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+  return createHash("sha256")
+    .update(
+      JSON.stringify(
+        deletionVersions?.length ? [...parts, { deletionVersions }] : parts,
+      ),
+    )
+    .digest("hex");
 }
 
 export function mediaFile(tool: MediaTool, workId: string) {

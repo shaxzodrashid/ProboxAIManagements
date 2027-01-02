@@ -11,9 +11,10 @@ export async function publishNotification(
     dedupeKey: string;
     payload: Prisma.InputJsonObject;
   },
+  webOnly = false,
 ) {
   await tx.notificationDelivery.createMany({
-    data: [{ ...event, dueAt: new Date(Date.now() + 20_000) }],
+    data: [{ ...event, dueAt: webOnly ? null : new Date(Date.now() + 20_000) }],
     skipDuplicates: true,
   });
 }

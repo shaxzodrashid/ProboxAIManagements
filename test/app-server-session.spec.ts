@@ -1363,6 +1363,144 @@ it("keeps the project shell read-only and accepts a file call only once from the
   expect(change.mock.calls[0]![1]()).toBe(false);
 });
 
+it("offers offline checks only to the current delegated root and distinguishes a negative check from unavailable", async () => {
+  const f = fixture({ "thread/start": projectProfile });
+  const evidence = JSON.stringify({ kind: "static_web", passed: false });
+  const build = jest.fn(async () =>
+    JSON.stringify({ kind: "isolated_build", passed: true, exitCode: 0 }),
+  );
+  const check = jest.fn(async (_args: unknown, active: () => boolean) => {
+    expect(active()).toBe(true);
+    return evidence;
+  });
+  const session = new AppServerSession(
+    f.child as never,
+    {
+      ...options,
+      employeeProject: true,
+      projectCheck: check,
+      projectBuild: build,
+    },
+    async () => {},
+    async (item) => item,
+  );
+  const run = session.run();
+  await tick();
+  expect(
+    f.requests.find((r) => r.method === "thread/start")?.params,
+  ).toMatchObject({
+    permissions: "probox_project",
+    dynamicTools: [
+      {
+        type: "function",
+        name: "project_check",
+        inputSchema: {
+          additionalProperties: false,
+          required: ["entry", "files", "button", "message"],
+        },
+      },
+      {
+        type: "function",
+        name: "project_build",
+        inputSchema: {
+          additionalProperties: false,
+          required: ["recipe", "entry", "files"],
+        },
+      },
+    ],
+  });
+  const args = {
+    entry: "index.html",
+    files: ["style.css"],
+    button: "",
+    message: "",
+  };
+  const call = (id: string, overrides: Record<string, unknown> = {}) =>
+    f.send({
+      id,
+      method: "item/tool/call",
+      params: {
+        tool: "project_check",
+        arguments: args,
+        threadId: "thread",
+        turnId: "main",
+        callId: id,
+        ...overrides,
+      },
+    });
+  call("early");
+  f.notify("turn/started", { threadId: "thread", turn: { id: "main" } });
+  call("other", { threadId: "other" });
+  call("stale", { turnId: "old" });
+  call("foreign", { namespace: "plugin" });
+  call("write", { tool: "project_change" });
+  call("negative");
+  call("repeat", { callId: "negative" });
+  await tick();
+  expect(check).toHaveBeenCalledTimes(1);
+  expect(check).toHaveBeenCalledWith(args, expect.any(Function));
+  for (const id of ["early", "other", "stale", "foreign", "write", "repeat"])
+    expect(f.requests.find((r) => r.id === id)?.error).toBeDefined();
+  expect(f.requests.find((r) => r.id === "negative")?.result).toEqual({
+    success: true,
+    contentItems: [{ type: "inputText", text: evidence }],
+  });
+  check.mockRejectedValueOnce(new Error("private renderer error"));
+  call("unavailable");
+  await tick();
+  expect(f.requests.find((r) => r.id === "unavailable")?.result).toMatchObject({
+    success: false,
+    contentItems: [
+      { text: expect.stringContaining("Project check unavailable") },
+    ],
+  });
+  expect(JSON.stringify(f.requests)).not.toContain("private renderer error");
+  call("isolated", {
+    tool: "project_build",
+    arguments: { entry: "check.js", recipe: "node-test", files: [] },
+  });
+  await tick();
+  expect(build).toHaveBeenCalledTimes(1);
+  call("isolated", { tool: "project_build" });
+  call("foreign-build", { tool: "project_build", threadId: "foreign" });
+  await tick();
+  expect(build).toHaveBeenCalledTimes(1);
+  f.notify("turn/completed", {
+    threadId: "thread",
+    turn: { id: "main", status: "completed" },
+  });
+  await expect(run).resolves.toBe(0);
+  expect(check.mock.calls[0]![1]()).toBe(false);
+});
+
+it.each([
+  { employeeProject: false },
+  { employeeExecution: true },
+  { managedWorkspaceId: "media" },
+  { mode: "plan" as const },
+  { sandbox: "workspace-write" as const },
+])(
+  "refuses offline checks in an invalid project tool scope %j",
+  async (scope) => {
+    const f = fixture();
+    const session = new AppServerSession(
+      f.child as never,
+      {
+        ...options,
+        employeeProject: true,
+        projectCheck: jest.fn(),
+        projectBuild: jest.fn(),
+        ...scope,
+      },
+      async () => {},
+      async (item) => item,
+    );
+    await expect(session.run()).rejects.toThrow("Invalid project tool scope");
+    f.child.stdout.end();
+    expect(f.requests).toHaveLength(0);
+  },
+);
+
 it("binds early child starts only after a parent confirms ownership", async () => {
   const f = fixture();
   const events: RunnerEvent[] = [];

@@ -1,4 +1,5 @@
 import { Prisma } from "@prisma/client";
+import { appOnly } from "../employees/employee-channel-contract";
 import {
   agentProjection,
   agentTitles,
@@ -95,10 +96,17 @@ export async function telegramNotification(
   const [row] = await db.$queryRaw<
     (Pick<NotificationRecord, "eventType" | "path"> & {
       language: string;
+      mandate: string;
+      webOnly: boolean;
       chatId: bigint | null;
     })[]
   >`
-    SELECT n."eventType",source.language,source.path,
+    SELECT n."eventType",source.language,source.path,source.mandate,
+      (source."inboxOnly" OR (source."deliveryBindingId" IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM "TelegramAgentChannel" c WHERE c.id=source."deliveryBindingId"
+          AND c."employeeId"=source.agent AND c."disabledAt" IS NULL
+          AND c."chatId"=u."telegramChatId" AND c."verifiedAt"=u."verifiedAt"
+      ))) AS "webOnly",
       CASE WHEN u."verifiedAt" IS NOT NULL AND u."telegramChatId"=u."telegramUserId"
         AND u."telegramChatId">0 THEN u."telegramChatId" END AS "chatId"
     ${visible} WHERE n.id=${id} AND n."readAt" IS NULL AND n.status='PENDING' AND n.channel='telegram'
@@ -112,5 +120,9 @@ export async function telegramNotification(
             (n."eventType"='agent.session' AND d.kind='interaction' AND d."targetId"=n.payload->>'interactionId')
           )
       )`;
-  return row;
+  if (!row) return;
+  // The dispatcher needs a routing decision only. Keep the mandate out of
+  // the public feed and the Telegram transport, including last-mile checks.
+  const { mandate, webOnly, ...alert } = row;
+  return { ...alert, webOnly: webOnly || appOnly(mandate) };
 }

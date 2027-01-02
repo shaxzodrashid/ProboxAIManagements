@@ -169,7 +169,7 @@ export async function captureInteraction(
     await notifyAgentOwner(
       tx,
       step.run.topic.employee,
-      step.runId,
+      step.run,
       "agent.session",
       {
         interactionId: v.id,

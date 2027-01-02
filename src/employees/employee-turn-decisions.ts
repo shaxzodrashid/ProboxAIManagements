@@ -272,6 +272,7 @@ export function conflictingFollowup(f: Followup, value: TurnResponse) {
   return (
     f.match !== "multiple" &&
     ("steps" in value ||
+      "silent" in value ||
       "reaction" in value ||
       ("answer" in value &&
         !!(

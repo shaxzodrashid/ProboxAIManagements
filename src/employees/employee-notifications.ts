@@ -1,4 +1,5 @@
-import { Prisma, type ProjectEmployee } from "@prisma/client";
+import { Prisma, type EmployeeRun, type ProjectEmployee } from "@prisma/client";
+import { appOnly } from "./employee-channel-contract";
 import { publishNotification } from "../notifications/publish-notification";
 
 export const agentTitles = {
@@ -56,41 +57,47 @@ export const agentTitles = {
 
 export function notifyAgentOwner(
   tx: Prisma.TransactionClient,
-  agent: Pick<ProjectEmployee, "ownerId" | "workspaceId">,
-  runId: string,
+  agent: Pick<ProjectEmployee, "ownerId" | "workspaceId" | "mandate">,
+  run: Pick<EmployeeRun, "id" | "inboxOnly">,
   eventType: Exclude<keyof typeof agentTitles, "agent.schedule_delayed">,
   source?: { workId: string; fence?: number } | { interactionId: string },
   messageId?: string,
 ) {
-  return publishNotification(tx, {
-    workspaceId: agent.workspaceId,
-    userId: agent.ownerId,
-    eventType,
-    dedupeKey: source
-      ? "interactionId" in source
-        ? runId + ":" + source.interactionId
-        : [runId, source.workId, source.fence].join(":")
-      : runId,
-    payload: { runId, ...source, ...(messageId ? { messageId } : {}) },
-  });
+  const runId = run.id;
+  return publishNotification(
+    tx,
+    {
+      workspaceId: agent.workspaceId,
+      userId: agent.ownerId,
+      eventType,
+      dedupeKey: source
+        ? "interactionId" in source
+          ? runId + ":" + source.interactionId
+          : [runId, source.workId, source.fence].join(":")
+        : runId,
+      payload: { runId, ...source, ...(messageId ? { messageId } : {}) },
+    },
+    run.inboxOnly || appOnly(agent.mandate),
+  );
 }
 
 export async function notifyScheduleDelay(
   tx: Prisma.TransactionClient,
-  agent: Pick<
-    ProjectEmployee,
-    "ownerId" | "workspaceId" | "name" | "id" | "projectId"
-  >,
-  schedule: { id: string; nextAt: Date; language: string },
+  agent: Pick<ProjectEmployee, "ownerId" | "workspaceId" | "mandate">,
+  schedule: { id: string; nextAt: Date; inboxOnly: boolean },
 ) {
   const occurrence = schedule.nextAt.toISOString();
-  return publishNotification(tx, {
-    workspaceId: agent.workspaceId,
-    userId: agent.ownerId,
-    eventType: "agent.schedule_delayed",
-    dedupeKey: schedule.id + ":" + occurrence,
-    payload: { scheduleId: schedule.id, occurrence },
-  });
+  return publishNotification(
+    tx,
+    {
+      workspaceId: agent.workspaceId,
+      userId: agent.ownerId,
+      eventType: "agent.schedule_delayed",
+      dedupeKey: schedule.id + ":" + occurrence,
+      payload: { scheduleId: schedule.id, occurrence },
+    },
+    schedule.inboxOnly || appOnly(agent.mandate),
+  );
 }
 
 // Resolve labels and destinations at read/send time. An alert never contains
@@ -99,6 +106,7 @@ export async function notifyScheduleDelay(
 // decisions. No linked Session request is visible without sessions.manage.
 export const agentProjection = Prisma.sql`
   SELECT e.name AS subject, p.name AS context, m.language,
+         e.id AS agent, e.mandate, r."inboxOnly", r."deliveryBindingId",
          '/projects/' || p.id || '/employee?message=' || coalesce(note.id,r."messageId") AS path
   FROM "EmployeeRun" r
   JOIN "EmployeeMessage" m ON m.id=r."messageId" AND m."topicId"=r."topicId"
@@ -146,6 +154,7 @@ export const agentProjection = Prisma.sql`
     END
   UNION ALL
   SELECT e.name AS subject, p.name AS context, s.language,
+         e.id AS agent, e.mandate, s."inboxOnly", s."deliveryBindingId",
          '/projects/' || p.id || '/employee' || coalesce('?message=' || m.id,'') AS path
   FROM "EmployeeSchedule" s
   JOIN "ProjectEmployee" e ON e.id=s."employeeId"

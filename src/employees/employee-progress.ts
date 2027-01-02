@@ -7,6 +7,7 @@ import { selectedChannel } from "./employee-channel-contract";
 import { mergeEvidence, readableWork } from "./employee-context-summary";
 import { fingerprint } from "./employee-contract";
 import { excerpt } from "./employee-conversation";
+import { postedFiles } from "./employee-deliveries";
 import {
   classifyWithFallback,
   decisionMetrics,
@@ -21,7 +22,12 @@ import {
   recallMemories,
   savePersonalNotes,
 } from "./employee-memory";
-import type { EmployeeModel } from "./employee-model";
+import { EmployeeModelError, type EmployeeModel } from "./employee-model";
+import {
+  modelCooldown,
+  recordRateLimit,
+  reviewRetryAt,
+} from "./employee-model-cooldown";
 import { EmployeeModelCatalog } from "./employee-model-catalog";
 import { workPreferences } from "./employee-priorities";
 import { notice } from "./employee-runs";
@@ -114,6 +120,8 @@ async function snapshot(tx: Tx, claim: Claim) {
   )
     return;
   const refs: SourceRef[] = [];
+  const posted = await postedFiles(tx, e, grants, run);
+  mergeEvidence(refs, posted.refs);
   const memories = await recallMemories(tx, e, run.message.text, [], grants);
   mergeEvidence(
     refs,
@@ -131,8 +139,9 @@ async function snapshot(tx: Tx, claim: Claim) {
       return { at: w.createdAt, text: w.result };
     });
   // Ignore lease renewals, Session polling times and other technical noise.
-  const digest = fingerprint(
-    states
+  const digest = fingerprint([
+    ...posted.versions,
+    ...states
       .map(({ w, status }) => [
         w.key,
         status.stage,
@@ -142,7 +151,7 @@ async function snapshot(tx: Tx, claim: Claim) {
         w.state === "done" ? (w.digest ?? w.result) : null,
       ])
       .sort(([a], [b]) => String(a).localeCompare(String(b))),
-  );
+  ]);
   if (reports.some((w) => w.digest === digest)) return;
   const checkpoints = [];
   let room = 24000;
@@ -191,6 +200,7 @@ async function snapshot(tx: Tx, claim: Claim) {
     workPreferences: workPreferences(e.priorities),
     memories,
     previous,
+    filesInChat: posted.filesInChat,
     checkpoints,
     partial: checkpoints.length < assigned.length,
   };
@@ -230,6 +240,7 @@ type Snapshot = NonNullable<Awaited<ReturnType<typeof snapshot>>>;
 
 async function reserveReview(tx: Tx, state: Snapshot) {
   const { run, e, catalog, planner, states, readable } = state;
+  if (await modelCooldown(tx, e.id, planner.key)) return;
   const policy = decisionPolicy(e, planner.providerId);
   const anchor = run.work.find(
     (w) => w.kind === "plan" && w.state === "queued",
@@ -360,7 +371,12 @@ export async function checkLongRunningWork(
             outcome,
           },
         });
-        if (!state || sleep) return false;
+        if (
+          !state ||
+          sleep ||
+          (await modelCooldown(tx, state.e.id, state.planner.key))
+        )
+          return false;
         await tx.$executeRaw`UPDATE "EmployeeRun" SET calls=calls+1 WHERE id=${claim.id}`;
         return true;
       },
@@ -369,11 +385,27 @@ export async function checkLongRunningWork(
     if (!proceed) return false;
   }
   signal.throwIfAborted();
-  const output = await models.reviewProgress(
-    before.planner,
-    before.context,
-    signal,
-  );
+  let output;
+  try {
+    output = await models.reviewProgress(
+      before.planner,
+      before.context,
+      signal,
+    );
+  } catch (error) {
+    if (
+      !(error instanceof EmployeeModelError) ||
+      error.code !== "MODEL_RATE_LIMITED"
+    )
+      throw error;
+    await recordRateLimit(
+      db,
+      before.e.id,
+      before.planner.key,
+      reviewRetryAt(error.retryAfterMs),
+    );
+    return false;
+  }
   signal.throwIfAborted();
   return db.$transaction(
     async (tx) => {

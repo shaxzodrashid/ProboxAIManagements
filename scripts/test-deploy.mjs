@@ -526,6 +526,21 @@ for (const name of [
     },
     operatorWindow,
   );
+for (const name of ["window-denied", "migration-pending", "health-fail"])
+  scenario(
+    name,
+    "restart",
+    1,
+    ({ root, calls, result }) => {
+      assert(result.stderr.includes("Service left stopped"));
+      assert.equal(readFileSync(join(root, "active"), "utf8").trim(), "0");
+      assert.equal(
+        calls.match(/systemctl:start/g)?.length ?? 0,
+        name === "health-fail" ? 1 : 0,
+      );
+    },
+    { ...operatorWindow, PROBOX_DEPLOY_HOLD_ON_SCHEMA_FAILURE: "1" },
+  );
 scenario("initial", "deploy", 0, ({ current }) =>
   assert.equal(
     JSON.parse(readFileSync(join(current, "package.json"))).version,

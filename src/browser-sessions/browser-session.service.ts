@@ -19,6 +19,7 @@ import {
 } from "node:crypto";
 import { AuthService } from "../auth/auth.service";
 import { AuthLocale, LoginDto } from "../auth/auth.dto";
+import { ownedEmployee } from "../employees/employee-access";
 import { sessionAttachmentRoute } from "./browser-session-uploads";
 import { PrismaService } from "../prisma/prisma.service";
 import {
@@ -37,6 +38,7 @@ import {
 export const BROWSER_SESSION_CONFIG = Symbol("BROWSER_SESSION_CONFIG");
 interface Bundle {
   inactivityMs?: number;
+  draftSeed?: string;
   csrfToken: string;
   accessToken?: string;
   refreshToken?: string;
@@ -509,6 +511,43 @@ export class BrowserSessionService {
   async activity(req: Request, res: Response) {
     await this.authorize(req, true, res);
     return this.bootstrap(req, res);
+  }
+
+  // A per-login seed stays inside the encrypted server bundle. Only the
+  // authorized project's derived key ever reaches the browser. Renewal and
+  // server key rotation preserve it, a new login or employee cannot reuse it.
+  async employeeDraftKey(req: Request, projectId: string) {
+    this.assertOrigin(req, true);
+    const raw = this.cookie(req);
+    return this.transaction(async (tx) => {
+      const row = await this.locked(tx, raw);
+      this.csrf(req, row);
+      const bundle = this.unpack(row);
+      const { user } = await this.current(tx, row, bundle);
+      const { employee } = await ownedEmployee(tx, user, projectId);
+      if (!bundle.draftSeed) {
+        bundle.draftSeed = browserSecret();
+        await tx.browserSession.update({
+          where: { id: row.id },
+          data: { bundle: encryptBrowserBundle(this.config, row.id, bundle) },
+        });
+      }
+      const key = createHmac(
+        "sha256",
+        Buffer.from(bundle.draftSeed, "base64url"),
+      )
+        .update(
+          JSON.stringify([
+            "employee-draft-v1",
+            user.workspaceId,
+            user.id,
+            projectId,
+            employee.id,
+          ]),
+        )
+        .digest("base64url");
+      return { employeeId: employee.id, key };
+    });
   }
 
   async reauthenticate(req: Request, res: Response, password: string) {

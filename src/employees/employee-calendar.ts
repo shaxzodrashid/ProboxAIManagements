@@ -3,6 +3,7 @@ import { isISO8601 } from "class-validator";
 import type { EmployeeSchedule, ProjectEmployee } from "@prisma/client";
 import { historyText } from "../sessions/session-history";
 import type { Tx } from "./employee-access";
+import { deliveryScope, type DeliveryScope } from "./employee-channels";
 import { createHash } from "node:crypto";
 import {
   taskFilter,
@@ -247,6 +248,7 @@ export async function saveSchedule(
   id: string,
   r: ScheduleRule,
   expectedFirst?: string,
+  parent?: DeliveryScope,
 ) {
   const inputHash = scheduleHash(r);
   const previous = await tx.employeeSchedule.findUnique({ where: { id } });
@@ -266,6 +268,7 @@ export async function saveSchedule(
   await tx.employeeSchedule.create({
     data: {
       ...r,
+      ...(await deliveryScope(tx, e, r.brief, parent ? [parent] : [])),
       brief: r.watch ? watchTitle(r.watch, r.language ?? "en") : r.brief,
       employeeId: e.id,
       id,

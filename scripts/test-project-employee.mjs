@@ -18,13 +18,21 @@ const comparison =
   process.argv[2] === "--compare" && process.argv.length === 4
     ? process.argv[3]
     : undefined;
+const upgrade = process.argv[2] === "--upgrade" && process.argv.length === 3;
+const soak = process.argv[2] === "--soak" && process.argv.length === 3;
+const offlineReliability =
+  process.argv[2] === "--reliability" && process.argv.length === 3;
 const conversation = process.argv[2] === "--live-conversation";
 const followups = process.argv[2] === "--live-followups";
 const primary = process.argv[2] === "--live-primary";
+const reliability = process.argv[2] === "--live-reliability";
 const modelLed =
-  primary || ["--live-model-led", "--live-pro"].includes(process.argv[2]);
+  primary ||
+  reliability ||
+  ["--live-model-led", "--live-pro"].includes(process.argv[2]);
 const live =
-  process.argv[2] === "--live" || conversation || followups || modelLed
+  process.argv.length === 4 &&
+  (process.argv[2] === "--live" || conversation || followups || modelLed)
     ? process.argv[3]
     : undefined;
 const providers = {
@@ -35,6 +43,9 @@ const providers = {
 if (
   process.argv.length > 2 &&
   !comparison &&
+  !upgrade &&
+  !soak &&
+  !offlineReliability &&
   (!live ||
     (modelLed && !live.startsWith("openai:gpt-")) ||
     !/^(openai|anthropic|deepmind):[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(
@@ -42,13 +53,13 @@ if (
     ))
 )
   throw new Error(
-    "Usage: pnpm test:employee [--live|--live-conversation|--live-followups provider:model | --live-primary openai:gpt-... | --live-model-led openai:gpt-... | --compare path-to-v0.4.19]",
+    "Usage: pnpm test:employee [--upgrade | --reliability | --soak | --live|--live-conversation|--live-followups provider:model | --live-primary|--live-reliability|--live-model-led openai:gpt-... | --compare path-to-v0.4.19]",
   );
 const credential = live && providers[live.split(":")[0]];
 let apiKey = credential && process.env[credential]?.trim();
-// Only the explicit live model-led test may read a local key. Never import other
-// .env settings into the disposable database or route synthetic tests live.
-if (modelLed && !apiKey) {
+// Only an explicit, named live OpenAI test may use the local OpenAI key.
+// Never import other .env settings into the disposable fixture.
+if (credential === "OPENAI_API_KEY" && !apiKey) {
   try {
     apiKey = parseEnv(
       readFileSync(new URL("../.env", import.meta.url), "utf8"),
@@ -99,7 +110,7 @@ for (const key of Object.keys(env))
     /^PROBOXAI_EMPLOYEE_(IMAGE_WORKER|MODEL_|PLANNER_|WORKER_MODEL|PROVIDER|WORKSPACE_)/.test(
       key,
     ) ||
-    /^PROBOXAI_(SEARCH_|E5_|EMPLOYEE_(BROWSER_|PDF_|LANE|OPENAI_DECISIONS|DECISIONS_|PRO_))/.test(
+    /^PROBOXAI_(SEARCH_|E5_|EMPLOYEE_(BROWSER_|PROJECT_CHECK_|BUILD_NODE|PDF_|LANE|OPENAI_DECISIONS|DECISIONS_|PRO_))/.test(
       key,
     ) ||
     Object.values(providers).includes(key) ||
@@ -111,13 +122,19 @@ for (const key of Object.keys(env))
 // An absent variable can be repopulated from .env by Prisma or a child
 // process. Explicit empty values keep every non-live fixture isolated.
 for (const key of Object.values(providers)) env[key] = "";
+delete env.EMPLOYEE_TEST_SOAK;
+if (soak) env.EMPLOYEE_TEST_SOAK = "1";
 function run(bin, args, stdio = "inherit") {
   const r = spawnSync(bin, args, {
     env,
     stdio,
     windowsHide: true,
     timeout:
-      env.EMPLOYEE_SEARCH_SCALE === "1" ? 1000000 : primary ? 660000 : 300000,
+      env.EMPLOYEE_SEARCH_SCALE === "1"
+        ? 1000000
+        : primary || reliability || soak
+          ? 660000
+          : 300000,
   });
   if (r.error || r.status !== 0)
     throw new Error(bin + " failed (" + (r.error?.code ?? r.status) + ")");
@@ -129,6 +146,21 @@ try {
     JSON.stringify({
       schemaVersion: 1,
       models: [
+        ...(reliability
+          ? [
+              {
+                providerId: "openai",
+                id: live.slice("openai:".length),
+                displayName: live.slice("openai:".length),
+                defaultReasoningEffort: "low",
+                supportedReasoningEfforts: ["low"],
+                priority: 2,
+                isActive: true,
+                isAvailable: true,
+                sunsetAt: null,
+              },
+            ]
+          : []),
         {
           providerId: "openai",
           id: "fixture-specialist",
@@ -169,7 +201,7 @@ try {
       "UTF8",
       "--locale=C",
     ],
-    "ignore",
+    ["ignore", "ignore", "inherit"],
   );
   run("pg_ctl", [
     "-D",
@@ -177,7 +209,7 @@ try {
     "-l",
     join(dir, "postgres.log"),
     "-o",
-    "-h 127.0.0.1 -p " + port,
+    "-h 127.0.0.1 -k '' -p " + port,
     "-w",
     "start",
   ]);
@@ -191,7 +223,11 @@ try {
     "employee_fixture",
     "employee_test",
   ]);
-  if (comparison) {
+  if (upgrade) {
+    const { rehearseEmployeeUpgrade } =
+      await import("./test-employee-upgrade.mjs");
+    await rehearseEmployeeUpgrade(env, dir, run);
+  } else if (comparison) {
     compareReleases(realpathSync(comparison), env, dir);
   } else {
     run(
@@ -199,6 +235,31 @@ try {
       [require.resolve("prisma/build/index.js"), "migrate", "deploy"],
       ["ignore", "ignore", "inherit"],
     );
+    if (offlineReliability) {
+      run(process.execPath, [
+        require.resolve("jest/bin/jest"),
+        "--runInBand",
+        "--runTestsByPath",
+        ...[
+          "build-runner",
+          "channel-commit",
+          "channel-contract",
+          "check-runner",
+          "conversation-queue",
+          "deliveries",
+          "inbox-cache",
+          "issue-status",
+          "live-target",
+          "model",
+          "project-check",
+          "project-receipts",
+          "session-options",
+          "turn-input",
+          "turn-policy",
+          "turn-reaction",
+        ].map((suite) => "test/employee-" + suite + ".spec.ts"),
+      ]);
+    }
     env.EMPLOYEE_TEST_DATABASE_URL = env.DATABASE_URL;
     if (live) {
       env[modelLed ? "EMPLOYEE_LIVE_MODEL_LED" : "EMPLOYEE_LIVE_MODEL"] = live;
@@ -214,7 +275,9 @@ try {
             modelLed
               ? primary
                 ? "live primary delegation"
-                : "live model-led acknowledgements"
+                : reliability
+                  ? "live reliability behavior"
+                  : "live model-led acknowledgements"
               : followups
                 ? "live synthetic employee follow-ups"
                 : conversation
@@ -222,11 +285,65 @@ try {
                   : "live scheduled delivery",
           ]
         : []),
-      ...(!live && env.EMPLOYEE_SEARCH_TEST_ONLY === "1"
+      ...(soak ? ["--testNamePattern", "sustained overload"] : []),
+      ...(!live &&
+      !soak &&
+      !offlineReliability &&
+      env.EMPLOYEE_BROWSER_ONLY === "1" &&
+      env.EMPLOYEE_BROWSER_CHECKOUT
+        ? ["--testNamePattern", "serves the settings and inbox journey"]
+        : []),
+      ...(!live &&
+      !soak &&
+      !offlineReliability &&
+      env.EMPLOYEE_SEARCH_TEST_ONLY === "1"
         ? ["--testNamePattern", "groups dense chunks|uses real offline E5"]
         : []),
-      ...(!live && env.EMPLOYEE_BENCHMARK
-        ? ["--testNamePattern", "measures standalone worker"]
+      ...(!live && !soak && !offlineReliability && env.EMPLOYEE_BENCHMARK
+        ? [
+            "--testNamePattern",
+            "measures standalone worker|conversation stage latency",
+          ]
+        : []),
+      ...(!live &&
+      !soak &&
+      (offlineReliability || env.EMPLOYEE_RELIABILITY === "1")
+        ? [
+            "--testNamePattern",
+            [
+              "conversation stage latency",
+              "earlier message pages",
+              "feedback changes",
+              "worker restart",
+              "sustained overload",
+              "Telegram",
+              "multiple deliverables",
+              "resends the original private",
+              "paraphrased",
+              "no-response FYI",
+              "primary model turns.*(acknowledgement|outcome|undelivered)",
+              "permission change",
+              "diagnos",
+              "concurrent project",
+              "exact deletion decision",
+              "replays offline demo",
+              "every recognized failure",
+              "recovery update",
+              "malformed explanation",
+              "missing-resource explanation",
+              "one-use sockets",
+              "safely revise it in place",
+              "without captions",
+              "automatic task review for an accepted quoted owner",
+              "provider call if a memory was revoked",
+              "steers the exact live turn",
+              "replays 36 frozen primary turns",
+              "owner conversation stress journey",
+              ...(env.EMPLOYEE_BROWSER_CHECKOUT
+                ? ["serves the settings and inbox journey"]
+                : []),
+            ].join("|"),
+          ]
         : []),
     ]);
   }

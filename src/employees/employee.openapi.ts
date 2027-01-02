@@ -60,15 +60,35 @@ const messageFields = {
     }),
   ),
 };
+const ownerReaction: SchemaObject = {
+  type: "string",
+  minLength: 1,
+  maxLength: 32,
+  description:
+    "The owner's private emoji on this agent message. Feedback cannot answer a question, grant approval or start work.",
+};
+const reactionRevision: SchemaObject = {
+  type: "integer",
+  minimum: 0,
+  description:
+    "Present on readable agent messages that accept owner reactions. Starts at zero and advances on each change or removal.",
+};
+export const reactionResponse = object({
+  messageId: id,
+  ownerReaction: nullable(ownerReaction),
+  reactionRevision,
+});
 const message = object(
   {
     ...messageFields,
-    editRevision: {
-      type: "integer",
-      minimum: 1,
+    telegramStatus: {
+      type: "string",
+      enum: ["queued", "sent", "partial", "failed", "unknown"],
       description:
-        "Revision of a corrected reply or operational update. Absent on the original message.",
+        "Delivery to the linked Telegram account, separately from availability in the private inbox. Sent means accepted by Telegram, not read.",
     },
+    ownerReaction,
+    reactionRevision,
     reaction: {
       type: "string",
       maxLength: 32,
@@ -216,6 +236,11 @@ const work = object(
   {
     ...workFields,
     wakeAt: date,
+    recoveryMessageId: {
+      ...id,
+      description:
+        "Verified replacement attachment for a superseded blocked reply in this conversation.",
+    },
     imageReviewId: {
       ...id,
       description:

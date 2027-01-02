@@ -70,13 +70,21 @@ async function originals(
       sequence: true,
       createdAt: true,
       requestKey: true,
-      attachments: { select: attachmentFields, orderBy: { position: "asc" } },
+      attachments: {
+        where: {
+          size: { gt: 0 },
+          OR: [{ bytes: { not: null } }, { libraryRevisionId: { not: null } }],
+        },
+        select: attachmentFields,
+        orderBy: { position: "asc" },
+      },
       resultWork: {
         select: {
           id: true,
           key: true,
           kind: true,
           artifactId: true,
+          digest: true,
           title: true,
           sourceRefs: true,
           run: {
@@ -154,6 +162,7 @@ async function originals(
         } else if (
           w.kind !== "document" ||
           w.artifactId !== file.id ||
+          w.digest !== file.sha256 ||
           m.requestKey !== source.id + ":file:" + w.id
         )
           continue;
@@ -184,6 +193,54 @@ async function originals(
     }
   }
   return found;
+}
+
+// A file can be posted before the final review, even after a status question
+// has arrived. Check the exact brief's live replies, without applying the
+// historical cut-off used for search. A receipt proves only an in-app post.
+export async function postedFiles(
+  tx: Tx,
+  e: ProjectEmployee,
+  grants: Set<string>,
+  run: { id: string; messageId: string; topicId: string },
+) {
+  const notices = e.capabilities.includes("search")
+    ? await tx.employeeMessage.findMany({
+        where: {
+          topic: { employeeId: e.id },
+          topicId: run.topicId,
+          replyToId: run.messageId,
+          role: "employee",
+          resultWork: { state: "done" },
+          OR: [
+            { requestKey: { startsWith: run.id + ":file:" } },
+            {
+              requestKey: { startsWith: run.id + ":result:" },
+              attachments: { some: {} },
+            },
+          ],
+        },
+        orderBy: { sequence: "desc" },
+        take: 12,
+        select: { id: true },
+      })
+    : [];
+  const files = await originals(
+    tx,
+    e,
+    grants,
+    notices.map((m) => m.id),
+  );
+  const recent = files.slice(0, 12);
+  return {
+    filesInChat: recent.map(({ file, at }) => ({
+      messageId: file.messageId,
+      name: historyText(file.name),
+      postedAt: at,
+    })),
+    refs: recent.flatMap((d) => d.refs),
+    versions: recent.map((d) => d.version),
+  };
 }
 
 const offsetOf = (n: unknown) => {

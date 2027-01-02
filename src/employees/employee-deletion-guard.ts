@@ -1,4 +1,6 @@
 import { ForbiddenException } from "@nestjs/common";
+import { createHash } from "node:crypto";
+import type { BigIntStats } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join, matchesGlob, posix } from "node:path";
 
@@ -24,6 +26,17 @@ const reserved = [
   ".secret*",
   "secrets",
   "secrets.*",
+  "token",
+  "token.*",
+  "tokens",
+  "tokens.*",
+  "password",
+  "password.*",
+  "passwords",
+  "passwords.*",
+  "api-key.*",
+  "api_key.*",
+  "apikey.*",
   "*.pem",
   "*.key",
   "*.p12",
@@ -80,10 +93,20 @@ export function projectPermissionConfig(linuxCli?: string) {
             // Linux expands deny globs to regular files. Matching a directory
             // name alone leaves its children (for example .ssh/config) visible.
             ...Object.fromEntries(
-              reserved.flatMap((name) => [
-                ["**/" + name, "deny"],
-                ["**/" + name + "/**", "deny"],
-              ]),
+              // The native Linux glob matcher is case-sensitive. Use ASCII
+              // character classes as well as the plain names used on macOS.
+              reserved
+                .flatMap((name) => [
+                  name,
+                  name.replace(
+                    /[a-z]/g,
+                    (c) => "[" + c + c.toUpperCase() + "]",
+                  ),
+                ])
+                .flatMap((name) => [
+                  ["**/" + name, "deny"],
+                  ["**/" + name + "/**", "deny"],
+                ]),
             ),
           },
         },
@@ -122,44 +145,92 @@ export function validDeletionPath(path: unknown): path is string {
   );
 }
 
-/** A launch-time check of declared paths. The runner must still enforce writes at the point of use. */
+const changed = () => new ForbiddenException("Project file review changed");
+export const mutationRevision = (s: BigIntStats) =>
+  [s.dev, s.ino, s.ctimeNs, s.mtimeNs, s.size, s.mode, s.nlink].join(":");
+
+// Directory ctime/mtime can change when a different approved sibling is moved.
+// Bind identity and permissions for every ancestor, and the full revision for
+// the target. The publisher reopens this same chain using directory handles.
+export async function mutationParents(root: string, path: string) {
+  if (!isAbsolute(root) || (await realpath(root)) !== root) throw changed();
+  const parents: string[] = [];
+  let cursor = root;
+  for (const part of ["", ...path.split("/").slice(0, -1)]) {
+    if (part) cursor = join(cursor, part);
+    const stat = await lstat(cursor, { bigint: true });
+    if (!stat.isDirectory()) throw changed();
+    parents.push([stat.dev, stat.ino, stat.mode].join(":"));
+  }
+  if ((await realpath(cursor)) !== cursor) throw changed();
+  return parents;
+}
+
+export async function mutationFile(root: string, path: string) {
+  if (!validDeletionPath(path)) throw changed();
+  const parents = await mutationParents(root, path);
+  const file = join(root, path);
+  const stat = await lstat(file, { bigint: true });
+  if (!stat.isFile() || stat.nlink !== 1n || (await realpath(file)) !== file)
+    throw changed();
+  const key = mutationRevision(stat);
+  const version = createHash("sha256")
+    .update(JSON.stringify([root, path, parents, key]))
+    .digest("hex");
+  return {
+    parents,
+    key,
+    version,
+    size: Number(stat.size),
+    changedAt: Math.floor(
+      Math.max(
+        Number(stat.ctimeNs / 1000000n),
+        Number(stat.mtimeNs / 1000000n),
+      ),
+    ),
+  };
+}
+
+// Only opaque versions leave this boundary. A missing target, broken link,
+// inaccessible directory or changed file must not reveal host details.
+export async function captureDeletionVersions(
+  root: string | undefined,
+  paths: readonly string[],
+  reviewedAt?: Date,
+) {
+  if (
+    !root ||
+    !paths.length ||
+    paths.length > 20 ||
+    new Set(paths).size !== paths.length
+  )
+    throw changed();
+  try {
+    const versions: string[] = [];
+    for (const path of paths) {
+      const file = await mutationFile(root, path);
+      if (reviewedAt && file.changedAt > reviewedAt.getTime()) throw changed();
+      versions.push(file.version);
+    }
+    return versions;
+  } catch {
+    throw changed();
+  }
+}
+
 export async function verifyDeletionTargets(
   root: string,
   paths: readonly string[],
   reviewedAt: Date | null,
+  expected: readonly string[],
 ) {
-  const changed = () => new ForbiddenException("Project file review changed");
   if (
     !reviewedAt ||
     !Number.isFinite(reviewedAt.getTime()) ||
-    !isAbsolute(root) ||
-    !paths.length ||
-    paths.length > 20 ||
-    !paths.every(validDeletionPath)
+    expected?.length !== paths.length
   )
     throw changed();
-  try {
-    if ((await realpath(root)) !== root) throw changed();
-    for (const relative of paths) {
-      const parts = relative.split("/");
-      let cursor = root;
-      for (const part of parts.slice(0, -1)) {
-        cursor = join(cursor, part);
-        if (!(await lstat(cursor)).isDirectory()) throw changed();
-      }
-      const file = join(cursor, parts[parts.length - 1]!);
-      const stat = await lstat(file);
-      if (
-        !stat.isFile() ||
-        stat.nlink !== 1 ||
-        Math.floor(Math.max(stat.ctimeMs, stat.mtimeMs)) >
-          reviewedAt.getTime() ||
-        (await realpath(file)) !== file
-      )
-        throw changed();
-    }
-  } catch {
-    // Do not return host paths, filesystem details, or which targets exist.
+  const versions = await captureDeletionVersions(root, paths, reviewedAt);
+  if (versions.some((version, index) => version !== expected[index]))
     throw changed();
-  }
 }

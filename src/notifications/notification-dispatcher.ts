@@ -88,6 +88,15 @@ export class NotificationDispatcher
       status: "PENDING" as const,
     };
     const row = await telegramNotification(this.db, id);
+    const keepInApp = () =>
+      this.db.notificationDelivery.updateMany({
+        where,
+        data: { channel: null, dueAt: null },
+      });
+    if (row?.webOnly) {
+      await keepInApp();
+      return true;
+    }
     if (!row?.chatId) {
       await this.db.notificationDelivery.updateMany({
         where,
@@ -116,14 +125,22 @@ export class NotificationDispatcher
           ? "Открыть в ProboxAI"
           : "Open in ProboxAI";
     let sent: boolean;
+    let restricted = false;
     try {
       sent = await this.telegram.sendNotification(
         row.chatId,
         "ProboxAI · " + notificationTitle(row, row.language),
         link ? { inline_keyboard: [[{ text: label, url: link }]] } : undefined,
-        async () =>
-          (await telegramNotification(this.db, id))?.chatId === row.chatId,
+        async () => {
+          const current = await telegramNotification(this.db, id);
+          restricted = current?.webOnly === true;
+          return !restricted && current?.chatId === row.chatId;
+        },
       );
+      if (!sent && restricted) {
+        await keepInApp();
+        return true;
+      }
     } catch (error) {
       const failure = error as {
         error_code?: number;

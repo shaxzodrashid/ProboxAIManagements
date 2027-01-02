@@ -41,7 +41,7 @@ export async function inboxHead(
       })
     : null;
   const epoch = fingerprint([
-    "employee-v4",
+    "employee-v5",
     expiry?.expiresAt,
     view,
     actor.workspaceId,
@@ -67,6 +67,7 @@ export async function inboxHead(
     catalog,
     pluginConnections,
     cursor: epoch + "." + revision,
+    nextExpiry: expiry?.expiresAt?.getTime() ?? Infinity,
     changes(after?: string, refreshRuns?: string) {
       if (
         typeof after !== "string" ||

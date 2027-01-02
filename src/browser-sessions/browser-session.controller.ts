@@ -174,7 +174,7 @@ const routes = {
     `${board}/statuses/order`,
     deadline,
     protectedType,
-    `${employee}(?:/memories/${id})?`,
+    `${employee}(?:/memories/${id}|/messages/${id}/reaction)?`,
     `${plugins}(?:/video/policy|/${id}/(?:approvals|version))?`,
   ],
   DELETE: [

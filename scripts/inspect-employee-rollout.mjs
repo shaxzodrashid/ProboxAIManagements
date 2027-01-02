@@ -15,6 +15,12 @@ const migrations = [
   "20261230000000_employee_personal_memory",
   "20261230010000_media_session_dispatch",
   "20261231000000_employee_issue_reports",
+  "20270101000000_employee_owner_reactions",
+  "20270101000100_employee_conversation_reliability",
+  "20270101000200_employee_project_path_sources",
+  "20270102000000_employee_delivery_binding",
+  "20270102010000_employee_deletion_versions",
+  "20270102020000_employee_issue_links",
 ];
 const mode = process.argv[2] ?? "inspect";
 try {

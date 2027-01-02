@@ -116,7 +116,12 @@ export async function verifyNotifications(
     const rolledBack = randomUUID();
     await expect(
       db.$transaction(async (tx) => {
-        await notifyAgentOwner(tx, agent, rolledBack, "agent.completed");
+        await notifyAgentOwner(
+          tx,
+          agent,
+          { id: rolledBack, inboxOnly: false },
+          "agent.completed",
+        );
         throw new Error("rollback");
       }),
     ).rejects.toThrow("rollback");
@@ -127,7 +132,7 @@ export async function verifyNotifications(
     const run = await create("done");
     expect(await changed).toEqual({ type: "changed" });
     await db.$transaction((tx) =>
-      notifyAgentOwner(tx, agent, run.id, "agent.report"),
+      notifyAgentOwner(tx, agent, run, "agent.report"),
     );
     await create("done", "chat");
     const response = await fetch(base + "?locale=ru", { headers });
@@ -199,6 +204,65 @@ export async function verifyNotifications(
         verifiedAt: new Date(),
       },
     });
+    // The mandate can be narrowed after an ordinary notification has
+    // become due. Keep the web inbox usable and never call Telegram.
+    await create("done");
+    const privateAlert = await newest();
+    await due(privateAlert.id);
+    try {
+      await db.projectEmployee.update({
+        where: { id: agent.id },
+        data: { mandate: "Faqat shu yerga yuboring." },
+      });
+      expect(await dispatcher().deliverOne()).toBe(true);
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect((await newest()).id).toBe(privateAlert.id);
+      expect(await item(privateAlert.id)).toMatchObject({
+        channel: null,
+        dueAt: null,
+        status: "PENDING",
+      });
+      await post("displayed", [privateAlert.id]);
+      expect(await item(privateAlert.id)).toMatchObject({
+        channel: "web",
+        status: "SENT",
+      });
+    } finally {
+      await db.projectEmployee.update({
+        where: { id: agent.id },
+        data: { mandate: agent.mandate },
+      });
+    }
+    await create("done");
+    const changedInQueue = await newest();
+    await due(changedInQueue.id);
+    const original = telegram.sendNotification.bind(telegram);
+    const pending = jest
+      .spyOn(telegram, "sendNotification")
+      .mockImplementationOnce(async (...args) => {
+        await db.projectEmployee.update({
+          where: { id: agent.id },
+          data: { mandate: "Только в приложении." },
+        });
+        return original(...args);
+      });
+    try {
+      expect(await dispatcher().deliverOne()).toBe(true);
+      expect(pending).toHaveBeenCalledTimes(1);
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(await item(changedInQueue.id)).toMatchObject({
+        channel: null,
+        dueAt: null,
+        status: "PENDING",
+      });
+      await post("displayed", [changedInQueue.id]);
+    } finally {
+      pending.mockRestore();
+      await db.projectEmployee.update({
+        where: { id: agent.id },
+        data: { mandate: agent.mandate },
+      });
+    }
     const question = await create("review");
     const decision = await newest();
     expect(decision.eventType).toBe("agent.question");

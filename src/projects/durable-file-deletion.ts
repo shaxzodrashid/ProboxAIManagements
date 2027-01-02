@@ -1,5 +1,5 @@
 import { Prisma, ProjectFileOperation } from "@prisma/client";
-import { promises as fs, createReadStream } from "node:fs";
+import { promises as fs, constants, type BigIntStats } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import * as path from "node:path";
 import { ConflictException } from "@nestjs/common";
@@ -8,10 +8,17 @@ import { operationError } from "../openapi/operation-errors";
 
 type Paths = {
   source: () => Promise<string>;
-  trash: () => Promise<string>;
+  trash: (tx: Prisma.TransactionClient) => Promise<string>;
   // Delegated operations also need the original live assignment and lease
   // at the last point before changing the filesystem.
-  beforeMove?: (tx: Prisma.TransactionClient) => Promise<void>;
+  move?: (
+    tx: Prisma.TransactionClient,
+    source: string,
+    destination: string,
+  ) => Promise<void>;
+  beforeMove?: (
+    tx: Prisma.TransactionClient,
+  ) => Promise<(() => Promise<void>) | undefined>;
 };
 export async function fileEvidence(target: string) {
   const root = await fs.lstat(target, { bigint: true }).catch((error) => {
@@ -27,8 +34,26 @@ export async function fileEvidence(target: string) {
   const identity = `${root.dev}:${root.ino}:${root.birthtimeNs}:${root.isDirectory() ? "d" : "f"}`;
   const hash = createHash("sha256");
   const extensions = new Set<string>();
+  function same(a: BigIntStats, b: BigIntStats) {
+    if (
+      a.dev !== b.dev ||
+      a.ino !== b.ino ||
+      a.birthtimeNs !== b.birthtimeNs ||
+      a.ctimeNs !== b.ctimeNs ||
+      a.mtimeNs !== b.mtimeNs ||
+      a.nlink !== b.nlink ||
+      a.size !== b.size ||
+      a.mode !== b.mode
+    )
+      throw operationError(
+        409,
+        "FILE_IDENTITY_CHANGED",
+        "File identity changed during inspection",
+        "inspectFile",
+      );
+  }
   async function visit(current: string, relative: string) {
-    const stat = await fs.lstat(current);
+    const stat = await fs.lstat(current, { bigint: true });
     if (stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile()))
       throw operationError(
         400,
@@ -53,23 +78,42 @@ export async function fileEvidence(target: string) {
           : path.extname(name),
       );
       const bytes = createHash("sha256");
-      for await (const chunk of createReadStream(current)) bytes.update(chunk);
+      const handle = await fs.open(
+        current,
+        constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW,
+      );
+      try {
+        same(stat, await handle.stat({ bigint: true }));
+        // Bound the read to the pinned size, even if another writer appends.
+        const buffer = Buffer.allocUnsafe(64 * 1024);
+        let remaining = stat.size;
+        while (remaining > 0n) {
+          const { bytesRead } = await handle.read(
+            buffer,
+            0,
+            Math.min(buffer.length, Number(remaining)),
+            null,
+          );
+          if (!bytesRead)
+            throw operationError(
+              409,
+              "FILE_IDENTITY_CHANGED",
+              "File identity changed during inspection",
+              "inspectFile",
+            );
+          bytes.update(buffer.subarray(0, bytesRead));
+          remaining -= BigInt(bytesRead);
+        }
+        same(stat, await handle.stat({ bigint: true }));
+      } finally {
+        await handle.close();
+      }
       hash.update(bytes.digest("hex") + "\n");
     }
+    same(stat, await fs.lstat(current, { bigint: true }));
   }
   await visit(target, "");
-  const after = await fs.lstat(target, { bigint: true });
-  if (
-    root.dev !== after.dev ||
-    root.ino !== after.ino ||
-    root.birthtimeNs !== after.birthtimeNs
-  )
-    throw operationError(
-      409,
-      "FILE_IDENTITY_CHANGED",
-      "File identity changed during inspection",
-      "inspectFile",
-    );
+  same(root, await fs.lstat(target, { bigint: true }));
   return {
     identity,
     extensions,
@@ -381,8 +425,8 @@ export class DurableFileDeletion {
             const trash = await tx.projectFileTrashItem.findUniqueOrThrow({
               where: { id: op.trashId! },
             });
-            const directory = await paths.trash();
-            await fs.mkdir(directory, { recursive: true });
+            const directory = await paths.trash(tx);
+            if (!paths.move) await fs.mkdir(directory, { recursive: true });
             // The private key was durably recorded before rename. Never compensate onto the live path.
             const destination = path.join(directory, trash.trashPath);
             try {
@@ -396,14 +440,16 @@ export class DurableFileDeletion {
             await tx.projectFileOperation.findUniqueOrThrow({
               where: { projectId_id: { projectId: op.projectId, id: op.id } },
             });
-            if (paths.beforeMove) await paths.beforeMove(tx);
-            await fs.rename(source, destination);
+            const afterMove = await paths.beforeMove?.(tx);
+            if (paths.move) await paths.move(tx, source, destination);
+            else await fs.rename(source, destination);
             const moved = await fileEvidence(destination);
             if (
               moved.identity !== op.sourceIdentity ||
               moved.hash !== op.contentHash
             )
               throw new Error("Moved identity requires repair");
+            await afterMove?.();
             return await this.complete(op, trash.expiresAt, tx);
           } finally {
             finished();
@@ -504,7 +550,7 @@ export class DurableFileDeletion {
           where: { id: op.trashId! },
         });
         const destination = trash
-          ? path.join(await paths.trash(), trash.trashPath)
+          ? path.join(await paths.trash(tx), trash.trashPath)
           : undefined;
         let privateEvidence:
           Awaited<ReturnType<typeof fileEvidence>> | undefined;

@@ -9,7 +9,16 @@ import {
 import { randomUUID } from "node:crypto";
 import { Tx, unavailable, employeeAccess, ownerOf } from "./employee-access";
 import { failureCode } from "./employee-failures";
-import { explicitFileRequest } from "./employee-outcomes";
+import { onlyDocument, reconcileDocument } from "./employee-document-recovery";
+import { documentTarget } from "./employee-documents";
+import { mergeOutcomes, type Outcome } from "./employee-outcomes";
+import {
+  requestedFiles,
+  requestedDrafts,
+  requestedTasks,
+  fileOutcomes,
+  type FileRequirement,
+} from "./employee-deliverable-request";
 import { displayQuestion } from "./employee-questions";
 import {
   fingerprint,
@@ -29,6 +38,8 @@ import { resolveSessionFollowUp } from "./employee-session-follow-up";
 import type { ModelCatalogService } from "../sessions/model-catalog.service";
 import { sessionRevision, type SessionChange } from "./employee-session-change";
 import { mergeEvidence } from "./employee-context-summary";
+import { reactionContext, type ReactionContext } from "./employee-conversation";
+import type { MessageReads } from "./employee-message-reads";
 import { mediaVersion } from "./employee-revisions";
 import { focusForChat, messageMode } from "./employee-chat";
 import type { Output } from "./employee-routing";
@@ -39,7 +50,12 @@ import {
 } from "./employee-task-check";
 import { attach, fileRef, type PreparedFile } from "./employee-attachments";
 import { notifyAgentOwner } from "./employee-notifications";
-import { queueAgentMessage, queueAgentReview } from "./employee-channels";
+import {
+  deliveryScope,
+  type DeliveryScope,
+  queueAgentMessage,
+  queueAgentReview,
+} from "./employee-channels";
 
 export const stoppedRuns = [...resolvedRuns, "stopping", "needs_verification"];
 export const openWork = ["queued", "leased", "review", "blocked"];
@@ -83,10 +99,19 @@ export async function notice(
       topicId: r.topicId,
       requestKey: r.id + ":" + key,
       replyToId: r.messageId,
+      // Unless the transactional outbox records a matching destination,
+      // all that is certain is that the app received this message.
+      telegramStatus:
+        channel === "telegram" &&
+        role === "employee" &&
+        !key.startsWith("question:")
+          ? "failed"
+          : null,
       text,
       role,
       resultWorkId,
-      authorName: role === "decision" ? "Owner" : e.name,
+      authorName:
+        role === "decision" ? "Owner" : role === "system" ? "ProboxAI" : e.name,
     },
   });
   // Questions use the actionable review receipt created by refreshRun.
@@ -150,26 +175,29 @@ export async function reportFailure(
   delayed = false,
 ) {
   const reason = failureCode(step.result ?? null);
-  // Do not recursively call a failed provider, bypass a cooldown or turn
-  // owner decisions and permission changes into unsolicited messages.
+  // Persist facts independently of the provider. Explicit review decisions
+  // already have an owner-visible receipt. Free text is never a reason code.
   if (
     run.modelLed &&
     reason &&
-    /^(SESSION_|IMAGE_|MEDIA_|CODEX_|MANAGED_|INPUT_|WORKSPACE_|CHECKPOINT_|DEPENDENCY_UNAVAILABLE|EMPLOYEE_EXECUTOR_UNAVAILABLE|PLUGIN_|BROWSER_|PDF_|TASK_BOARD_UNAVAILABLE)/.test(
-      reason,
-    )
+    !["AUTO_DENIED", "OWNER_DECLINED"].includes(reason)
   ) {
     const phase = delayed ? "delayed" : "blocked";
     await tx.$executeRaw`INSERT INTO "EmployeeIssueReport" AS i ("workId",phase,reason)
       VALUES (${step.id},${phase},${reason})
       ON CONFLICT ("workId") DO UPDATE SET phase=EXCLUDED.phase, reason=EXCLUDED.reason,
-        generation=i.generation+1, attempts=0, "dueAt"=statement_timestamp()
-      WHERE (i.phase,i.reason) IS DISTINCT FROM (EXCLUDED.phase, EXCLUDED.reason)`;
+        "messageId"=CASE WHEN i.phase='recovered' THEN NULL ELSE i."messageId" END,
+        generation=CASE WHEN (i.phase,i.reason) IS DISTINCT FROM (EXCLUDED.phase,EXCLUDED.reason)
+          THEN i.generation+1 ELSE i.generation END,
+        attempts=CASE WHEN (i.phase,i.reason) IS DISTINCT FROM (EXCLUDED.phase,EXCLUDED.reason)
+          THEN 0 ELSE i.attempts END, "dueAt"=EXCLUDED."dueAt"
+      WHERE (i.phase,i.reason) IS DISTINCT FROM (EXCLUDED.phase, EXCLUDED.reason)
+        OR (i."dueAt" IS NULL AND i."reportedGeneration"<i.generation)`;
   }
   await notifyAgentOwner(
     tx,
     e,
-    run.id,
+    run,
     delayed
       ? "agent.delayed"
       : run.lane === "chat"
@@ -228,7 +256,7 @@ export async function refreshRun(tx: Tx, e: ProjectEmployee, r: EmployeeRun) {
     status === "blocked" &&
     !steps.some((s) => s.decision === "deny")
   ) {
-    await notifyAgentOwner(tx, e, r.id, "agent.blocked");
+    await notifyAgentOwner(tx, e, r, "agent.blocked");
   }
   if (r.lane === "work") {
     // Parallel work can still be running when another step needs a decision.
@@ -243,13 +271,14 @@ export async function refreshRun(tx: Tx, e: ProjectEmployee, r: EmployeeRun) {
         await notifyAgentOwner(
           tx,
           e,
-          r.id,
+          r,
           step.kind === "question" ? "agent.question" : "agent.review",
           { workId: step.id, fence: step.fence },
         );
       }
     }
     if (completed) {
+      await reconcileDocument(tx, e, r, steps);
       const message = await tx.employeeMessage.findUniqueOrThrow({
         where: { id: r.messageId },
         select: { role: true },
@@ -257,7 +286,7 @@ export async function refreshRun(tx: Tx, e: ProjectEmployee, r: EmployeeRun) {
       await notifyAgentOwner(
         tx,
         e,
-        r.id,
+        r,
         message.role === "schedule" ? "agent.report" : "agent.completed",
       );
     }
@@ -321,6 +350,7 @@ export async function admit(
       }
     | {
         occurrenceKey: string;
+        schedule: DeliveryScope;
         checked?: { filter: TaskFilter; report: TaskReport };
       },
 ) {
@@ -437,14 +467,17 @@ export async function admit(
   let topicId = prior?.topicId ?? focus?.topicId;
   let quotedRefs: ReturnType<typeof sourceRefs> = [];
   let unavailableQuote = false;
-  let quotedEditRevision: number | undefined;
+  const parents: DeliveryScope[] = [];
+  if (prior) parents.push(prior);
+  if (focus) parents.push(focus);
+  if (scheduled) parents.push(options.schedule);
   if (dto.replyToId) {
     const anchor = await tx.employeeMessage.findFirst({
       where: { id: dto.replyToId, topic: { employeeId: e.id } },
       select: {
         topicId: true,
         replyToId: true,
-        editRevision: true,
+        run: { select: { deliveryBindingId: true, inboxOnly: true } },
         resultWork: { include: { run: true } },
         attachments: {
           select: { id: true, sha256: true },
@@ -453,11 +486,22 @@ export async function admit(
       },
     });
     if (!anchor) throw unavailable();
-    quotedEditRevision = anchor.editRevision;
-    quotedRefs = [
-      ...anchor.attachments.map(fileRef),
-      ...sourceRefs(anchor.resultWork?.sourceRefs),
-    ];
+    // A reply cannot widen the audience of the exact message it quotes.
+    // Acknowledgements and system notices can link only via replyToId.
+    const parent =
+      anchor.run ??
+      anchor.resultWork?.run ??
+      (anchor.replyToId
+        ? await tx.employeeRun.findFirst({
+            where: { messageId: anchor.replyToId, topicId: anchor.topicId },
+            select: { deliveryBindingId: true, inboxOnly: true },
+          })
+        : null);
+    parents.push(parent ?? { deliveryBindingId: null, inboxOnly: true });
+    // A generated file is usually both an attachment and a work source.
+    // Count it once, but never collapse mismatched versions.
+    mergeEvidence(quotedRefs, anchor.attachments.map(fileRef));
+    mergeEvidence(quotedRefs, sourceRefs(anchor.resultWork?.sourceRefs));
     if (!prior && quotedRefs.length) {
       const grants = await employeeAccess(tx, ownerOf(e), e.projectId);
       unavailableQuote =
@@ -490,10 +534,17 @@ export async function admit(
       inputHash,
     },
   });
+  // Pin the binding for the whole assignment, including review messages.
+  // A later opt-in or relink can apply only to a new owner request.
+  const audience = await deliveryScope(tx, e, text, parents);
   const run = await tx.employeeRun.create({
     data: {
       messageId: message.id,
-      deliveryChannel: !scheduled && options.telegram ? "telegram" : "app",
+      ...audience,
+      deliveryChannel:
+        audience.deliveryBindingId && !scheduled && options.telegram
+          ? "telegram"
+          : "app",
       modelLed: true,
       lane: mode === "work" ? "work" : "chat",
       topicId,
@@ -536,14 +587,20 @@ export async function admit(
       });
     }
     const intake = run.lane === "chat";
-    const requiredOutcomes =
+    const checkOutputs =
       origin === "owner" &&
       !unavailableQuote &&
       !dto.focusRunId &&
       mode !== "status" &&
-      mode !== "chat"
-        ? explicitFileRequest(text)
-        : [];
+      mode !== "chat";
+    const requiredFiles = checkOutputs ? requestedFiles(text) : [];
+    const minimum = checkOutputs
+      ? [
+          ...fileOutcomes(requiredFiles),
+          ...requestedDrafts(text),
+          ...requestedTasks(text),
+        ]
+      : [];
     await tx.employeeWork.create({
       data: {
         runId: run.id,
@@ -555,9 +612,10 @@ export async function admit(
         sourceRefs: refsJson(quotedRefs),
         target: {
           acceptedTopicId: topicId,
-          ...(requiredOutcomes.length ? { requiredOutcomes } : {}),
+          ...(mode === "status" ? { statusRequest: true } : {}),
+          ...(requiredFiles.length ? { requiredFiles } : {}),
+          ...(minimum.length ? { requiredOutcomes: minimum } : {}),
           unavailableQuote,
-          ...(quotedEditRevision === undefined ? {} : { quotedEditRevision }),
           allowReaction:
             origin === "owner" &&
             mode !== "status" &&
@@ -605,6 +663,8 @@ export async function queueBrief(
     catalog?: ModelCatalogService;
     sessionChange?: SessionChange;
     deliverables?: Output[];
+    requiredOutcomes?: Outcome[];
+    requiredFiles?: FileRequirement[];
     automatic?: boolean;
     followUpSessionId?: string;
     expectedFollowUpMode?: EmployeeMessageDto["expectedFollowUpMode"];
@@ -671,6 +731,25 @@ export async function queueBrief(
     : (prior?.work.filter(
         (s) => !["plan", "route", "progress"].includes(s.kind),
       ) ?? []);
+  const revisedDrafts = new Set<string>();
+  const filesRequested = options.requiredFiles ?? requestedFiles(text);
+  const required = mergeOutcomes(
+    options.requiredOutcomes ?? [],
+    fileOutcomes(filesRequested),
+    requestedDrafts(text),
+    requestedTasks(text),
+  );
+  const single = onlyDocument(steps);
+  if (single && impactKeys?.includes(single.key)) {
+    const format = documentTarget(single.target).name.endsWith(".pdf")
+      ? "pdf"
+      : "document";
+    if (!required.includes(format)) required.push(format);
+  }
+  const commitment = {
+    ...(required.length ? { requiredOutcomes: required } : {}),
+    ...(filesRequested.length ? { requiredFiles: filesRequested } : {}),
+  };
   if (prior) {
     // A revision may arrive before the first plan, or after the initial
     // upload has fallen outside the transcript. Keep its live inputs.
@@ -763,11 +842,12 @@ export async function queueBrief(
       if (
         impacted.has(s.key) &&
         s.kind === "document" &&
-        s.state === "done" &&
-        s.artifactId
+        (!s.artifactId || s.state === "done")
       ) {
         if (!e.capabilities.includes("analysis"))
           throw new ConflictException("CAPABILITY_NOT_DELEGATED");
+        const evidence = sourceRefs(s.sourceRefs);
+        mergeEvidence(evidence, quotedRefs);
         await tx.employeeWork.create({
           data: {
             runId: run.id,
@@ -775,12 +855,14 @@ export async function queueBrief(
             kind: s.kind,
             title: s.title,
             instruction:
-              "Return a complete new file incorporating the owner's correction. Preserve other details. Original request: " +
-              s.instruction,
+              "Return a complete new file incorporating the owner's correction. Preserve other details. Original request:\n" +
+              s.instruction +
+              "\n\nOwner correction:\n" +
+              text,
             dependencies: s.dependencies,
             target: s.target ?? Prisma.DbNull,
             replacesWorkId: s.id,
-            sourceRefs: refsJson([...sourceRefs(s.sourceRefs), ...quotedRefs]),
+            sourceRefs: refsJson(evidence),
           },
         });
         continue;
@@ -797,6 +879,7 @@ export async function queueBrief(
       ) {
         if (!e.capabilities.includes(s.kind))
           throw new ConflictException("CAPABILITY_NOT_DELEGATED");
+        if (s.kind === "draft") revisedDrafts.add(s.artifactId);
         const file = s.kind === "session" ? await mediaVersion(tx, e, s) : null;
         const refs = [...sourceRefs(s.sourceRefs), ...quotedRefs];
         const instruction = file
@@ -974,7 +1057,7 @@ export async function queueBrief(
         key: "_plan",
         kind: "plan",
         title: "Plan the brief",
-        target: { deliverables },
+        target: { deliverables, ...commitment },
         instruction: prior
           ? "Update the existing assignment. Retain prior requirements unless the latest correction changes them."
           : "Prepare the next actions.",
@@ -988,6 +1071,7 @@ export async function queueBrief(
         key: "_verify",
         kind: "plan",
         title: "Verify revised work",
+        target: commitment,
         instruction: "Check the revised result against the latest request.",
         // Verify the requested delivery independently. Unrelated blocked
         // branches still contribute to the overall status in refreshRun.
@@ -995,15 +1079,19 @@ export async function queueBrief(
           followUp && selectedSession
             ? [selectedSession.key]
             : steps.map((s) => s.key),
-        // The steer itself advances the transcript. Preserve the assignment
-        // status evidence and verify the new receipt via the dependency.
+        // An in-place edit consumes the old article pin on the write itself.
+        // Only its dependent verifier reads the replacement's new receipt.
+        // The same applies to a steered transcript. Keep every other pin.
         sourceRefs: refsJson(
-          quotedRefs.filter(
-            (r) =>
+          quotedRefs.filter((r) => {
+            if (!followUp && r.type === "draft" && revisedDrafts.has(r.id))
+              return false;
+            return (
               followUp !== "steer" ||
               r.type !== "session_history" ||
-              r.id !== selectedSession?.artifactId,
-          ),
+              r.id !== selectedSession?.artifactId
+            );
+          }),
         ),
       },
     });
@@ -1016,6 +1104,8 @@ export async function topicContext(
     employee: ProjectEmployee;
     grants: Set<string>;
     refs: SourceRef[];
+    includeOwnerFeedback?: boolean;
+    messageReads?: MessageReads;
   },
 ) {
   const incoming =
@@ -1079,8 +1169,7 @@ export async function topicContext(
       role: string;
       text: string;
       sequence: number;
-      employeeReaction?: string;
-    }
+    } & ReactionContext
   >();
   let left = 22000;
   const original =
@@ -1268,12 +1357,21 @@ export async function topicContext(
         : m.text;
     const text = content.slice(0, left);
     left -= text.length;
+    if (
+      m.id !== incoming.id &&
+      (!m.resultWorkId || hydrated.has(m.resultWorkId))
+    )
+      context?.messageReads?.record(m);
     selected.set(m.id, {
       id: m.id,
       role: m.role,
       text,
       sequence: m.sequence,
-      ...(m.reaction ? { employeeReaction: m.reaction } : {}),
+      ...reactionContext(
+        m,
+        !!context?.includeOwnerFeedback &&
+          (!m.resultWorkId || hydrated.has(m.resultWorkId)),
+      ),
     });
   }
   return [...selected.values()].sort((a, b) => a.sequence - b.sequence);
